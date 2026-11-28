@@ -963,7 +963,7 @@ final class MagnetController: ObservableObject {
                 cloudUserID = userID
             }
             guard !Task.isCancelled else { return }
-            try await client.addOfflineTask(link.uri, userID: cloudUserID)
+            try await client.addOfflineTask(link.cloudOfflineURI, userID: cloudUserID)
             guard !Task.isCancelled else { return }
             cloud = .downloading(0)
             let started = Date()
@@ -1018,7 +1018,7 @@ final class MagnetController: ObservableObject {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            cloudFailed(Self.describeCloud(error))
+            cloudFailed(Self.describeCloud(error), clearCache: !Direct115Client.isRetryableConnectionError(error))
         }
     }
 
@@ -1045,8 +1045,8 @@ final class MagnetController: ObservableObject {
     }
 
     /// 115 离线没成功。只用 115 解析时，整个解析就算失败，页面显示原因和重试
-    private func cloudFailed(_ message: String) {
-        if let link, let cookie = cloudClient?.cookie {
+    private func cloudFailed(_ message: String, clearCache: Bool = true) {
+        if clearCache, let link, let cookie = cloudClient?.cookie {
             MagnetCloudVideoCache.shared.remove(infoHash: link.infoHash, cookie: cookie)
         }
         cloud = .failed(message)

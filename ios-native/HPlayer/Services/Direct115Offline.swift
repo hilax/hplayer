@@ -139,11 +139,21 @@ extension Direct115Client {
         let endpoints = [
             "https://lixian.115.com/lixianssp/?ac=add_task_urls",
             "https://clouddownload.115.com/lixianssp/?ac=add_task_urls",
+            "https://115.com/lixianssp/?ac=add_task_urls",
         ]
         var lastError: Error = Direct115OfflineError.server("115 离线下载接口没有响应")
+        var sawConnectionError = false
         for endpoint in endpoints {
+            try Task.checkCancellation()
             do {
-                let (json, key) = try await encryptedPost(endpoint, payload: payload, userAgent: Self.offlineUserAgent)
+                let (json, key) = try await encryptedPost(
+                    endpoint,
+                    payload: payload,
+                    userAgent: Self.offlineUserAgent,
+                    retryOnConnectionError: true,
+                    maxConnectionRetries: 1,
+                    preferFreshConnection: sawConnectionError
+                )
                 if Self.succeeded(json) {
                     return Self.addSummary(json, key: key, links: cleaned)
                 }
@@ -166,11 +176,14 @@ extension Direct115Client {
                     }
                     throw Direct115OfflineError.server(message.isEmpty ? "115 离线下载失败（\(code)）" : message)
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as Direct115OfflineError {
                 throw error
             } catch let error as Direct115FileError {
                 throw error
             } catch {
+                if Self.isRetryableConnectionError(error) { sawConnectionError = true }
                 lastError = error
             }
         }
@@ -210,12 +223,21 @@ extension Direct115Client {
         let attempts: [(address: String, post: Bool)] = [
             ("https://lixian.115.com/lixian/?ct=lixian&ac=task_lists&page=\(page)", true),
             ("https://clouddownload.115.com/web/?ac=task_lists&page=\(page)&page_size=30", false),
+            ("https://115.com/web/lixian/?ct=lixian&ac=task_lists&page=\(page)", true),
         ]
         var lastError: Error = Direct115OfflineError.server("没能读取 115 离线任务列表")
+        var sawConnectionError = false
         for attempt in attempts {
+            try Task.checkCancellation()
             guard let url = URL(string: attempt.address) else { continue }
             do {
-                let (data, response) = try await send(url, form: attempt.post ? ["page": String(page)] : nil)
+                let (data, response) = try await send(
+                    url,
+                    form: attempt.post ? ["page": String(page)] : nil,
+                    retryOnConnectionError: true,
+                    maxConnectionRetries: 1,
+                    preferFreshConnection: sawConnectionError
+                )
                 guard (200..<300).contains(response.statusCode),
                       let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     lastError = Direct115OfflineError.server("读取 115 离线任务失败（\(response.statusCode)）")
@@ -229,9 +251,12 @@ extension Direct115Client {
                 if code == 99 || code == 990001 { throw Direct115FileError.notLoggedIn }
                 let message = Self.errorMessage(json)
                 lastError = Direct115OfflineError.server(message.isEmpty ? "读取 115 离线任务失败" : message)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as Direct115FileError {
                 throw error
             } catch {
+                if Self.isRetryableConnectionError(error) { sawConnectionError = true }
                 lastError = error
             }
         }
@@ -418,15 +443,32 @@ extension Direct115Client {
 
     // MARK: 请求
 
-    private func encryptedPost(_ address: String, payload: [String: String], userAgent: String) async throws -> ([String: Any], [UInt8]) {
-        let (json, key, _) = try await encryptedPostWithResponse(address, payload: payload, userAgent: userAgent)
+    private func encryptedPost(
+        _ address: String,
+        payload: [String: String],
+        userAgent: String,
+        retryOnConnectionError: Bool = true,
+        maxConnectionRetries: Int? = nil,
+        preferFreshConnection: Bool = false
+    ) async throws -> ([String: Any], [UInt8]) {
+        let (json, key, _) = try await encryptedPostWithResponse(
+            address,
+            payload: payload,
+            userAgent: userAgent,
+            retryOnConnectionError: retryOnConnectionError,
+            maxConnectionRetries: maxConnectionRetries,
+            preferFreshConnection: preferFreshConnection
+        )
         return (json, key)
     }
 
     private func encryptedPostWithResponse(
         _ address: String,
         payload: [String: String],
-        userAgent: String
+        userAgent: String,
+        retryOnConnectionError: Bool = true,
+        maxConnectionRetries: Int? = nil,
+        preferFreshConnection: Bool = false
     ) async throws -> ([String: Any], [UInt8], HTTPURLResponse) {
         guard var components = URLComponents(string: address) else { throw APIError.badURL }
         components.queryItems = (components.queryItems ?? []) + [URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970)))]
@@ -434,7 +476,14 @@ extension Direct115Client {
         let key = M115Cipher.randomKey()
         let body = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
         let encoded = M115Cipher.encode([UInt8](body), key: key)
-        let (data, response) = try await send(url, form: ["data": encoded], userAgent: userAgent)
+        let (data, response) = try await send(
+            url,
+            form: ["data": encoded],
+            userAgent: userAgent,
+            retryOnConnectionError: retryOnConnectionError,
+            maxConnectionRetries: maxConnectionRetries,
+            preferFreshConnection: preferFreshConnection
+        )
         guard (200..<300).contains(response.statusCode) else {
             throw APIError.server("115 请求失败（\(response.statusCode)）")
         }
@@ -444,19 +493,28 @@ extension Direct115Client {
         return (json, key, response)
     }
 
-    /// 删除、清空这类只要知道成败的离线操作。两个接口地址依次尝试：第一个地址没有认出请求（没有成败信息）才换下一个。
+    /// 删除、清空这类只要知道成败的离线操作。三个接口地址依次尝试：前一个地址没有认出请求（没有成败信息）或断连才换下一个。
     private func offlineAction(_ action: String, form: [String: String]) async throws {
         var body = form
         body["ac"] = action
         let endpoints = [
             "https://lixian.115.com/lixian/?ct=lixian&ac=\(action)",
             "https://clouddownload.115.com/web/?ac=\(action)",
+            "https://115.com/web/lixian/?ct=lixian&ac=\(action)",
         ]
         var lastError: Error = Direct115OfflineError.server("115 离线下载接口没有响应")
+        var sawConnectionError = false
         for endpoint in endpoints {
+            try Task.checkCancellation()
             guard let url = URL(string: endpoint) else { continue }
             do {
-                let (data, response) = try await send(url, form: body)
+                let (data, response) = try await send(
+                    url,
+                    form: body,
+                    retryOnConnectionError: true,
+                    maxConnectionRetries: 1,
+                    preferFreshConnection: sawConnectionError
+                )
                 guard (200..<300).contains(response.statusCode) else {
                     lastError = Direct115HTTPError(statusCode: response.statusCode)
                     continue
@@ -474,11 +532,14 @@ extension Direct115Client {
                     continue
                 }
                 throw Direct115OfflineError.server(message.isEmpty ? "115 离线下载操作失败（\(code)）" : message)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as Direct115OfflineError {
                 throw error
             } catch let error as Direct115FileError {
                 throw error
             } catch {
+                if Self.isRetryableConnectionError(error) { sawConnectionError = true }
                 lastError = error
             }
         }

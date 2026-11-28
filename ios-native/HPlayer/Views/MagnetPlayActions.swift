@@ -294,15 +294,29 @@ extension View {
 
 private struct MagnetEngineWarmupModifier: ViewModifier {
     let magnets: [String]
+    @EnvironmentObject private var appState: AppState
     @StateObject private var warmup = MagnetEngineWarmup()
 
     func body(content: Content) -> some View {
         content
-            .onAppear {
-                warmup.start()
-                warmup.prefetch(magnets)
+            .onAppear { syncWarmup() }
+            .onChange(of: appState.isAuthenticated) { _ in syncWarmup() }
+            .onChange(of: magnets) { next in
+                guard !appState.isAuthenticated else { return }
+                warmup.prefetch(next)
             }
-            .onChange(of: magnets) { next in warmup.prefetch(next) }
+    }
+
+    /// 已登录 115 时主路径是「115 播放」，进入详情页不再自动拉起本机 BT 引擎与并发预取 3 个种子，
+    /// 避免大量 DHT/Tracker UDP/TCP 探测占满代理隧道或路由器 NAT 导致 115 离线接口出现 -1005 断连；
+    /// 若用户手动点击「磁力播放」，会按需启动 BT 引擎。
+    private func syncWarmup() {
+        if appState.isAuthenticated {
+            warmup.stop()
+        } else {
+            warmup.start()
+            warmup.prefetch(magnets)
+        }
     }
 }
 
@@ -320,6 +334,13 @@ private final class MagnetEngineWarmup: ObservableObject {
             await PublicTrackers.refreshIfNeeded()
             _ = try? await MagnetEngineHost.shared.engine()
         }
+    }
+
+    func stop() {
+        guard held else { return }
+        held = false
+        prefetched.removeAll()
+        MagnetEngineHost.shared.release()
     }
 
     func prefetch(_ magnets: [String]) {

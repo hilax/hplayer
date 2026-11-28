@@ -2,8 +2,12 @@ import XCTest
 @testable import HPlayer
 
 final class Direct115OfflineTests: XCTestCase {
-    private func client() -> Direct115Client {
-        Direct115Client(cookie: "UID=1_test; CID=abc", protocolClasses: [RoutedURLProtocol.self])
+    private func client(retryDelaysNanoseconds: [UInt64] = [0, 0]) -> Direct115Client {
+        Direct115Client(
+            cookie: "UID=1_test; CID=abc",
+            protocolClasses: [RoutedURLProtocol.self],
+            retryDelaysNanoseconds: retryDelaysNanoseconds
+        )
     }
 
     private func rawTask(_ hash: String, status: Int, percent: Double, extra: [String: Any] = [:]) -> [String: Any] {
@@ -353,6 +357,110 @@ final class Direct115OfflineTests: XCTestCase {
         XCTAssertEqual(cache.infoHashes(containingPickCode: "pc1"), ["abcdef"])
         XCTAssertNil(cache.get(infoHash: "abcdef", cookie: "UID=222_dev", now: now.addingTimeInterval(60)))
         XCTAssertNil(cache.get(infoHash: "abcdef", cookie: "UID=111_dev", now: now.addingTimeInterval(15 * 24 * 3600)))
+    }
+
+    // MARK: -1005 断连重试与兜底
+
+    func testAddOfflineTaskRetriesConnectionLostWithCloseHeader() async throws {
+        var attempts = 0
+        RoutedURLProtocol.install { _ in
+            attempts += 1
+            if attempts == 1 {
+                return .fail(URLError(.networkConnectionLost))
+            }
+            return .json(["state": true])
+        }
+
+        try await client().addOfflineTask("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", userID: 1)
+
+        let requests = RoutedURLProtocol.requests()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.compactMap { $0.url?.host }, ["lixian.115.com", "lixian.115.com"])
+        XCTAssertNil(requests[0].value(forHTTPHeaderField: "Connection"))
+        XCTAssertEqual(requests[1].value(forHTTPHeaderField: "Connection"), "close")
+        XCTAssertFalse(requests[0].assumesHTTP3Capable)
+        XCTAssertFalse(requests[1].assumesHTTP3Capable)
+    }
+
+    func testAddOfflineTaskFallsBackAcrossAllThreeHostsOnConnectionLoss() async throws {
+        RoutedURLProtocol.install { request in
+            if request.url?.host == "115.com" {
+                return .json(["state": true])
+            }
+            return .fail(URLError(.networkConnectionLost))
+        }
+
+        try await client().addOfflineTask("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567", userID: 1)
+
+        let requests = RoutedURLProtocol.requests()
+        XCTAssertEqual(
+            requests.compactMap { $0.url?.host },
+            ["lixian.115.com", "lixian.115.com", "clouddownload.115.com", "clouddownload.115.com", "115.com"]
+        )
+        XCTAssertEqual(requests[2].value(forHTTPHeaderField: "Connection"), "close")
+        XCTAssertEqual(requests[4].value(forHTTPHeaderField: "Connection"), "close")
+    }
+
+    func testOfflinePageRetriesAndFallsBackToMainHostOnConnectionLoss() async throws {
+        RoutedURLProtocol.install { request in
+            if request.url?.host == "115.com" {
+                return .json(["state": true, "count": 1, "page_count": 1, "tasks": [self.rawTask("okhash", status: 2, percent: 100)]])
+            }
+            return .fail(URLError(.networkConnectionLost))
+        }
+
+        let page = try await client().offlinePage(1)
+        XCTAssertEqual(page.tasks.map(\.infoHash), ["okhash"])
+        let hosts = RoutedURLProtocol.requests().compactMap { $0.url?.host }
+        XCTAssertEqual(hosts, ["lixian.115.com", "lixian.115.com", "clouddownload.115.com", "clouddownload.115.com", "115.com"])
+    }
+
+    func testCachedUserIDFallsBackToCookieUIDOnConnectionLossOnly() async throws {
+        let testClient = Direct115Client(
+            cookie: "UID=123456_A1_1700000000; CID=abc; Path=/",
+            protocolClasses: [RoutedURLProtocol.self],
+            retryDelaysNanoseconds: [0]
+        )
+
+        RoutedURLProtocol.install { _ in .fail(URLError(.networkConnectionLost)) }
+        let fallbackID = try await testClient.cachedUserID()
+        XCTAssertEqual(fallbackID, 123456)
+        XCTAssertEqual(RoutedURLProtocol.requests().count, 2)
+
+        RoutedURLProtocol.install { _ in .json(["state": false, "error": "请先登录"]) }
+        do {
+            _ = try await testClient.cachedUserID()
+            XCTFail("认证失败不应回退到 Cookie UID")
+        } catch {
+            XCTAssertTrue(error is APIError)
+        }
+    }
+
+    func testIsRetryableConnectionErrorMatchesNetworkAndPOSIXDrops() {
+        XCTAssertTrue(Direct115Client.isRetryableConnectionError(URLError(.networkConnectionLost)))
+        XCTAssertTrue(Direct115Client.isRetryableConnectionError(URLError(.timedOut)))
+        XCTAssertTrue(Direct115Client.isRetryableConnectionError(NSError(domain: "kCFErrorDomainCFNetwork", code: -1005)))
+        XCTAssertTrue(Direct115Client.isRetryableConnectionError(NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNRESET))))
+        let wrapped = NSError(
+            domain: "CustomDomain",
+            code: 1,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPIPE))]
+        )
+        XCTAssertTrue(Direct115Client.isRetryableConnectionError(wrapped))
+        XCTAssertFalse(Direct115Client.isRetryableConnectionError(CancellationError()))
+        XCTAssertFalse(Direct115Client.isRetryableConnectionError(APIError.server("登录已失效")))
+    }
+
+    func testCloudOfflineURICompactsOversizedTrackerLists() throws {
+        let short = try XCTUnwrap(MagnetLink.parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=SSIS-001"))
+        XCTAssertEqual(short.cloudOfflineURI, short.uri)
+
+        let trackers = (0..<30).map { "tr=udp%3A%2F%2Ftracker\($0).example-tracker.org%3A6969%2Fannounce" }.joined(separator: "&")
+        let long = try XCTUnwrap(MagnetLink.parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=SSIS-001&\(trackers)"))
+        XCTAssertGreaterThan(long.uri.utf8.count, 1024)
+        XCTAssertLessThanOrEqual(long.cloudOfflineURI.utf8.count, 1024)
+        XCTAssertTrue(long.cloudOfflineURI.contains("xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+        XCTAssertTrue(long.cloudOfflineURI.contains("dn=SSIS-001"))
     }
 }
 

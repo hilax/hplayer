@@ -46,6 +46,8 @@ struct Direct115Client: @unchecked Sendable {
     let cookie: String
     /// 测试用：换成假网络。正常使用时保持 nil。
     var protocolClasses: [AnyClass]? = nil
+    /// 连接意外中断（-1005）或瞬时超时时的退避重试间隔；测试可设为空或 0 加速断言。
+    var retryDelaysNanoseconds: [UInt64] = [200_000_000, 500_000_000]
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
     /// 115 原画下载接口（`/app/chrome/downurl`）与其颁发的直链绑定的客户端 UA，降低高频 Range 跳转触发边缘节点静默限流。
     static let originalStreamUserAgent = "Mozilla/5.0 115Browser/27.0.5.7"
@@ -156,7 +158,23 @@ struct Direct115Client: @unchecked Sendable {
         let data = json["data"] as? [String: Any] ?? [:]
         let id = Self.integer(data["user_id"])
         guard id > 0 else { throw APIError.server("115 登录状态无效，请重新登录") }
+        if protocolClasses == nil {
+            Direct115SessionCache.shared.storeUserID(id, for: cookie)
+        }
         return P115Status(configured: true, userId: id, userName: Self.string(data["user_name"]), vip: Self.integer(data["vip"]), error: nil, message: nil)
+    }
+
+    /// 从登录 Cookie 的 `UID=<user_id>_...` 提取正整数用户编号，作为 `my.115.com` 瞬时断连时的兜底来源。
+    static func cookieUserID(in rawCookie: String) -> Int? {
+        for part in cleanedCookieHeader(rawCookie).split(separator: ";") {
+            let pair = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard pair.count == 2, pair[0] == "UID",
+                  let prefix = pair[1].split(separator: "_").first, !prefix.isEmpty,
+                  prefix.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let id = Int(prefix), id > 0 else { continue }
+            return id
+        }
+        return nil
     }
 
     /// 进程内按 Cookie 缓存用户编号，避免每次提交离线任务都额外发一次用户信息请求。
@@ -164,13 +182,20 @@ struct Direct115Client: @unchecked Sendable {
         if protocolClasses == nil, let cached = Direct115SessionCache.shared.userID(for: cookie) {
             return cached
         }
-        guard let id = try await user().userId, id > 0 else {
-            throw APIError.server("115 登录状态无效，请重新登录")
+        do {
+            guard let id = try await user().userId, id > 0 else {
+                throw APIError.server("115 登录状态无效，请重新登录")
+            }
+            if protocolClasses == nil {
+                Direct115SessionCache.shared.storeUserID(id, for: cookie)
+            }
+            return id
+        } catch {
+            if Self.isRetryableConnectionError(error), let fallbackID = Self.cookieUserID(in: cookie) {
+                return fallbackID
+            }
+            throw error
         }
-        if protocolClasses == nil {
-            Direct115SessionCache.shared.storeUserID(id, for: cookie)
-        }
-        return id
     }
 
     func quota() async throws -> QuotaResponse {
@@ -312,44 +337,149 @@ struct Direct115Client: @unchecked Sendable {
     }
 
     private static let redirectGuard = RedirectGuard()
-    private static let sharedSession: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.httpShouldSetCookies = false
-        configuration.urlCache = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: configuration, delegate: redirectGuard, delegateQueue: nil)
-    }()
 
-    /// 发送带登录 Cookie 的请求；传入 form 时用 POST 表单提交
-    func send(_ url: URL, form: [String: String]? = nil, userAgent: String? = nil, timeout: TimeInterval = 20) async throws -> (Data, HTTPURLResponse) {
-        let session: URLSession
-        let ephemeral: Bool
-        if let protocolClasses {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.httpShouldSetCookies = false
-            configuration.protocolClasses = protocolClasses
-            session = URLSession(configuration: configuration, delegate: Self.redirectGuard, delegateQueue: nil)
-            ephemeral = true
+    /// 判断是否为可安全轮换连接池并重试的底层断连/瞬时传输错误（含 `-1005`、连接重置、半关套接字等）。
+    static func isRetryableConnectionError(_ error: Error, depth: Int = 0) -> Bool {
+        guard depth < 4, !(error is CancellationError) else { return false }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorNetworkConnectionLost,
+                 NSURLErrorTimedOut,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorSecureConnectionFailed:
+                return true
+            default:
+                break
+            }
+        }
+        if nsError.domain == "kCFErrorDomainCFNetwork" {
+            switch nsError.code {
+            case -1005, -1001, -1004, 302...305:
+                return true
+            default:
+                break
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            switch Int32(nsError.code) {
+            case ECONNRESET, EPIPE, ECONNABORTED, ETIMEDOUT, ENOTCONN:
+                return true
+            default:
+                break
+            }
+        }
+        if let cfDomain = nsError.userInfo["_kCFStreamErrorDomainKey"] as? Int,
+           cfDomain == 1,
+           let cfCode = nsError.userInfo["_kCFStreamErrorCodeKey"] as? Int {
+            switch Int32(cfCode) {
+            case ECONNRESET, EPIPE, ECONNABORTED, ETIMEDOUT, ENOTCONN:
+                return true
+            default:
+                break
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            return isRetryableConnectionError(underlying, depth: depth + 1)
+        }
+        return false
+    }
+
+    /// 发送带登录 Cookie 的请求；传入 form 时用 POST 表单提交。
+    /// 关闭 HTTP/3 探测、隔离系统 Cookie 存储；遇到 `-1005` 等瞬时断连时轮换独立临时连接池并强制新建连接重试。
+    func send(
+        _ url: URL,
+        form: [String: String]? = nil,
+        userAgent: String? = nil,
+        timeout: TimeInterval = 20,
+        retryOnConnectionError: Bool? = nil,
+        maxConnectionRetries: Int? = nil,
+        preferFreshConnection: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
+        let shouldRetry = retryOnConnectionError ?? (form == nil)
+        let configuredDelays = shouldRetry ? retryDelaysNanoseconds : []
+        let retryCount: Int
+        if let maxConnectionRetries {
+            retryCount = min(max(0, maxConnectionRetries), configuredDelays.count)
         } else {
-            session = Self.sharedSession
-            ephemeral = false
+            retryCount = configuredDelays.count
         }
+
+        let cleanedCookie = Self.cleanedCookieHeader(cookie)
+        let cookieHeader = cleanedCookie.isEmpty ? cookie : cleanedCookie
+        let encodedBody = form.map { Self.formBody($0).data(using: .utf8) }
+
+        func makeRequest(closeConnection: Bool) -> URLRequest {
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+            // 代理或运营商环境常丢弃/重置 UDP 443（HTTP/3 QUIC），关闭 HTTP/3 探测防止首包直接 -1005 断连。
+            request.assumesHTTP3Capable = false
+            request.httpShouldHandleCookies = false
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            request.setValue(userAgent ?? Self.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("https://115.com/", forHTTPHeaderField: "Referer")
+            if closeConnection {
+                request.setValue("close", forHTTPHeaderField: "Connection")
+            }
+            if let encodedBody {
+                request.httpMethod = "POST"
+                request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
+                request.httpBody = encodedBody
+            }
+            return request
+        }
+
+        func makeTestSession() -> URLSession {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+            configuration.urlCache = nil
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.protocolClasses = protocolClasses
+            return URLSession(configuration: configuration, delegate: Self.redirectGuard, delegateQueue: nil)
+        }
+
+        var currentSession: URLSession = protocolClasses != nil
+            ? makeTestSession()
+            : Direct115SessionPool.shared.activeSession()
+        let ownsCurrentSession = protocolClasses != nil
         defer {
-            if ephemeral { session.finishTasksAndInvalidate() }
+            if ownsCurrentSession { currentSession.finishTasksAndInvalidate() }
         }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = timeout
-        request.setValue(cookie, forHTTPHeaderField: "Cookie")
-        request.setValue(userAgent ?? Self.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("https://115.com/", forHTTPHeaderField: "Referer")
-        if let form {
-            request.httpMethod = "POST"
-            request.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Self.formBody(form).data(using: .utf8)
+
+        var lastError: Error = URLError(.networkConnectionLost)
+        for attempt in 0...retryCount {
+            try Task.checkCancellation()
+            let request = makeRequest(closeConnection: preferFreshConnection || attempt > 0)
+            do {
+                let (data, response) = try await currentSession.data(for: request)
+                guard let http = response as? HTTPURLResponse else { throw APIError.server("115 响应无效") }
+                return (data, http)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                let retryable = Self.isRetryableConnectionError(error)
+                // 即使本次不重试，一旦连接池出现 -1005 等断连也立刻轮换，避免后续请求继续复用到半关/失效套接字。
+                if retryable, !ownsCurrentSession {
+                    currentSession = Direct115SessionPool.shared.rotateSession(replacing: currentSession)
+                }
+                guard attempt < retryCount, retryable else {
+                    throw error
+                }
+                let delay = configuredDelays[attempt]
+                if delay > 0 {
+                    try await Task.sleep(nanoseconds: delay)
+                }
+                try Task.checkCancellation()
+                if ownsCurrentSession {
+                    currentSession.finishTasksAndInvalidate()
+                    currentSession = makeTestSession()
+                }
+            }
         }
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw APIError.server("115 响应无效") }
-        return (data, http)
+        throw lastError
     }
 
     private static let formAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -385,11 +515,58 @@ struct Direct115Client: @unchecked Sendable {
     }
 }
 
+/// 托管可轮换的 115 临时连接池：禁用系统 Cookie 存储与 URLCache，遇到 `-1005` 断连时整体切换到新会话，
+/// 甩掉代理/运营商/服务端半关的 Keep-Alive 或 TLS 连接。
+private final class Direct115SessionPool: @unchecked Sendable {
+    static let shared = Direct115SessionPool()
+
+    private let lock = NSLock()
+    private let redirectGuard = RedirectGuard()
+    private var session: URLSession
+
+    private init() {
+        self.session = Self.makeSession(delegate: redirectGuard)
+    }
+
+    private static func makeSession(delegate: URLSessionDelegate) -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    func activeSession() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        return session
+    }
+
+    func rotateSession(replacing failedSession: URLSession) -> URLSession {
+        lock.lock()
+        guard session === failedSession else {
+            let current = session
+            lock.unlock()
+            return current
+        }
+        let previous = session
+        let replacement = Self.makeSession(delegate: redirectGuard)
+        session = replacement
+        lock.unlock()
+        previous.finishTasksAndInvalidate()
+        return replacement
+    }
+}
+
 /// 重定向至外部 CDN 时剥离 115 登录 Cookie；跳往 115 官方及自有 CDN 域名时保留 Cookie。
 private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         guard let url = request.url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { completionHandler(nil); return }
         var next = request
+        next.assumesHTTP3Capable = false
+        next.httpShouldHandleCookies = false
         if !Direct115Client.is115CookieHost(host) { next.setValue(nil, forHTTPHeaderField: "Cookie") }
         completionHandler(next)
     }

@@ -24,6 +24,30 @@ struct MagnetLink: Equatable, Sendable {
     /// 整理后的磁力链接，不含额外补充的公共 Tracker，用于保存记录和复制
     var uri: String { build(extraTrackers: [], dhtNodes: []) }
 
+    /// 交给 115 云离线的磁力链接：链接较短时原样保留；若携带大量 Tracker 导致体积过大，裁剪多余 Tracker 避免加密 POST 请求体膨胀触发网关/代理断连。
+    var cloudOfflineURI: String {
+        let full = uri
+        let maxBytes = 1024
+        guard full.utf8.count > maxBytes else { return full }
+        var parts = [isV2Only ? "xt=urn:btmh:1220\(infoHash)" : "xt=urn:btih:\(infoHash)"]
+        var usedBytes = "magnet:?".utf8.count + parts[0].utf8.count
+        if let displayName, !displayName.isEmpty {
+            let entry = "dn=\(Self.strictEncode(displayName))"
+            if usedBytes + entry.utf8.count + 1 <= maxBytes {
+                parts.append(entry)
+                usedBytes += entry.utf8.count + 1
+            }
+        }
+        var seen = Set<String>()
+        for tracker in trackers where seen.insert(tracker.lowercased()).inserted {
+            let entry = "tr=\(Self.strictEncode(tracker))"
+            guard usedBytes + entry.utf8.count + 1 <= maxBytes else { break }
+            parts.append(entry)
+            usedBytes += entry.utf8.count + 1
+        }
+        return "magnet:?" + parts.joined(separator: "&")
+    }
+
     /// 交给引擎的链接：补上公共 Tracker 和 DHT 引导节点，帮助更快找到节点
     func engineURI(publicTrackers: [String]) -> String {
         build(extraTrackers: publicTrackers, dhtNodes: Self.dhtBootstrapNodes)
