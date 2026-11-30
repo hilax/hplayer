@@ -504,12 +504,15 @@ enum PlaybackPanDecision: Equatable {
 /// 播放器画布单指滑动的方向锁定与死区基准计算：
 /// - 横滑阈值 8pt、竖滑阈值 12pt，避免起手瞬间轻微纵向滚动抢走横滑快进；
 /// - 与水平夹角约 50° 以内优先判为横滑（`dx >= dy * 0.84`）；
+/// - 横屏左右边缘起手采用更严格的横滑阈值（18pt / 45°），既防握持误触也不丢刻意从边缘向内滑的快进快退；
 /// - 锁定基准偏移按死区上限截断，慢滑起手零跳变，快速轻甩也不会把整段位移吞成 0；
 /// - 当某一方向被禁用或处于系统边缘保护区时，不因轻微抖动立即中止整次手势，仅在明确走入禁用方向（>= 36pt）时放弃。
 enum PlaybackPanResolver {
     static let horizontalLockDistance: CGFloat = 8
+    static let sideEdgeHorizontalLockDistance: CGFloat = 18
     static let verticalLockDistance: CGFloat = 12
     static let horizontalBias: CGFloat = 0.84
+    static let sideEdgeHorizontalBias: CGFloat = 1.0
     static let rejectCrossAxisDistance: CGFloat = 36
 
     static func deadzoneBase(_ delta: CGFloat, cap: CGFloat) -> CGFloat {
@@ -521,7 +524,9 @@ enum PlaybackPanResolver {
         translation: CGPoint,
         horizontalAllowed: Bool,
         verticalAllowed: Bool,
-        isEnded: Bool
+        isEnded: Bool,
+        horizontalThreshold: CGFloat = horizontalLockDistance,
+        horizontalBias: CGFloat = horizontalBias
     ) -> PlaybackPanDecision {
         guard horizontalAllowed || verticalAllowed else { return .reject }
         let dx = abs(translation.x)
@@ -529,17 +534,17 @@ enum PlaybackPanResolver {
 
         let horizontalLeaning = dx >= dy * horizontalBias
         if horizontalLeaning {
-            guard dx >= horizontalLockDistance else {
+            guard dx >= horizontalThreshold else {
                 return isEnded ? .reject : .undecided
             }
             if horizontalAllowed {
                 let base = CGPoint(
-                    x: deadzoneBase(translation.x, cap: horizontalLockDistance),
+                    x: deadzoneBase(translation.x, cap: horizontalThreshold),
                     y: translation.y
                 )
                 return .lock(axis: .horizontal, base: base)
             }
-            // 横滑不可用（例如靠左右边缘起手），仅当明显是纯横滑时才放弃，避免误杀随后的竖滑调节
+            // 横滑不可用（例如竖屏靠左右边缘起手），仅当明显是纯横滑时才放弃，避免误杀随后的竖滑调节
             if dx >= rejectCrossAxisDistance && dy < dx * 0.5 {
                 return .reject
             }
@@ -565,14 +570,17 @@ enum PlaybackPanResolver {
     }
 }
 
-/// 播放器专用拖动手势识别器：
-/// 1. 在 `touchesBegan` 精确记录落点（视图坐标与窗口坐标），消除 UIKit 滞回导致的起手点偏移与双重死区；
-/// 2. 持续追踪主触点末位置，确保 `.ended` 时总位移精确不归零；
-/// 3. 容忍全面屏横屏握持时的掌心/拇指搭边：当边缘存在静止触点且主画面区落入新触点时自动忽略边缘误触，
-///    同时不影响主画面区内的正常双指捏合手势。
-final class PlaybackPanGestureRecognizer: UIPanGestureRecognizer {
+/// 播放器专用单指拖动手势识别器（直接继承 `UIGestureRecognizer`，不依赖 `UIPanGestureRecognizer` 的内部黑盒计数与滞回）：
+/// 1. 在 `touchesBegan` 精确记录落点（视图坐标与窗口坐标），达到 8pt 横滑或 12pt 竖滑/总位移即刻 `.began`，消除双重死区；
+/// 2. 快速单帧轻甩（`touchesEnded` 时跨过阈值但之前尚未 `.began`）直接识别为 `.ended`，不会漏识别或误触发单击；
+/// 3. 单击/轻触抬手时保持 `.possible` 而非置 `.failed`，彻底消除双击等待窗口（约 350ms）期间拖动手势被锁死的死区；
+/// 4. 完整隔离全面屏横屏握持时的掌心/拇指搭边：边缘静止触点存在时主画面区新落指无缝接管，后续连续滑动也不受持续搭边干扰，
+///    同时主画面区内的正常双指落点会立即让位给双指捏合手势。
+final class PlaybackPanGestureRecognizer: UIGestureRecognizer {
     var bezelSideWidth: CGFloat = PlaybackGestureSurface.sideEdgeZone
     var bezelVerticalHeight: CGFloat = PlaybackGestureSurface.systemEdgeZone
+    var horizontalTriggerDistance: CGFloat = PlaybackPanResolver.horizontalLockDistance
+    var verticalTriggerDistance: CGFloat = PlaybackPanResolver.verticalLockDistance
     var onTouchDown: (() -> Void)?
 
     private(set) var trackedTouch: UITouch?
@@ -580,116 +588,190 @@ final class PlaybackPanGestureRecognizer: UIPanGestureRecognizer {
     private(set) var touchOriginInWindow: CGPoint?
     private(set) var lastTrackedLocationInView: CGPoint?
 
+    private var trackedTouchStartedInBezel = false
+    private var ignoredBezelTouches = Set<UITouch>()
+    private var recognizedPanOnCurrentTouch = false
+
+    /// 供单击/双击委托判断：当前触点正在拖动或刚刚通过单帧轻甩触发拖动，避免抬手时误触单击控制栏。
+    var shouldBlockTap: Bool {
+        if state == .began || state == .changed || state == .ended || recognizedPanOnCurrentTouch {
+            return true
+        }
+        guard let view, let origin = touchOriginInView, let current = currentTrackedLocation(in: view) else {
+            return false
+        }
+        let dx = abs(current.x - origin.x)
+        let dy = abs(current.y - origin.y)
+        return dx >= horizontalTriggerDistance || dy >= verticalTriggerDistance || hypot(dx, dy) >= verticalTriggerDistance
+    }
+
     static func isBezelEdge(pointInWindow: CGPoint, windowBounds: CGRect, sideWidth: CGFloat, verticalHeight: CGFloat) -> Bool {
         guard windowBounds.width > 0, windowBounds.height > 0 else { return false }
-        let nearSide = pointInWindow.x < sideWidth || pointInWindow.x > windowBounds.width - sideWidth
-        let nearVertical = pointInWindow.y < verticalHeight || pointInWindow.y > windowBounds.height - verticalHeight
+        let nearSide = sideWidth > 0 && (pointInWindow.x < sideWidth || pointInWindow.x > windowBounds.width - sideWidth)
+        let nearVertical = verticalHeight > 0 && (pointInWindow.y < verticalHeight || pointInWindow.y > windowBounds.height - verticalHeight)
         return nearSide || nearVertical
     }
 
     func totalTranslation(in view: UIView) -> CGPoint {
-        guard let origin = touchOriginInView else {
-            return translation(in: view)
-        }
-        let current: CGPoint
-        if let touch = trackedTouch, numberOfTouches > 0 {
-            current = touch.location(in: view)
-        } else if let last = lastTrackedLocationInView {
-            current = last
-        } else {
-            return translation(in: view)
+        guard let origin = touchOriginInView, let current = currentTrackedLocation(in: view) else {
+            return .zero
         }
         return CGPoint(x: current.x - origin.x, y: current.y - origin.y)
     }
 
+    override func location(in view: UIView?) -> CGPoint {
+        if let trackedTouch {
+            return trackedTouch.location(in: view)
+        }
+        if let lastTrackedLocationInView {
+            if let view, let ownView = self.view, view !== ownView {
+                return ownView.convert(lastTrackedLocationInView, to: view)
+            }
+            return lastTrackedLocationInView
+        }
+        return super.location(in: view)
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
         onTouchDown?()
 
+        // 已经在拖动过程中：忽略所有额外搭边或误触的新手指，保持当前拖动稳定不中断。
         if state == .began || state == .changed {
             for touch in touches {
+                ignoredBezelTouches.insert(touch)
                 ignore(touch, for: event)
             }
             return
         }
 
-        guard let view else {
-            super.touchesBegan(touches, with: event)
-            return
-        }
+        guard let view else { return }
 
         let incoming = Array(touches)
         let nonEdgeIncoming = incoming.filter { !isInBezelEdge($0, in: view) }
         let edgeIncoming = incoming.filter { isInBezelEdge($0, in: view) }
 
         if trackedTouch == nil {
-            if !nonEdgeIncoming.isEmpty && !edgeIncoming.isEmpty {
+            recognizedPanOnCurrentTouch = false
+            if nonEdgeIncoming.count == 1, let primary = nonEdgeIncoming.first {
                 for touch in edgeIncoming {
-                    ignore(touch, for: event)
+                    ignoredBezelTouches.insert(touch)
                 }
-                if nonEdgeIncoming.count == 1, let primary = nonEdgeIncoming.first {
-                    recordPrimaryTouch(primary, in: view)
-                }
-                super.touchesBegan(Set(nonEdgeIncoming), with: event)
+                recordPrimaryTouch(primary, in: view, inBezel: false)
                 return
             }
-            if incoming.count == 1, let primary = incoming.first {
-                recordPrimaryTouch(primary, in: view)
+            if nonEdgeIncoming.count >= 2 {
+                // 主画面区双指同时落下：立即让位给双指捏合手势。
+                clearTrackedTouch()
+                state = .failed
+                return
             }
-            super.touchesBegan(touches, with: event)
+            // 全部落在边缘区：单指暂记为主触点（允许从边缘向内主动滑动），多指则仅静默记为边缘握持触点。
+            if edgeIncoming.count == 1, let primary = edgeIncoming.first {
+                recordPrimaryTouch(primary, in: view, inBezel: true)
+            } else {
+                for touch in edgeIncoming {
+                    ignoredBezelTouches.insert(touch)
+                }
+            }
             return
         }
 
         if let existing = trackedTouch {
-            if isInBezelEdge(existing, in: view),
-               isNearlyStationary(existing, in: view),
-               !nonEdgeIncoming.isEmpty {
-                ignore(existing, for: event)
-                for touch in edgeIncoming {
-                    ignore(touch, for: event)
-                }
+            let existingIsBezel = trackedTouchStartedInBezel || isInBezelEdge(existing, in: view)
+            if existingIsBezel && isNearlyStationary(existing, in: view) {
                 if nonEdgeIncoming.count == 1, let primary = nonEdgeIncoming.first {
-                    recordPrimaryTouch(primary, in: view)
-                } else {
-                    clearTrackedTouch()
+                    // 边缘搭边触点还在屏幕上时，主画面区落入单指：无缝切换追踪主画面区触点。
+                    ignoredBezelTouches.insert(existing)
+                    for touch in edgeIncoming {
+                        ignoredBezelTouches.insert(touch)
+                    }
+                    recordPrimaryTouch(primary, in: view, inBezel: false)
+                    return
                 }
-                super.touchesBegan(Set(nonEdgeIncoming), with: event)
+                if nonEdgeIncoming.count >= 2 {
+                    clearTrackedTouch()
+                    state = .failed
+                    return
+                }
+                // 又来一个边缘握持触点：继续忽略。
+                for touch in edgeIncoming {
+                    ignoredBezelTouches.insert(touch)
+                }
                 return
             }
 
-            if !isInBezelEdge(existing, in: view), nonEdgeIncoming.isEmpty {
+            if !existingIsBezel && nonEdgeIncoming.isEmpty {
+                // 主画面区手指已落下，此时边缘出现掌心/拇指搭边：忽略边缘触点，不打断主画面区滑动。
                 for touch in edgeIncoming {
-                    ignore(touch, for: event)
+                    ignoredBezelTouches.insert(touch)
                 }
+                return
+            }
+
+            if !nonEdgeIncoming.isEmpty {
+                // 主画面区出现第二根手指：让位给双指捏合。
+                clearTrackedTouch()
+                state = .failed
                 return
             }
         }
-
-        super.touchesBegan(touches, with: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let trackedTouch, let view, touches.contains(trackedTouch) {
-            lastTrackedLocationInView = trackedTouch.location(in: view)
-        }
         super.touchesMoved(touches, with: event)
+        guard let trackedTouch, let view, touches.contains(trackedTouch) else { return }
+        lastTrackedLocationInView = trackedTouch.location(in: view)
+
+        if state == .began || state == .changed {
+            state = .changed
+            return
+        }
+
+        guard state == .possible else { return }
+        if crossesTriggerThreshold(in: view) {
+            recognizedPanOnCurrentTouch = true
+            state = .began
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let trackedTouch, let view, touches.contains(trackedTouch) {
+        super.touchesEnded(touches, with: event)
+        ignoredBezelTouches.subtract(touches)
+        guard let trackedTouch, touches.contains(trackedTouch) else { return }
+        if let view {
             lastTrackedLocationInView = trackedTouch.location(in: view)
         }
-        super.touchesEnded(touches, with: event)
-        if let trackedTouch, touches.contains(trackedTouch), state == .possible || state == .failed {
+
+        if state == .began || state == .changed {
+            state = .ended
+            return
+        }
+
+        if state == .possible {
+            if let view, crossesTriggerThreshold(in: view) {
+                // 快速单帧轻甩：touchesMoved 尚未来得及跨越阈值但抬手已明确滑动，直接按完整拖动提交。
+                recognizedPanOnCurrentTouch = true
+                state = .ended
+                return
+            }
+            // 未达到拖动阈值（单击/轻触）：仅清理触点并保持 `.possible`，
+            // 确保在双击等待窗口（~350ms）内紧接着起手滑动也能立即识别。
             clearTrackedTouch()
         }
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let trackedTouch, let view, touches.contains(trackedTouch) {
+        super.touchesCancelled(touches, with: event)
+        ignoredBezelTouches.subtract(touches)
+        guard let trackedTouch, touches.contains(trackedTouch) else { return }
+        if let view {
             lastTrackedLocationInView = trackedTouch.location(in: view)
         }
-        super.touchesCancelled(touches, with: event)
-        if let trackedTouch, touches.contains(trackedTouch), state == .possible || state == .failed {
+
+        if state == .began || state == .changed {
+            state = .cancelled
+        } else {
             clearTrackedTouch()
         }
     }
@@ -697,10 +779,29 @@ final class PlaybackPanGestureRecognizer: UIPanGestureRecognizer {
     override func reset() {
         super.reset()
         clearTrackedTouch()
+        ignoredBezelTouches.removeAll()
+        recognizedPanOnCurrentTouch = false
     }
 
-    private func recordPrimaryTouch(_ touch: UITouch, in view: UIView) {
+    private func currentTrackedLocation(in view: UIView) -> CGPoint? {
+        if let trackedTouch {
+            return trackedTouch.location(in: view)
+        }
+        return lastTrackedLocationInView
+    }
+
+    private func crossesTriggerThreshold(in view: UIView) -> Bool {
+        let delta = totalTranslation(in: view)
+        let dx = abs(delta.x)
+        let dy = abs(delta.y)
+        return dx >= horizontalTriggerDistance
+            || dy >= verticalTriggerDistance
+            || hypot(dx, dy) >= verticalTriggerDistance
+    }
+
+    private func recordPrimaryTouch(_ touch: UITouch, in view: UIView, inBezel: Bool) {
         trackedTouch = touch
+        trackedTouchStartedInBezel = inBezel
         let pointInView = touch.location(in: view)
         touchOriginInView = pointInView
         lastTrackedLocationInView = pointInView
@@ -713,6 +814,7 @@ final class PlaybackPanGestureRecognizer: UIPanGestureRecognizer {
 
     private func clearTrackedTouch() {
         trackedTouch = nil
+        trackedTouchStartedInBezel = false
         touchOriginInView = nil
         touchOriginInWindow = nil
         lastTrackedLocationInView = nil
@@ -731,7 +833,7 @@ final class PlaybackPanGestureRecognizer: UIPanGestureRecognizer {
     private func isNearlyStationary(_ touch: UITouch, in view: UIView) -> Bool {
         guard let origin = touchOriginInView else { return true }
         let current = touch.location(in: view)
-        return hypot(current.x - origin.x, current.y - origin.y) < 10
+        return hypot(current.x - origin.x, current.y - origin.y) < 18
     }
 }
 
@@ -765,8 +867,10 @@ struct PlaybackGestureSurface: UIViewRepresentable {
     static let systemEdgeZone: CGFloat = 44
     /// 离屏幕左右边缘这么近起手的横滑，多半是边缘手势或单手握持误触
     static let sideEdgeZone: CGFloat = 24
-    /// 双指捏合忽略左右极窄边框内的掌心搭边误触，避免把单指滑动劫持成捏合
+    /// 双指捏合在竖屏忽略左右极窄边框内的掌心搭边误触，避免把单指滑动劫持成捏合
     static let pinchBezelIgnoreZone: CGFloat = 16
+    /// 横屏长按倍速忽略上下极窄边框内的握持误触，避免掌心搭边误触发倍速并阻断拖动
+    static let longPressBezelVerticalZone: CGFloat = 24
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -779,7 +883,6 @@ struct PlaybackGestureSurface: UIViewRepresentable {
         view.accessibilityLabel = "播放画面"
 
         let pan = PlaybackPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
-        pan.maximumNumberOfTouches = 1
         pan.onTouchDown = { PlayerHaptics.prepareForSeek() }
         // 长按倍速和拖动是否同时识别由偏好控制：
         // - 滑动转进度拖动：同时识别，长按后一滑立刻退出倍速并接管拖动；
@@ -799,17 +902,19 @@ struct PlaybackGestureSurface: UIViewRepresentable {
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         doubleTap.isEnabled = doubleTapEnabled
+        doubleTap.delegate = context.coordinator
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap))
-        // A drag, pinch, or long press must never also toggle the controls when the finger lifts.
-        tap.require(toFail: pan)
+        tap.delegate = context.coordinator
+        // 不再使用 `tap.require(toFail: pan)` / `doubleTap.require(toFail: pan)`：
+        // 否则单击抬手后在双击等待窗口（约 350ms）内，`pan` 会被 UIKit 锁死在 `.failed` 状态，
+        // 期间紧接着滑动 seek 会被完全吞掉。防误触改由 pan 互斥 + `shouldBlockTap` 委托保证。
         tap.require(toFail: doubleTap)
         tap.require(toFail: longPress)
         tap.require(toFail: pinch)
-        doubleTap.require(toFail: pan)
-        doubleTap.require(toFail: pinch)
 
         context.coordinator.panRecognizer = pan
+        context.coordinator.tapRecognizer = tap
         context.coordinator.doubleTapRecognizer = doubleTap
         context.coordinator.longPressRecognizer = longPress
         context.coordinator.pinchRecognizer = pinch
@@ -850,15 +955,18 @@ struct PlaybackGestureSurface: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var parent: PlaybackGestureSurface
         weak var panRecognizer: PlaybackPanGestureRecognizer?
+        weak var tapRecognizer: UITapGestureRecognizer?
         weak var doubleTapRecognizer: UITapGestureRecognizer?
         weak var longPressRecognizer: UILongPressGestureRecognizer?
         weak var pinchRecognizer: UIPinchGestureRecognizer?
 
         private var boostActive = false
+        private var panBeganDelivered = false
         private var panOrigin = CGPoint.zero
         private var panStartsAtSystemEdge = false
         private var panStartsAtSideEdge = false
         private var longPressOrigin = CGPoint.zero
+        private var suppressTapUntilUptime: TimeInterval = 0
 
         init(_ parent: PlaybackGestureSurface) { self.parent = parent }
 
@@ -869,21 +977,55 @@ struct PlaybackGestureSurface: UIViewRepresentable {
                     return false
                 }
             }
-            return true
-        }
-
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            if gestureRecognizer === pinchRecognizer,
-               let view = gestureRecognizer.view,
-               let window = view.window,
-               window.bounds.width >= 300 {
-                let point = touch.location(in: window)
-                let margin = PlaybackGestureSurface.pinchBezelIgnoreZone
-                if point.x < margin || point.x > window.bounds.width - margin {
+            if gestureRecognizer === tapRecognizer || gestureRecognizer === doubleTapRecognizer {
+                if panRecognizer?.shouldBlockTap == true {
+                    return false
+                }
+                if ProcessInfo.processInfo.systemUptime < suppressTapUntilUptime {
                     return false
                 }
             }
             return true
+        }
+
+        func shouldReceiveTouch(
+            for gestureRecognizer: UIGestureRecognizer,
+            at pointInWindow: CGPoint,
+            windowBounds: CGRect
+        ) -> Bool {
+            guard windowBounds.width >= 300, windowBounds.height > 0 else { return true }
+            let isLandscape = windowBounds.width > windowBounds.height
+            if gestureRecognizer === pinchRecognizer {
+                // 横屏时让捏合忽略与拖动完全一致的整圈边框区（左右 24pt + 上下 44pt），
+                // 防止横屏握持时掌心/指腹搭在底角或侧边把单指横滑劫持成无反应的隐形捏合。
+                let sideWidth = isLandscape ? PlaybackGestureSurface.sideEdgeZone : PlaybackGestureSurface.pinchBezelIgnoreZone
+                let verticalHeight: CGFloat = isLandscape ? PlaybackGestureSurface.systemEdgeZone : 0
+                return !PlaybackPanGestureRecognizer.isBezelEdge(
+                    pointInWindow: pointInWindow,
+                    windowBounds: windowBounds,
+                    sideWidth: sideWidth,
+                    verticalHeight: verticalHeight
+                )
+            }
+            if gestureRecognizer === longPressRecognizer, isLandscape {
+                // 横屏时忽略极窄边框内的握持静止触点，避免误触发长按倍速并抢走后续拖动。
+                return !PlaybackPanGestureRecognizer.isBezelEdge(
+                    pointInWindow: pointInWindow,
+                    windowBounds: windowBounds,
+                    sideWidth: PlaybackGestureSurface.sideEdgeZone,
+                    verticalHeight: PlaybackGestureSurface.longPressBezelVerticalZone
+                )
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let view = gestureRecognizer.view, let window = view.window else { return true }
+            return shouldReceiveTouch(
+                for: gestureRecognizer,
+                at: touch.location(in: window),
+                windowBounds: window.bounds
+            )
         }
 
         /// 仅在开启「滑动转进度拖动」时允许拖动和长按倍速同时识别；其余组合保持系统互斥
@@ -891,12 +1033,16 @@ struct PlaybackGestureSurface: UIViewRepresentable {
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
             guard parent.allowSimultaneousPanWithLongPress else { return false }
             let pair = [gestureRecognizer, other]
-            return pair.contains { $0 is UIPanGestureRecognizer } && pair.contains { $0 is UILongPressGestureRecognizer }
+            return pair.contains { $0 === panRecognizer } && pair.contains { $0 === longPressRecognizer }
         }
 
-        @objc func tap() { parent.onTap() }
+        @objc func tap() {
+            guard ProcessInfo.processInfo.systemUptime >= suppressTapUntilUptime else { return }
+            parent.onTap()
+        }
 
         @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
+            guard ProcessInfo.processInfo.systemUptime >= suppressTapUntilUptime else { return }
             guard let view = recognizer.view else {
                 parent.onDoubleTap()
                 return
@@ -932,46 +1078,71 @@ struct PlaybackGestureSurface: UIViewRepresentable {
             }
         }
 
-        @objc func pan(_ recognizer: UIPanGestureRecognizer) {
-            guard let view = recognizer.view else { return }
-            let playbackPan = recognizer as? PlaybackPanGestureRecognizer
-            let translation = playbackPan?.totalTranslation(in: view) ?? recognizer.translation(in: view)
-            if recognizer.state == .began {
-                if let exactOrigin = playbackPan?.touchOriginInView {
-                    panOrigin = exactOrigin
-                } else {
-                    let location = recognizer.location(in: view)
-                    panOrigin = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
-                }
-                if boostActive {
-                    parent.onBoost(false)
-                    boostActive = false
-                }
-                // 按整块屏幕算起手点离上下 / 左右边缘多远（播放画面不一定占满屏幕）
-                if let window = view.window {
-                    let start = playbackPan?.touchOriginInWindow ?? view.convert(panOrigin, to: window)
-                    let verticalZone = PlaybackGestureSurface.systemEdgeZone
-                    let sideZone = PlaybackGestureSurface.sideEdgeZone
-                    panStartsAtSystemEdge = start.y < verticalZone || start.y > window.bounds.height - verticalZone
-                    panStartsAtSideEdge = start.x < sideZone || start.x > window.bounds.width - sideZone
-                } else {
-                    panStartsAtSystemEdge = false
-                    panStartsAtSideEdge = false
-                }
-            } else if recognizer.state == .changed, boostActive {
+        private func beginPanSession(_ recognizer: PlaybackPanGestureRecognizer, in view: UIView, translation: CGPoint) {
+            panBeganDelivered = true
+            if let exactOrigin = recognizer.touchOriginInView {
+                panOrigin = exactOrigin
+            } else {
+                let location = recognizer.location(in: view)
+                panOrigin = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+            }
+            if boostActive {
                 parent.onBoost(false)
                 boostActive = false
             }
-            let event = PlaybackPanEvent(
-                state: recognizer.state,
+            // 按整块屏幕算起手点离上下 / 左右边缘多远（播放画面不一定占满屏幕）
+            if let window = view.window {
+                let start = recognizer.touchOriginInWindow ?? view.convert(panOrigin, to: window)
+                let verticalZone = PlaybackGestureSurface.systemEdgeZone
+                let sideZone = PlaybackGestureSurface.sideEdgeZone
+                panStartsAtSystemEdge = start.y < verticalZone || start.y > window.bounds.height - verticalZone
+                panStartsAtSideEdge = start.x < sideZone || start.x > window.bounds.width - sideZone
+            } else {
+                panStartsAtSystemEdge = false
+                panStartsAtSideEdge = false
+            }
+        }
+
+        private func makePanEvent(state: UIGestureRecognizer.State, translation: CGPoint, in view: UIView) -> PlaybackPanEvent {
+            PlaybackPanEvent(
+                state: state,
                 origin: panOrigin,
                 translation: translation,
                 size: view.bounds.size,
                 startsAtSystemEdge: panStartsAtSystemEdge,
                 startsAtSideEdge: panStartsAtSideEdge
             )
-            parent.onPan(event)
+        }
+
+        @objc func pan(_ recognizer: PlaybackPanGestureRecognizer) {
+            guard let view = recognizer.view else { return }
+            let translation = recognizer.totalTranslation(in: view)
+
+            if recognizer.state == .began {
+                beginPanSession(recognizer, in: view, translation: translation)
+                parent.onPan(makePanEvent(state: .began, translation: translation, in: view))
+                return
+            }
+
+            if recognizer.state == .ended && !panBeganDelivered {
+                // 单帧快速轻甩：补齐 `.began` + `.ended` 生命周期，同时短暂抑制同帧残留 tap。
+                suppressTapUntilUptime = ProcessInfo.processInfo.systemUptime + 0.05
+                beginPanSession(recognizer, in: view, translation: translation)
+                parent.onPan(makePanEvent(state: .began, translation: translation, in: view))
+                parent.onPan(makePanEvent(state: .ended, translation: translation, in: view))
+                panBeganDelivered = false
+                panStartsAtSystemEdge = false
+                panStartsAtSideEdge = false
+                return
+            }
+
+            if recognizer.state == .changed, boostActive {
+                parent.onBoost(false)
+                boostActive = false
+            }
+            parent.onPan(makePanEvent(state: recognizer.state, translation: translation, in: view))
             if recognizer.state == .ended || recognizer.state == .cancelled || recognizer.state == .failed {
+                panBeganDelivered = false
                 panStartsAtSystemEdge = false
                 panStartsAtSideEdge = false
             }

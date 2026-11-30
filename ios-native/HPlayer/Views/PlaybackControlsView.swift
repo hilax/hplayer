@@ -3766,12 +3766,22 @@ struct PlaybackControlsView: View {
             return
         }
         if locked && gestureSettings.lockDisablesAllGestures {
-            if state == .ended { endPanScrub() }
+            if state == .ended {
+                endPanScrub()
+                seekCancelled = false
+                panActive = false
+                panKind = nil
+            }
             return
         }
         guard !showList, quickMenu == nil, popover == nil, !closing, size.width > 0, size.height > 0 else {
             // 横滑到一半被别的面板打断：进度条别停在半路
-            if state == .ended { endPanScrub() }
+            if state == .ended {
+                endPanScrub()
+                seekCancelled = false
+                panActive = false
+                panKind = nil
+            }
             return
         }
         if state == .began {
@@ -3795,14 +3805,23 @@ struct PlaybackControlsView: View {
                 width: size.width,
                 isLandscape: isLandscapeWindow
             )
-            let horizontalAllowed = !event.startsAtSideEdge && gestureSettings.horizontalSeekEnabled
+            // 横屏无侧滑返回系统手势，左右边缘起手改用更严格的 18pt 横滑阈值，避免刻意从边缘向内滑被完全拒识
+            let horizontalAllowed = gestureSettings.horizontalSeekEnabled && (isLandscapeWindow || !event.startsAtSideEdge)
             let verticalAllowed = !locked && !event.startsAtSystemEdge && verticalAction != .off
+            let horizontalThreshold = (isLandscapeWindow && event.startsAtSideEdge)
+                ? PlaybackPanResolver.sideEdgeHorizontalLockDistance
+                : PlaybackPanResolver.horizontalLockDistance
+            let horizontalBias = (isLandscapeWindow && event.startsAtSideEdge)
+                ? PlaybackPanResolver.sideEdgeHorizontalBias
+                : PlaybackPanResolver.horizontalBias
 
             let decision = PlaybackPanResolver.resolve(
                 translation: translation,
                 horizontalAllowed: horizontalAllowed,
                 verticalAllowed: verticalAllowed,
-                isEnded: state == .ended
+                isEnded: state == .ended,
+                horizontalThreshold: horizontalThreshold,
+                horizontalBias: horizontalBias
             )
             switch decision {
             case .undecided:
