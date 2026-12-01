@@ -488,7 +488,12 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         let finger2 = SyntheticTouch(location: CGPoint(x: 520, y: 200))
         pan.touchesBegan([finger1], with: event)
         pan.touchesBegan([finger2], with: event)
-        XCTAssertEqual(pan.state, .failed, "Two main-area touches must yield to pinch")
+        // UIKit may reset the failed state immediately when no touches came through its dispatcher.
+        XCTAssertNil(pan.trackedTouch, "A second main-area touch must release the first for pinch")
+        finger1.mockLocationInWindow = CGPoint(x: 290, y: 200)
+        finger2.mockLocationInWindow = CGPoint(x: 550, y: 200)
+        pan.touchesMoved([finger1, finger2], with: event)
+        XCTAssertNil(pan.drag, "Moving the two fingers apart must not start a seek")
 
         // Pinch and long-press reject landscape bezel touches so resting palms cannot hijack seek
         XCTAssertFalse(coordinator.shouldReceiveTouch(for: pinch, at: CGPoint(x: 20, y: 200), windowBounds: window.bounds))
