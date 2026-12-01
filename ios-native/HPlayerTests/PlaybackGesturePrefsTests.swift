@@ -363,18 +363,13 @@ final class PlaybackGesturePrefsTests: XCTestCase {
             onPan: { deliveredEvents.append($0) }
         )
         let coordinator = surface.makeCoordinator()
-        let pan = PlaybackPanGestureRecognizer(target: coordinator, action: #selector(PlaybackGestureSurface.Coordinator.pan(_:)))
-        pan.configurationAt = { _, _ in
-            PlaybackPanConfiguration(isLandscape: true, horizontalSeekEnabled: true, verticalAction: .brightness)
-        }
+        var pan = attachLandscapePan(to: surfaceView, coordinator: coordinator)
         let tap = UITapGestureRecognizer()
         let doubleTap = UITapGestureRecognizer()
         let longPress = UILongPressGestureRecognizer()
-        coordinator.panRecognizer = pan
         coordinator.tapRecognizer = tap
         coordinator.doubleTapRecognizer = doubleTap
         coordinator.longPressRecognizer = longPress
-        surfaceView.addGestureRecognizer(pan)
 
         // A brief diagonal wobble leaves both native tap recognizers eligible.
         let tapTouch = SyntheticTouch(location: CGPoint(x: 420, y: 200))
@@ -416,9 +411,9 @@ final class PlaybackGesturePrefsTests: XCTestCase {
 
         pan.touchesEnded([swipeTouch], with: event)
         XCTAssertEqual(pan.state, .ended)
-        pan.reset()
 
         // A flick crossing the threshold on lift still delivers one complete drag.
+        pan = attachLandscapePan(to: surfaceView, coordinator: coordinator)
         deliveredEvents.removeAll()
         let flickTouch = SyntheticTouch(location: CGPoint(x: 400, y: 200))
         pan.touchesBegan([flickTouch], with: event)
@@ -454,16 +449,11 @@ final class PlaybackGesturePrefsTests: XCTestCase {
             onPan: { _ in }
         )
         let coordinator = surface.makeCoordinator()
-        let pan = PlaybackPanGestureRecognizer()
-        pan.configurationAt = { _, _ in
-            PlaybackPanConfiguration(isLandscape: true, horizontalSeekEnabled: true, verticalAction: .brightness)
-        }
+        var pan = attachLandscapePan(to: surfaceView, coordinator: coordinator)
         let pinch = UIPinchGestureRecognizer()
         let longPress = UILongPressGestureRecognizer()
-        coordinator.panRecognizer = pan
         coordinator.pinchRecognizer = pinch
         coordinator.longPressRecognizer = longPress
-        surfaceView.addGestureRecognizer(pan)
 
         let event = UIEvent()
 
@@ -491,15 +481,14 @@ final class PlaybackGesturePrefsTests: XCTestCase {
 
         pan.touchesEnded([thumbTouch], with: event)
         XCTAssertEqual(pan.state, .ended)
-        pan.reset()
 
         // Genuine two-finger touch in main content area still yields to pinch
+        pan = attachLandscapePan(to: surfaceView, coordinator: coordinator)
         let finger1 = SyntheticTouch(location: CGPoint(x: 320, y: 200))
         let finger2 = SyntheticTouch(location: CGPoint(x: 520, y: 200))
         pan.touchesBegan([finger1], with: event)
         pan.touchesBegan([finger2], with: event)
         XCTAssertEqual(pan.state, .failed, "Two main-area touches must yield to pinch")
-        pan.reset()
 
         // Pinch and long-press reject landscape bezel touches so resting palms cannot hijack seek
         XCTAssertFalse(coordinator.shouldReceiveTouch(for: pinch, at: CGPoint(x: 20, y: 200), windowBounds: window.bounds))
@@ -509,6 +498,7 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         XCTAssertFalse(coordinator.shouldReceiveTouch(for: longPress, at: CGPoint(x: 200, y: 385), windowBounds: window.bounds))
         XCTAssertTrue(coordinator.shouldReceiveTouch(for: longPress, at: CGPoint(x: 400, y: 200), windowBounds: window.bounds))
 
+        pan = attachLandscapePan(to: surfaceView, coordinator: coordinator)
         let edgeTap = SyntheticTouch(location: CGPoint(x: 10, y: 200))
         pan.touchesBegan([edgeTap], with: event)
         edgeTap.mockLocationInWindow = CGPoint(x: 22, y: 202)
@@ -526,5 +516,22 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         XCTAssertEqual(pan.state, .began)
         XCTAssertTrue(pan.shouldBlockTap)
         pan.touchesEnded([edgeSwipe], with: event)
+    }
+
+    private func attachLandscapePan(
+        to view: UIView,
+        coordinator: PlaybackGestureSurface.Coordinator
+    ) -> PlaybackPanGestureRecognizer {
+        // Synthetic touch calls bypass UIKit's return to .possible between completed sequences.
+        if let previous = coordinator.panRecognizer {
+            view.removeGestureRecognizer(previous)
+        }
+        let pan = PlaybackPanGestureRecognizer()
+        pan.configurationAt = { _, _ in
+            PlaybackPanConfiguration(isLandscape: true, horizontalSeekEnabled: true, verticalAction: .brightness)
+        }
+        coordinator.panRecognizer = pan
+        view.addGestureRecognizer(pan)
+        return pan
     }
 }
