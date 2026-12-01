@@ -20,6 +20,7 @@ on:
           - web-sources
           - navigation
           - navigation-details
+          - playback-gestures
   push:
     branches: [main, 'feat/*']
 
@@ -207,6 +208,13 @@ jobs:
               -only-testing:HPlayerUITests/AnimeNavigationUITests
               -only-testing:HPlayerUITests/CloudNavigationUITests
               -only-testing:HPlayerUITests/TabBarUITests/testBackButtonReturnsEachTabWithItsNativeBar
+            )
+          elif [[ "$HPLAYER_TEST_SCOPE" == 'playback-gestures' ]]; then
+            test_filters=(
+              -only-testing:HPlayerTests/PlaybackGesturePrefsTests
+              -only-testing:HPlayerUITests/PlaybackUITests/testLandscapeTapAndSeekCanFollowEachOther
+              -only-testing:HPlayerUITests/PlaybackUITests/testScreenSeekingKeepsControlsHiddenInLandscape
+              -only-testing:HPlayerUITests/PlaybackUITests/testScreenSeekingKeepsControlsHiddenInPortrait
             )
           fi
           echo "Simulator test scope: $HPLAYER_TEST_SCOPE"

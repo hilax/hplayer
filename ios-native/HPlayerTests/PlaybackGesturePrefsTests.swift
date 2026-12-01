@@ -364,6 +364,9 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         )
         let coordinator = surface.makeCoordinator()
         let pan = PlaybackPanGestureRecognizer(target: coordinator, action: #selector(PlaybackGestureSurface.Coordinator.pan(_:)))
+        pan.configurationAt = { _, _ in
+            PlaybackPanConfiguration(isLandscape: true, horizontalSeekEnabled: true, verticalAction: .brightness)
+        }
         let tap = UITapGestureRecognizer()
         let doubleTap = UITapGestureRecognizer()
         let longPress = UILongPressGestureRecognizer()
@@ -373,38 +376,49 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         coordinator.longPressRecognizer = longPress
         surfaceView.addGestureRecognizer(pan)
 
-        // 1. Short tap (< 8pt) must keep pan in .possible (never .failed during double-tap window)
+        // A brief diagonal wobble leaves both native tap recognizers eligible.
         let tapTouch = SyntheticTouch(location: CGPoint(x: 420, y: 200))
         let event = UIEvent()
         pan.touchesBegan([tapTouch], with: event)
-        tapTouch.mockLocationInWindow = CGPoint(x: 422, y: 201)
+        tapTouch.mockLocationInWindow = CGPoint(x: 428, y: 211)
         pan.touchesMoved([tapTouch], with: event)
+        XCTAssertEqual(pan.state, .possible)
+        XCTAssertTrue(coordinator.gestureRecognizerShouldBegin(doubleTap))
         pan.touchesEnded([tapTouch], with: event)
         XCTAssertEqual(pan.state, .possible, "A short tap must leave pan immediately ready for a follow-up swipe")
         XCTAssertFalse(pan.shouldBlockTap)
         XCTAssertTrue(coordinator.gestureRecognizerShouldBegin(tap))
         XCTAssertTrue(coordinator.gestureRecognizerShouldBegin(doubleTap))
 
-        // 2. Immediate follow-up swipe begins cleanly at 8pt and blocks tap/doubleTap
+        // A follow-up swipe can start diagonally before settling into a horizontal drag.
         let swipeTouch = SyntheticTouch(location: CGPoint(x: 360, y: 200))
         pan.touchesBegan([swipeTouch], with: event)
-        swipeTouch.mockLocationInWindow = CGPoint(x: 370, y: 201)
+        swipeTouch.mockLocationInWindow = CGPoint(x: 372, y: 215)
+        pan.touchesMoved([swipeTouch], with: event)
+        XCTAssertEqual(pan.state, .possible)
+        XCTAssertFalse(pan.shouldBlockTap)
+
+        swipeTouch.mockLocationInWindow = CGPoint(x: 385, y: 215)
         pan.touchesMoved([swipeTouch], with: event)
         XCTAssertEqual(pan.state, .began)
+        let lockedDrag = pan.drag
+        XCTAssertEqual(lockedDrag?.kind, .seek)
+        XCTAssertEqual(lockedDrag?.base, CGPoint(x: 10, y: 15))
         XCTAssertTrue(pan.shouldBlockTap)
         XCTAssertFalse(coordinator.gestureRecognizerShouldBegin(tap))
         XCTAssertFalse(coordinator.gestureRecognizerShouldBegin(doubleTap))
 
-        swipeTouch.mockLocationInWindow = CGPoint(x: 440, y: 202)
+        swipeTouch.mockLocationInWindow = CGPoint(x: 440, y: 310)
         pan.touchesMoved([swipeTouch], with: event)
         XCTAssertEqual(pan.state, .changed)
         XCTAssertEqual(pan.totalTranslation(in: surfaceView).x, 80, accuracy: 0.01)
+        XCTAssertEqual(pan.drag, lockedDrag, "A recognized drag keeps its direction and start offset")
 
         pan.touchesEnded([swipeTouch], with: event)
         XCTAssertEqual(pan.state, .ended)
         pan.reset()
 
-        // 3. Fast single-frame flick (no touchesMoved past threshold before touchesEnded) still recognizes and delivers .began + .ended
+        // A flick crossing the threshold on lift still delivers one complete drag.
         deliveredEvents.removeAll()
         let flickTouch = SyntheticTouch(location: CGPoint(x: 400, y: 200))
         pan.touchesBegan([flickTouch], with: event)
@@ -413,8 +427,13 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         XCTAssertEqual(pan.state, .ended)
         coordinator.pan(pan)
         XCTAssertEqual(deliveredEvents.map(\.state), [.began, .ended])
+        XCTAssertEqual(deliveredEvents.first?.drag.kind, .seek)
+        XCTAssertEqual(deliveredEvents.last?.drag, deliveredEvents.first?.drag)
+        XCTAssertEqual(deliveredEvents.first?.drag.base.x, 10)
         XCTAssertEqual(deliveredEvents.last?.translation.x ?? 0, 32, accuracy: 0.01)
         XCTAssertFalse(coordinator.gestureRecognizerShouldBegin(tap), "Fast flick must suppress tap on the same touch")
+        pan.reset()
+        XCTAssertTrue(coordinator.gestureRecognizerShouldBegin(doubleTap), "A finished flick must leave the next double tap eligible")
 
         // 4. Simultaneous pan + longPress delegate pairing works with direct UIGestureRecognizer subclass
         XCTAssertTrue(coordinator.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: longPress))
@@ -436,6 +455,9 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         )
         let coordinator = surface.makeCoordinator()
         let pan = PlaybackPanGestureRecognizer()
+        pan.configurationAt = { _, _ in
+            PlaybackPanConfiguration(isLandscape: true, horizontalSeekEnabled: true, verticalAction: .brightness)
+        }
         let pinch = UIPinchGestureRecognizer()
         let longPress = UILongPressGestureRecognizer()
         coordinator.panRecognizer = pan
@@ -487,25 +509,22 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         XCTAssertFalse(coordinator.shouldReceiveTouch(for: longPress, at: CGPoint(x: 200, y: 385), windowBounds: window.bounds))
         XCTAssertTrue(coordinator.shouldReceiveTouch(for: longPress, at: CGPoint(x: 400, y: 200), windowBounds: window.bounds))
 
-        // Landscape side-edge horizontal seek: tiny 10pt jitter stays undecided, deliberate 30pt inward swipe locks
-        let edgeJitter = PlaybackPanResolver.resolve(
-            translation: CGPoint(x: 10, y: 1),
-            horizontalAllowed: true,
-            verticalAllowed: true,
-            isEnded: false,
-            horizontalThreshold: PlaybackPanResolver.sideEdgeHorizontalLockDistance,
-            horizontalBias: PlaybackPanResolver.sideEdgeHorizontalBias
-        )
-        XCTAssertEqual(edgeJitter, .undecided)
+        let edgeTap = SyntheticTouch(location: CGPoint(x: 10, y: 200))
+        pan.touchesBegan([edgeTap], with: event)
+        edgeTap.mockLocationInWindow = CGPoint(x: 22, y: 202)
+        pan.touchesMoved([edgeTap], with: event)
+        XCTAssertEqual(pan.state, .possible)
+        XCTAssertFalse(pan.shouldBlockTap)
+        pan.touchesEnded([edgeTap], with: event)
+        XCTAssertEqual(pan.state, .possible)
+        XCTAssertFalse(pan.shouldBlockTap)
 
-        let edgeSwipe = PlaybackPanResolver.resolve(
-            translation: CGPoint(x: 30, y: 4),
-            horizontalAllowed: true,
-            verticalAllowed: true,
-            isEnded: false,
-            horizontalThreshold: PlaybackPanResolver.sideEdgeHorizontalLockDistance,
-            horizontalBias: PlaybackPanResolver.sideEdgeHorizontalBias
-        )
-        XCTAssertEqual(edgeSwipe, .lock(axis: .horizontal, base: CGPoint(x: 18, y: 4)))
+        let edgeSwipe = SyntheticTouch(location: CGPoint(x: 10, y: 200))
+        pan.touchesBegan([edgeSwipe], with: event)
+        edgeSwipe.mockLocationInWindow = CGPoint(x: 40, y: 204)
+        pan.touchesMoved([edgeSwipe], with: event)
+        XCTAssertEqual(pan.state, .began)
+        XCTAssertTrue(pan.shouldBlockTap)
+        pan.touchesEnded([edgeSwipe], with: event)
     }
 }

@@ -9,6 +9,50 @@ final class PlaybackUITests: XCTestCase {
         checkScreenSeekingKeepsControlsHidden(portrait: true)
     }
 
+    func testLandscapeTapAndSeekCanFollowEachOther() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["HPLAYER_UI_TEST_URL"] = "http://127.0.0.1:8765/range/seek-fixture.mp4"
+        app.launchEnvironment["HPLAYER_UI_TEST_115_HEADERS"] = "1"
+        app.launchEnvironment["HPLAYER_UI_TEST_115_COOKIE"] = "UID=ui-test; CID=ui-test; SEID=ui-test; KID=ui-test"
+        app.launchEnvironment["HPLAYER_UI_TEST_KEEP_CONTROLS_VISIBLE"] = "1"
+        app.launch()
+
+        let surface = app.otherElements["playback.surface"]
+        let playPause = app.buttons["playback.playPause"]
+        XCTAssertTrue(wait(timeout: 30) {
+            surface.exists && self.isLandscape(app) && (playPause.value as? String) == "playing"
+                && self.metric("time", surface: surface) > 1 && app.sliders.firstMatch.isEnabled
+        }, "Landscape playback must be ready to seek")
+
+        let center = surface.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.42))
+        let before = metric("time", surface: surface)
+        // Send the inputs in order without polling for a UI change between gestures.
+        center.tap()
+        swipe(surface, from: CGVector(dx: 0.5, dy: 0.42), to: CGVector(dx: 0.8, dy: 0.46))
+        center.doubleTap()
+        XCTAssertTrue(wait {
+            (surface.value as? String)?.hasPrefix("快进 + ") == true
+                && self.metric("time", surface: surface) > before + 5
+        }, "A swipe following a tap must seek forward")
+        assertControlsStayHidden(in: app)
+        revealPlaybackControls(in: app, surface: surface)
+        XCTAssertTrue(wait { (playPause.value as? String) == "paused" }, "A double tap after seeking must pause")
+
+        center.tap()
+        XCTAssertTrue(wait { !playPause.exists }, "Start the reverse sequence with controls hidden")
+        let afterForward = metric("time", surface: surface)
+        swipe(surface, from: CGVector(dx: 0.8, dy: 0.46), to: CGVector(dx: 0.45, dy: 0.42))
+        center.doubleTap()
+        XCTAssertTrue(wait {
+            (surface.value as? String)?.hasPrefix("快退 - ") == true
+                && self.metric("time", surface: surface) < afterForward - 5
+        }, "A left swipe must seek backward")
+        assertControlsStayHidden(in: app)
+        revealPlaybackControls(in: app, surface: surface)
+        XCTAssertTrue(wait { (playPause.value as? String) == "playing" }, "A double tap after seeking must resume")
+    }
+
     private func checkScreenSeekingKeepsControlsHidden(portrait: Bool) {
         continueAfterFailure = false
         let app = XCUIApplication()

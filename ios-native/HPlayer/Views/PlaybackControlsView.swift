@@ -295,10 +295,6 @@ struct PlaybackControlsView: View {
     @State private var adjustmentStartVolume = 1.0
     @State private var adjustmentHideTask: Task<Void, Never>?
     @State private var panKind: PlaybackAdjustment.Kind?
-    /// 一次拖动手势是否还在处理中；方向锁定之前 panKind 为空，不能靠它判断。
-    @State private var panActive = false
-    /// 方向锁定时手指已经走过的死区基准偏移，后面的调节量从这里开始算，慢滑起手不跳变、快甩也不丢位移。
-    @State private var panBase = CGPoint.zero
     @State private var lastAdjustment = ""
     @State private var originalBrightness: CGFloat?
     @State private var brightnessLevel: Double = 0.5
@@ -1731,6 +1727,9 @@ struct PlaybackControlsView: View {
                     onDoubleTapAt: handleDoubleTap,
                     onBoost: setBoost,
                     onLongPressDrag: handleLongPressDrag,
+                    panConfigurationAt: { origin, size in
+                        panConfiguration(at: origin, size: size, landscape: landscape)
+                    },
                     onPan: handlePan,
                     onPinch: handlePinch
                 )
@@ -3624,7 +3623,7 @@ struct PlaybackControlsView: View {
         if locked && gestureSettings.lockDisablesAllGestures { return false }
         guard gestureSettings.longPressBoostEnabled,
               !showList, quickMenu == nil, popover == nil, !closing,
-              !panActive, panKind == nil else { return false }
+              panKind == nil else { return false }
         return playback.playing || boostLocked
     }
 
@@ -3637,7 +3636,7 @@ struct PlaybackControlsView: View {
             }
             if locked && gestureSettings.lockDisablesAllGestures { return }
             guard gestureSettings.longPressBoostEnabled,
-                  !showList, quickMenu == nil, popover == nil, !panActive, panKind == nil, playback.playing else { return }
+                  !showList, quickMenu == nil, popover == nil, panKind == nil, playback.playing else { return }
             hideControlsForGesture()
             boostLockPrimed = false
             boosting = true
@@ -3743,9 +3742,24 @@ struct PlaybackControlsView: View {
 
     // MARK: 手势
 
+    private var canPan: Bool {
+        !(locked && gestureSettings.lockDisablesAllGestures)
+            && !showList && quickMenu == nil && popover == nil && !closing
+    }
+
+    private func panConfiguration(at origin: CGPoint, size: CGSize, landscape: Bool) -> PlaybackPanConfiguration? {
+        guard canPan, size.width > 0, size.height > 0 else { return nil }
+        return PlaybackPanConfiguration(
+            isLandscape: landscape,
+            horizontalSeekEnabled: gestureSettings.horizontalSeekEnabled,
+            verticalAction: locked ? .off : gestureSettings.verticalAction(
+                at: origin.x, width: size.width, isLandscape: landscape
+            )
+        )
+    }
+
     private func handlePan(_ event: PlaybackPanEvent) {
         let state = event.state
-        let origin = event.origin
         let translation = event.translation
         let size = event.size
 
@@ -3760,110 +3774,52 @@ struct PlaybackControlsView: View {
             }
             endPanScrub()
             seekCancelled = false
-            panActive = false
             panKind = nil
             adjustment = nil
             return
         }
-        if locked && gestureSettings.lockDisablesAllGestures {
-            if state == .ended {
-                endPanScrub()
-                seekCancelled = false
-                panActive = false
-                panKind = nil
-            }
-            return
-        }
-        guard !showList, quickMenu == nil, popover == nil, !closing, size.width > 0, size.height > 0 else {
+        guard canPan, size.width > 0, size.height > 0 else {
             // 横滑到一半被别的面板打断：进度条别停在半路
             if state == .ended {
                 endPanScrub()
                 seekCancelled = false
-                panActive = false
                 panKind = nil
             }
             return
         }
-        if state == .began {
+        let justBegan = state == .began
+        if justBegan {
             PlayerHaptics.prepareForSeek()
             if !boostLocked { setBoost(false) }
-            adjustmentStartTime = playback.currentTime
-            // 每次从屏幕和系统的真实值开始调：自动亮度、音量键、控制中心都可能在两次滑动之间改过它们
-            adjustmentStartBrightness = Double(ScreenBrightness.screen.brightness)
-            adjustmentStartVolume = systemVolume.currentLevel()
             panKind = nil
-            panBase = .zero
             seekCancelled = false
-            panActive = true
-        }
-        guard panActive else { return }
-
-        var justLockedSeek = false
-        if panKind == nil {
-            let verticalAction = gestureSettings.verticalAction(
-                at: origin.x,
-                width: size.width,
-                isLandscape: isLandscapeWindow
-            )
-            // 横屏无侧滑返回系统手势，左右边缘起手改用更严格的 18pt 横滑阈值，避免刻意从边缘向内滑被完全拒识
-            let horizontalAllowed = gestureSettings.horizontalSeekEnabled && (isLandscapeWindow || !event.startsAtSideEdge)
-            let verticalAllowed = !locked && !event.startsAtSystemEdge && verticalAction != .off
-            let horizontalThreshold = (isLandscapeWindow && event.startsAtSideEdge)
-                ? PlaybackPanResolver.sideEdgeHorizontalLockDistance
-                : PlaybackPanResolver.horizontalLockDistance
-            let horizontalBias = (isLandscapeWindow && event.startsAtSideEdge)
-                ? PlaybackPanResolver.sideEdgeHorizontalBias
-                : PlaybackPanResolver.horizontalBias
-
-            let decision = PlaybackPanResolver.resolve(
-                translation: translation,
-                horizontalAllowed: horizontalAllowed,
-                verticalAllowed: verticalAllowed,
-                isEnded: state == .ended,
-                horizontalThreshold: horizontalThreshold,
-                horizontalBias: horizontalBias
-            )
-            switch decision {
-            case .undecided:
-                return
-            case .reject:
-                panActive = false
-                return
-            case .lock(let axis, let base):
-                panBase = base
-                switch axis {
-                case .horizontal:
-                    hideControlsForGesture()
-                    guard playback.seekable, playback.duration > 0 else {
-                        panActive = false
-                        showNotice(playback.duration > 0 ? "视频还在加载，暂时不能拖动进度" : "这个视频不支持拖动进度")
-                        return
-                    }
-                    panKind = .seek
-                    justLockedSeek = true
-                    beginPanScrub(at: adjustmentStartTime)
-                    PlayerHaptics.prepareForSeek()
-                    PlayerHaptics.fire(panSeekHaptics.begin(
-                        at: adjustmentStartTime,
-                        duration: playback.duration,
-                        positionPt: 0
-                    ))
-                case .vertical:
-                    hideControlsForGesture()
-                    switch verticalAction {
-                    case .brightness: panKind = .brightness
-                    case .volume: panKind = .volume
-                    case .off:
-                        panActive = false
-                        return
-                    }
+            hideControlsForGesture()
+            switch event.drag.kind {
+            case .seek:
+                guard playback.seekable, playback.duration > 0 else {
+                    showNotice(playback.duration > 0 ? "视频还在加载，暂时不能拖动进度" : "这个视频不支持拖动进度")
+                    return
                 }
+                adjustmentStartTime = playback.currentTime
+                panKind = .seek
+                beginPanScrub(at: adjustmentStartTime)
+                PlayerHaptics.fire(panSeekHaptics.begin(
+                    at: adjustmentStartTime,
+                    duration: playback.duration,
+                    positionPt: 0
+                ))
+            case .brightness:
+                adjustmentStartBrightness = Double(ScreenBrightness.screen.brightness)
+                panKind = .brightness
+            case .volume:
+                adjustmentStartVolume = systemVolume.currentLevel()
+                panKind = .volume
             }
         }
         guard let panKind else { return }
         adjustmentHideTask?.cancel()
-        let moveX = translation.x - panBase.x
-        let moveY = translation.y - panBase.y
+        let moveX = translation.x - event.drag.base.x
+        let moveY = translation.y - event.drag.base.y
         switch panKind {
         case .notice:
             break
@@ -3879,7 +3835,7 @@ struct PlaybackControlsView: View {
                 seekCancelled = shouldCancel
                 PlayerHaptics.fire(.cancelToggle(cancelled: seekCancelled))
             }
-            if !seekCancelled && !justLockedSeek {
+            if !seekCancelled && !justBegan {
                 PlayerHaptics.fire(panSeekHaptics.update(
                     target: target,
                     duration: playback.duration,
@@ -3917,7 +3873,6 @@ struct PlaybackControlsView: View {
             endPanScrub()
             seekCancelled = false
             self.panKind = nil
-            panActive = false
             if wasCancelled {
                 adjustment = nil
             } else {
