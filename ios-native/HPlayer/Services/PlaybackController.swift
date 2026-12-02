@@ -507,9 +507,18 @@ final class PlaybackController: ObservableObject {
             ("vo", "gpu-next"),
             ("gpu-api", "vulkan"),
             ("gpu-context", "moltenvk"),
+            // hwdec_vt_pl unmaps and releases CVPixelBuffer on the CPU when the next frame starts.
+            // With swapchain-depth > 1, the previous Metal command buffer can still be sampling that
+            // IOSurface while VideoToolbox's LIFO buffer pool immediately reuses it for a future frame,
+            // causing the upper portion of the video to flicker/tear out of sync during fast-forward.
+            // Waiting for the in-flight GPU frame to finish (swapchain-depth=1) eliminates that race
+            // while preserving zero-copy VideoToolbox performance for 4K HDR.
+            ("swapchain-depth", "1"),
             ("hwdec", decoding == .hardware ? "videotoolbox" : "no"),
             ("video-sync", "audio"),
             ("framedrop", "vo"),
+            // 倍速重载时仅允许跳过非参考帧（B 帧），既稳住 4K 3×/4× 音画同步又避免花屏
+            ("vd-lavc-framedrop", "nonref"),
             // 画面处理用 mpv 给低功耗设备准备的省电档（内置的 fast 档，只保留抖动）。mpv 的默认值是给电脑显卡的：
             // lanczos 放大再加 sigmoid、线性光 + 抗锯齿缩小、每帧算 HDR 峰值，一帧要跑好几遍全屏着色器，
             // 手机 GPU 长时间满负荷就会发烫。手机屏幕像素很密，换成双线性看不出区别，GPU 的活少一大截。
@@ -725,6 +734,7 @@ final class PlaybackController: ObservableObject {
         engine.set("start", position > 0 ? String(format: "%.3f", position) : "none")
         engine.set("pause", !keepPlaying || awaitingReveal)
         engine.set("speed", Double(rate))
+        engine.set("framedrop", "vo")
         applyAspect(engine)
         let currentSession = session
         let generation = addressGeneration
@@ -789,7 +799,11 @@ final class PlaybackController: ObservableObject {
         seekEpoch &+= 1
         inFlightSeekCommands = 0
         eofDuringSeek = false
+        let wasBoosted = boosted
         boosted = false
+        if wasBoosted {
+            engine?.setAsync("framedrop", "vo")
+        }
         boostDesyncSince = nil
         lastBoostReduction = -Double.infinity
         effectiveRate = rate
@@ -1194,6 +1208,8 @@ final class PlaybackController: ObservableObject {
     var recoveryCountForTesting: Int { recoveryAttempts.count }
 
     var customHeadersForTesting: [String: String] { currentCustomHeaders }
+
+    var engineOptionsForTesting: [(String, String)] { engineOptions() }
     #endif
 
     func skip(_ seconds: Double) { seek(to: max(0, currentTime + seconds), exact: true) }
@@ -1203,8 +1219,8 @@ final class PlaybackController: ObservableObject {
         if !boosted { applyRate(value) }
     }
 
-    /// 长按临时加速；高负载时降低倍速，松手恢复用户设置（mpv 自动保持音调）。
-    /// 未传 `targetRate` 时默认使用 `Self.boostRate`（3×）；4K 或软解视频封顶 2×。
+    /// 长按临时加速；4K 与常规视频均按手势控制设置的倍率加速，
+    /// 若持续出现音画偏差再动态降速，松手恢复用户设置（mpv 自动保持音调）。
     func setBoost(_ enabled: Bool, rate targetRate: Float? = nil) {
         if enabled {
             requestedBoostRate = max(1, targetRate ?? Self.boostRate)
@@ -1219,26 +1235,21 @@ final class PlaybackController: ObservableObject {
         boostDesyncSince = nil
         lastBoostReduction = -Double.infinity
         if enabled { boostAVSyncPeak = nil }
+        // 高倍率长按快进（尤其 4K 3×/4×）开启非参考帧解码丢帧（vd-lavc-framedrop=nonref），
+        // 避免硬件解码器吞吐打满导致音画漂移或被迫降速；松手立即恢复仅 VO 丢帧。
+        engine?.setAsync("framedrop", enabled ? "decoder+vo" : "vo")
         applyRate(enabled ? preferredBoostRate : rate)
     }
 
-    /// 4K at 3× can exceed the hardware decoder's throughput. Cap temporary boost at 2×
-    /// for 4K / software decoding and lower further if sustained A/V drift shows it cannot keep up.
+    /// Always start at the user's configured gesture boost rate (including 4K).
+    /// Sustained A/V drift is guarded dynamically by `checkBoostSync`.
     private var preferredBoostRate: Float {
-        let desired = max(rate, requestedBoostRate)
-        if videoWidth >= 3840 || videoHeight >= 2160 || activeHwdec == "no" {
-            return min(desired, 2)
-        }
-        return desired
+        max(rate, requestedBoostRate)
     }
 
     private func applyRate(_ value: Float) {
         if effectiveRate != value { effectiveRate = value }
-        engine?.set("speed", Double(value))
-    }
-
-    private func limitBoostForVideo() {
-        if boosted, effectiveRate > preferredBoostRate { applyRate(preferredBoostRate) }
+        engine?.setAsync("speed", Double(value))
     }
 
     private func checkBoostSync(_ avSync: Double?, at uptime: TimeInterval) {
@@ -2337,12 +2348,10 @@ final class PlaybackController: ObservableObject {
             selectedSubtitle = nil
         case ("video-params/h", .int(let value)):
             videoHeight = value
-            limitBoostForVideo()
             updateBadges()
             updatePictureInPictureVideoSize()
         case ("video-params/w", .int(let value)):
             videoWidth = value
-            limitBoostForVideo()
             updatePictureInPictureVideoSize()
         case ("video-params/sig-peak", .double(let value)):
             hdr = value > 1
@@ -2364,7 +2373,6 @@ final class PlaybackController: ObservableObject {
         case ("hwdec-current", .string(let value)):
             guard value != activeHwdec else { return }
             activeHwdec = value
-            limitBoostForVideo()
             logEvent(value == "no" ? "解码：软解码（CPU）" : "解码：硬解码（\(value)）")
             if value == "no", decoding == .hardware { warnSoftwareFallback() }
         case ("hwdec-current", .none):

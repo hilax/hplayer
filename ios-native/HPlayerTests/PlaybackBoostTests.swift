@@ -16,14 +16,14 @@ final class PlaybackBoostTests: XCTestCase {
         return player
     }
 
-    func test4KBoostStartsAtTwoAndReleaseRestoresSelectedSpeed() throws {
+    func test4KBoostMatchesGestureRateAndReleaseRestoresSelectedSpeed() throws {
         // Include widescreen 4K with black bars cropped from its encoded height.
         for dimensions: (Int64, Int64) in [(3840, 2160), (3840, 1600), (2160, 3840)] {
             let player = try player(width: dimensions.0, height: dimensions.1)
             defer { player.stop() }
             player.setRate(1.25)
             player.setBoost(true)
-            XCTAssertEqual(player.effectiveRate, 2)
+            XCTAssertEqual(player.effectiveRate, 3)
             XCTAssertEqual(player.rate, 1.25)
             player.setBoost(false)
             XCTAssertEqual(player.effectiveRate, 1.25)
@@ -34,7 +34,7 @@ final class PlaybackBoostTests: XCTestCase {
         let player = try player(width: 3840, height: 2160)
         defer { player.stop() }
         player.setRate(1.5)
-        player.setBoost(true)
+        player.setBoost(true, rate: 2.0)
         player.checkBoostSyncForTesting(0.3, at: 10)
         XCTAssertEqual(player.effectiveRate, 2, "A single transient must not change speed")
         player.checkBoostSyncForTesting(0.4, at: 11)
@@ -82,22 +82,22 @@ final class PlaybackBoostTests: XCTestCase {
         XCTAssertEqual(player.effectiveRate, 3)
     }
 
-    func testLate4KMetadataAndSoftwareFallbackLimitAnActiveBoost() throws {
+    func testLate4KMetadataAndHwdecUpdateKeepConfiguredBoostRate() throws {
         let player = try player()
         defer { player.stop() }
         player.setBoost(true)
         player.receiveEventForTesting(.property("video-params/w", .int(3840)))
-        XCTAssertEqual(player.effectiveRate, 2)
+        XCTAssertEqual(player.effectiveRate, 3, "4K must keep the configured boost rate")
         player.setBoost(false)
         player.open(try XCTUnwrap(URL(string: "https://example.com/next.mp4")), autoRecover: false)
         XCTAssertEqual(player.effectiveRate, player.rate, "Opening a video clears temporary acceleration")
-        player.setBoost(true)
-        XCTAssertEqual(player.effectiveRate, 3, "A new file must not inherit the previous resolution")
+        player.setBoost(true, rate: 4.0)
+        XCTAssertEqual(player.effectiveRate, 4.0, "A new file must honor the configured boost rate")
         player.receiveEventForTesting(.property("hwdec-current", .string("no")))
-        XCTAssertEqual(player.effectiveRate, 2)
+        XCTAssertEqual(player.effectiveRate, 4.0, "Configured boost rate is kept unless sustained A/V drift occurs")
     }
 
-    func testCustomBoostRateRespectsUserChoiceAndCaps4KAtTwo() throws {
+    func testCustomBoostRateRespectsUserChoiceForHDAnd4K() throws {
         let hd = try player(width: 1920, height: 1080)
         defer { hd.stop() }
         hd.setBoost(true, rate: 2.5)
@@ -110,10 +110,21 @@ final class PlaybackBoostTests: XCTestCase {
         let uhd = try player(width: 3840, height: 2160)
         defer { uhd.stop() }
         uhd.setBoost(true, rate: 4.0)
-        XCTAssertEqual(uhd.effectiveRate, 2.0, "4K must stay capped at 2x even when user picks a higher rate")
+        XCTAssertEqual(uhd.effectiveRate, 4.0, "4K must match the user's configured gesture boost rate")
+        uhd.setBoost(true, rate: 2.5)
+        XCTAssertEqual(uhd.effectiveRate, 2.5)
         uhd.setBoost(true, rate: 1.5)
-        XCTAssertEqual(uhd.effectiveRate, 1.5, "Lower user-selected boost rate should be respected on 4K")
+        XCTAssertEqual(uhd.effectiveRate, 1.5)
         uhd.setBoost(false)
         XCTAssertEqual(uhd.effectiveRate, 1)
+    }
+
+    func testEngineOptionsSynchronizeSwapchainAndSafeDecoderDrop() {
+        let player = PlaybackController()
+        let options = Dictionary(player.engineOptionsForTesting, uniquingKeysWith: { _, latest in latest })
+        XCTAssertEqual(options["swapchain-depth"], "1",
+                       "swapchain-depth=1 prevents hwdec_vt_pl from releasing CVPixelBuffer while GPU still reads it")
+        XCTAssertEqual(options["vd-lavc-framedrop"], "nonref",
+                       "Only non-reference frames may be dropped during high-rate boost")
     }
 }

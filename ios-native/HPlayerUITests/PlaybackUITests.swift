@@ -511,8 +511,8 @@ final class PlaybackUITests: XCTestCase {
         // 变成暂停而不是长按画面。竖屏改按上半部分没有按钮的空白处
         let holdY: CGFloat = portrait ? 0.25 : 0.4
         surface.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: holdY)).press(forDuration: 4)
-        XCTAssertTrue((surface.value as? String)?.contains("长按 2×") == true,
-                      "4K long press starts at the safe 2× rate; status=\(surface.value as? String ?? "")")
+        XCTAssertTrue((surface.value as? String)?.contains("长按 3×") == true,
+                      "4K long press matches the configured gesture boost rate (default 3×); status=\(surface.value as? String ?? "")")
         XCTAssertEqual(metric("rate", surface: surface), 1.5, accuracy: 0.01, "Release restores the selected rate")
         XCTAssertGreaterThan(metric("time", surface: surface), before + 3, "The decoder must advance during the hold")
         XCTAssertLessThan(metric("boostAVSyncPeak", surface: surface), 0.3,

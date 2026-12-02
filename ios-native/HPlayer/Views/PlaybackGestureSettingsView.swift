@@ -72,7 +72,7 @@ struct PlaybackGestureSettingsView: View {
     // MARK: - 分组 2：长按倍速
 
     private var longPressSection: some View {
-        SettingsSection(title: "长按倍速", footnote: "4K 或软解视频最高以 2× 加速播放，以保持音画同步。") {
+        SettingsSection(title: "长按倍速", footnote: "4K 与常规视频均按所选倍率加速；仅在持续出现音画偏差时自动降速保持同步。") {
             SettingRow(icon: .speed, title: "长按临时倍速") {
                 Toggle("长按临时倍速", isOn: $store.settings.longPressBoostEnabled)
                     .labelsHidden()
