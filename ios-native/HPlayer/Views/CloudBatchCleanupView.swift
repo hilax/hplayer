@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// 115 网盘批量清理：按自定义大小阈值（默认 50 MB）扫描网盘或指定文件夹内的小文件，
-/// 展示清单并支持筛选、排序、复选，确认后分批移入 115 回收站。
+/// 115 网盘批量清理：
+/// - 通过进度条拖动（1 MB ~ 2 GB，默认 50 MB）或精确输入自定义小文件清理阈值；
+/// - 支持同时或单独扫描并清理空文件夹（自动合并嵌套空目录）；
+/// - 控制器托管于 `HomeStoreBag`，清理/扫描期间返回上一页或切换标签均不会中断。
 struct CloudBatchCleanupView: View {
     var initialFolder: Crumb? = nil
     var onOpenRecycleBin: (() -> Void)? = nil
@@ -11,30 +13,31 @@ struct CloudBatchCleanupView: View {
     @Environment(\.libraryStoreRefs) private var storeRefs
 
     var body: some View {
-        CloudBatchCleanupContent(
-            appState: appState,
-            library: mediaLibrary,
-            scanner: storeRefs?.scanner,
-            initialFolder: initialFolder,
-            onOpenRecycleBin: onOpenRecycleBin
-        )
+        if let shared = storeRefs?.batchCleanup {
+            CloudBatchCleanupContent(
+                cleanup: shared,
+                appState: appState,
+                initialFolder: initialFolder,
+                onOpenRecycleBin: onOpenRecycleBin
+            )
+        } else {
+            CloudBatchCleanupFallbackHost(
+                appState: appState,
+                library: mediaLibrary,
+                scanner: storeRefs?.scanner,
+                initialFolder: initialFolder,
+                onOpenRecycleBin: onOpenRecycleBin
+            )
+        }
     }
 }
 
-private struct CloudBatchCleanupContent: View {
+/// 预览或独立页面测试没有挂载 `HomeStoreBag` 时的兜底宿主。
+private struct CloudBatchCleanupFallbackHost: View {
     @StateObject private var cleanup: CloudBatchCleanup
     private let appState: AppState
+    private let initialFolder: Crumb?
     private let onOpenRecycleBin: (() -> Void)?
-
-    @Environment(\.dismiss) private var dismiss
-    @AppStorage("hplayer.files.removeFromLibrary") private var removeFromLibrary = false
-
-    @State private var customSizeText: String
-    @State private var customUnit: CloudCleanupSizeUnit
-    @State private var pickingFolder = false
-    @State private var confirmingDelete = false
-    @State private var showThresholdSheet = false
-    @FocusState private var sizeFieldFocused: Bool
 
     init(
         appState: AppState,
@@ -44,29 +47,69 @@ private struct CloudBatchCleanupContent: View {
         onOpenRecycleBin: (() -> Void)?
     ) {
         self.appState = appState
+        self.initialFolder = initialFolder
         self.onOpenRecycleBin = onOpenRecycleBin
-        let initialScope: [ScanFolderTarget] = {
-            guard let folder = initialFolder, !folder.cid.isEmpty, folder.cid != "0" else { return [] }
-            return [ScanFolderTarget(id: folder.cid, name: folder.name)]
-        }()
-        let model = CloudBatchCleanup(
+        _cleanup = StateObject(wrappedValue: CloudBatchCleanup(
             appState: appState,
             library: library,
-            scanner: scanner,
-            initialScope: initialScope
-        )
-        let decomposed = CloudCleanupThreshold.decompose(model.thresholdBytes)
-        _cleanup = StateObject(wrappedValue: model)
-        _customSizeText = State(initialValue: decomposed.text)
-        _customUnit = State(initialValue: decomposed.unit)
+            scanner: scanner
+        ))
     }
 
-    private var parsedCustomBytes: Int64? {
-        CloudCleanupThreshold.parse(customSizeText, unit: customUnit)
+    var body: some View {
+        CloudBatchCleanupContent(
+            cleanup: cleanup,
+            appState: appState,
+            initialFolder: initialFolder,
+            onOpenRecycleBin: onOpenRecycleBin
+        )
+    }
+}
+
+private struct CloudBatchCleanupContent: View {
+    @ObservedObject var cleanup: CloudBatchCleanup
+    let appState: AppState
+    let initialFolder: Crumb?
+    let onOpenRecycleBin: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("hplayer.files.removeFromLibrary") private var removeFromLibrary = false
+
+    @State private var pickingFolder = false
+    @State private var confirmingDelete = false
+    @State private var showThresholdSheet = false
+    @State private var showManualInputSheet = false
+    @State private var lastSliderIndex: Int
+
+    init(
+        cleanup: CloudBatchCleanup,
+        appState: AppState,
+        initialFolder: Crumb?,
+        onOpenRecycleBin: (() -> Void)?
+    ) {
+        self.cleanup = cleanup
+        self.appState = appState
+        self.initialFolder = initialFolder
+        self.onOpenRecycleBin = onOpenRecycleBin
+        _lastSliderIndex = State(initialValue: CloudCleanupThreshold.nearestSliderIndex(for: cleanup.thresholdBytes))
     }
 
     private var canStartScan: Bool {
-        appState.isAuthenticated && parsedCustomBytes != nil
+        appState.isAuthenticated && cleanup.hasAnyCleanupMode
+    }
+
+    private var sliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(CloudCleanupThreshold.nearestSliderIndex(for: cleanup.thresholdBytes)) },
+            set: { raw in
+                let index = min(max(0, Int(raw.rounded())), CloudCleanupThreshold.maxSliderIndex)
+                if index != lastSliderIndex {
+                    lastSliderIndex = index
+                    Haptics.select()
+                }
+                cleanup.thresholdBytes = CloudCleanupThreshold.bytes(atSliderIndex: index)
+            }
+        )
     }
 
     private var filterBinding: Binding<String> {
@@ -87,19 +130,26 @@ private struct CloudBatchCleanupContent: View {
         )
     }
 
+    private var startButtonTitle: String {
+        switch (cleanup.includeSmallFiles, cleanup.includeEmptyFolders) {
+        case (true, true):
+            return "开始扫描（小于 \(cleanup.thresholdText) + 空文件夹）"
+        case (true, false):
+            return "开始扫描小于 \(cleanup.thresholdText) 的文件"
+        case (false, true):
+            return "开始扫描空文件夹"
+        case (false, false):
+            return "请至少选择一项清理内容"
+        }
+    }
+
     var body: some View {
         content
             .background(Theme.pageBackground.ignoresSafeArea())
             .navigationTitle("批量清理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
-            .toolbar {
-                toolbarContent
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("完成") { sizeFieldFocused = false }
-                }
-            }
+            .toolbar { toolbarContent }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if case .review = cleanup.phase {
                     reviewDock
@@ -114,22 +164,31 @@ private struct CloudBatchCleanupContent: View {
             }
             .sheet(isPresented: $confirmingDelete) {
                 let chosen = cleanup.visibleSelectedCandidates
-                let totalSize = DownloadFormat.bytes(cleanup.visibleSelectedBytes)
+                let fileCount = cleanup.visibleSelectedFileCount
+                let folderCount = cleanup.visibleSelectedFolderCount
+                let summaryParts = CloudBatchCleanup.deletedSummaryText(files: fileCount, folders: folderCount)
+                let sizeSuffix = cleanup.visibleSelectedBytes > 0 ? "（共 \(DownloadFormat.bytes(cleanup.visibleSelectedBytes))）" : ""
                 DeleteConfirmSheet(
                     files: chosen.map(\.file),
                     libraryVideoCount: cleanup.affectedLibraryVideoCount,
                     removeFromLibrary: $removeFromLibrary,
-                    titleOverride: "移入回收站（\(chosen.count) 个文件）？",
-                    explanationOverride: "选中的 \(chosen.count) 个文件（共 \(totalSize)）将移入 115 回收站，可在「网盘 › 回收站」中还原。",
+                    titleOverride: "移入回收站（\(chosen.count) 项）？",
+                    explanationOverride: "选中的 \(summaryParts)\(sizeSuffix) 将移入 115 回收站，可在「网盘 › 回收站」中还原。",
                     confirmTitle: "移入 115 回收站"
                 ) {
                     cleanup.deleteSelected(removeFromLibrary: removeFromLibrary)
                 }
             }
             .sheet(isPresented: $showThresholdSheet) {
-                ThresholdEditorSheet(initialBytes: cleanup.thresholdBytes) { newBytes in
+                ThresholdSliderSheet(initialBytes: cleanup.thresholdBytes) { newBytes in
                     cleanup.updateThresholdInReview(newBytes)
-                    syncCustomInput(with: newBytes)
+                    lastSliderIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
+                }
+            }
+            .sheet(isPresented: $showManualInputSheet) {
+                ManualThresholdSheet(initialBytes: cleanup.thresholdBytes) { newBytes in
+                    cleanup.thresholdBytes = newBytes
+                    lastSliderIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
                 }
             }
             .alert("批量删除未完全完成", isPresented: deletionFailureBinding) {
@@ -137,7 +196,18 @@ private struct CloudBatchCleanupContent: View {
             } message: {
                 Text(cleanup.deletionFailure ?? "")
             }
-            .onDisappear { cleanup.cancel() }
+            .onAppear {
+                cleanup.isViewVisible = true
+                cleanup.prepareForOpen(initialFolder: initialFolder)
+                lastSliderIndex = CloudCleanupThreshold.nearestSliderIndex(for: cleanup.thresholdBytes)
+            }
+            .onDisappear {
+                // 返回上一页或切标签时不取消任务，让扫描和批量删除在后台持续完成
+                cleanup.isViewVisible = false
+            }
+            .onChange(of: appState.sessionID) { _ in
+                cleanup.syncSession()
+            }
             .designScreen("cloud-batch-cleanup")
     }
 
@@ -167,8 +237,13 @@ private struct CloudBatchCleanupContent: View {
             reviewView
         case .deleting(let completed, let total):
             deletingView(completed: completed, total: total)
-        case .done(let deletedCount, let freedBytes, let removedFromLibrary):
-            doneView(deletedCount: deletedCount, freedBytes: freedBytes, removedFromLibrary: removedFromLibrary)
+        case .done(let deletedFiles, let deletedFolders, let freedBytes, let removedFromLibrary):
+            doneView(
+                deletedFiles: deletedFiles,
+                deletedFolders: deletedFolders,
+                freedBytes: freedBytes,
+                removedFromLibrary: removedFromLibrary
+            )
         case .failed(let reason, let canResumeScan):
             failedView(reason: reason, canResumeScan: canResumeScan)
         }
@@ -180,22 +255,24 @@ private struct CloudBatchCleanupContent: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 ManagementBanner(
-                    text: "扫描 115 网盘中小于指定大小的文件，先展示清单供你勾选核对，确认后再批量移入 115 回收站。"
+                    text: "按大小筛选 115 网盘中的小文件或查找空文件夹，扫描后先展示清单确认，再批量移入 115 回收站。扫描与清理期间返回上一页不会中断。"
                 )
 
-                thresholdSection
+                cleanupTargetsSection
+
+                if cleanup.includeSmallFiles {
+                    thresholdSliderSection
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
                 scopeSection
 
                 VStack(alignment: .leading, spacing: Theme.Space.md) {
                     Button {
-                        sizeFieldFocused = false
                         Haptics.tap()
-                        if let bytes = parsedCustomBytes {
-                            cleanup.thresholdBytes = bytes
-                            cleanup.startScan()
-                        }
+                        cleanup.startScan()
                     } label: {
-                        Label("开始扫描小于 \(cleanup.thresholdText) 的文件", icon: .scan)
+                        Label(startButtonTitle, icon: .scan)
                     }
                     .buttonStyle(PrimaryActionStyle())
                     .disabled(!canStartScan)
@@ -203,7 +280,7 @@ private struct CloudBatchCleanupContent: View {
 
                     DesignNotice(
                         symbol: AppIcon.privacy.name,
-                        text: "仅筛选普通文件，不会删除文件夹本身；已删文件会保留在 115 回收站，随时可还原。"
+                        text: "删除操作只会把选中的文件或空文件夹移入 115 回收站，随时可在回收站还原；不会删除所选根目录本身。"
                     )
                 }
             }
@@ -212,94 +289,81 @@ private struct CloudBatchCleanupContent: View {
             .padding(.horizontal, Theme.contentInset)
             .padding(.top, Theme.Space.md)
             .padding(.bottom, Theme.Space.section + Theme.Space.sm)
+            .animation(Motion.smooth, value: cleanup.includeSmallFiles)
         }
         .scrollIndicators(.hidden)
-        .scrollDismissesKeyboard(.interactively)
     }
 
-    private var thresholdSection: some View {
+    private var cleanupTargetsSection: some View {
+        SettingsSection(title: "清理项目") {
+            SettingRow(
+                icon: .file,
+                title: "清理小于指定大小的文件",
+                subtitle: "筛选普通文件，不会因大小误删非空文件夹"
+            ) {
+                Toggle("清理小于指定大小的文件", isOn: $cleanup.includeSmallFiles)
+                    .labelsHidden()
+                    .tint(Theme.accentFill)
+                    .accessibilityIdentifier("cloud.cleanup.toggleSmallFiles")
+            }
+
+            RowDivider()
+
+            SettingRow(
+                icon: .folder,
+                title: "清理空文件夹",
+                subtitle: "自动识别空目录及嵌套空目录（仅删除最外层）"
+            ) {
+                Toggle("清理空文件夹", isOn: $cleanup.includeEmptyFolders)
+                    .labelsHidden()
+                    .tint(Theme.accentFill)
+                    .accessibilityIdentifier("cloud.cleanup.toggleEmptyFolders")
+            }
+        }
+    }
+
+    private var thresholdSliderSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             GroupLabel(title: "清理大小阈值")
-            VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("清理小于")
-                        .font(Theme.Typo.row.weight(.medium))
-                        .foregroundStyle(Theme.textPrimary)
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                HStack(alignment: .center, spacing: Theme.Space.sm) {
+                    VStack(alignment: .leading, spacing: Theme.Space.hair) {
+                        Text("清理小于")
+                            .font(Theme.Typo.row.weight(.medium))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text("拖动进度条调整大小上限")
+                            .font(Theme.Typo.caption)
+                            .foregroundStyle(Theme.textTertiary)
+                    }
                     Spacer(minLength: Theme.Space.sm)
                     Text(cleanup.thresholdText)
-                        .font(Theme.Typo.headline.monospacedDigit())
+                        .font(Theme.Typo.detailTitle.monospacedDigit())
                         .foregroundStyle(Theme.accent)
                         .accessibilityIdentifier("cloud.cleanup.thresholdValue")
+                    Button {
+                        Haptics.tap()
+                        showManualInputSheet = true
+                    } label: {
+                        Text("精确输入")
+                            .font(Theme.Typo.caption.weight(.medium))
+                            .foregroundStyle(Theme.textSecondary)
+                            .padding(.horizontal, Theme.Space.sm + 2)
+                            .frame(minHeight: 28)
+                            .background(Theme.surfaceRaised, in: Capsule())
+                            .contentShape(VerticalHitArea(extra: 8))
+                    }
+                    .buttonStyle(.pressable(scale: 0.95))
+                    .accessibilityIdentifier("cloud.cleanup.manualInput")
                 }
 
-                FlowLayout(spacing: Theme.Space.sm) {
-                    ForEach(CloudCleanupThreshold.presetsMB, id: \.self) { mb in
-                        let bytes = CloudCleanupThreshold.presetBytes(mb: mb)
-                        SelectionPill(
-                            title: CloudCleanupThreshold.presetLabel(mb: mb),
-                            selected: cleanup.thresholdBytes == bytes
-                        ) {
-                            sizeFieldFocused = false
-                            cleanup.thresholdBytes = bytes
-                            syncCustomInput(with: bytes)
-                        }
-                        .accessibilityIdentifier("cloud.cleanup.preset.\(Int(mb))")
-                    }
-                }
-
-                RowDivider(leading: 0)
-
-                VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    Text("自定义大小")
-                        .font(Theme.Typo.meta.weight(.medium))
-                        .foregroundStyle(sizeFieldFocused ? Theme.accent : Theme.textSecondary)
-
-                    HStack(spacing: Theme.Space.sm) {
-                        HStack(spacing: Theme.Space.xs) {
-                            TextField(
-                                "50",
-                                text: $customSizeText,
-                                prompt: Text("输入数值").foregroundColor(Theme.textMuted)
-                            )
-                            .keyboardType(.decimalPad)
-                            .focused($sizeFieldFocused)
-                            .font(Theme.Typo.body.monospacedDigit())
-                            .foregroundStyle(Theme.textPrimary)
-                            .tint(Theme.accent)
-                            .frame(minHeight: 44)
-                            .onChange(of: customSizeText) { newValue in
-                                applyCustomInput(text: newValue, unit: customUnit)
-                            }
-                            .accessibilityIdentifier("cloud.cleanup.customInput")
-
-                            if !customSizeText.isEmpty {
-                                Button {
-                                    customSizeText = ""
-                                } label: {
-                                    Image(icon: .clear)
-                                        .font(.scaled(15, weight: Theme.iconWeight))
-                                        .foregroundStyle(Theme.textTertiary)
-                                        .frame(width: 32, height: 32)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("清除数值")
-                            }
-                        }
-                        .padding(.horizontal, Theme.Space.md)
-                        .fieldChrome(focused: sizeFieldFocused, enabled: true)
-
-                        unitSelector(selection: $customUnit) { nextUnit in
-                            applyCustomInput(text: customSizeText, unit: nextUnit)
-                        }
-                    }
-
-                    if parsedCustomBytes == nil {
-                        Text("请输入大于 0 的数字（例如 50 MB、200 MB 或 0.5 GB）")
-                            .font(Theme.Typo.caption)
-                            .foregroundStyle(Theme.warning)
-                            .accessibilityIdentifier("cloud.cleanup.invalidThreshold")
-                    }
+                ThresholdSliderControl(
+                    value: sliderBinding,
+                    currentBytes: cleanup.thresholdBytes,
+                    sliderIdentifier: "cloud.cleanup.slider",
+                    tickIdentifierPrefix: "cloud.cleanup.tick"
+                ) { chosenIndex in
+                    lastSliderIndex = chosenIndex
+                    cleanup.thresholdBytes = CloudCleanupThreshold.bytes(atSliderIndex: chosenIndex)
                 }
             }
             .padding(Theme.Space.lg)
@@ -396,15 +460,33 @@ private struct CloudBatchCleanupContent: View {
                         Rectangle()
                             .fill(Theme.hairline)
                             .frame(width: Theme.Stroke.hairline, height: 32)
-                        metricColumn(
-                            title: "小于 \(cleanup.thresholdText)",
-                            value: "\(cleanup.liveMatchedCount)",
-                            highlighted: cleanup.liveMatchedCount > 0
-                        )
+                        if cleanup.includeSmallFiles && cleanup.includeEmptyFolders {
+                            metricColumn(
+                                title: "待清理项",
+                                value: "\(cleanup.liveMatchedFileCount + cleanup.liveMatchedEmptyFolderCount)",
+                                highlighted: (cleanup.liveMatchedFileCount + cleanup.liveMatchedEmptyFolderCount) > 0
+                            )
+                        } else if cleanup.includeEmptyFolders {
+                            metricColumn(
+                                title: "空文件夹",
+                                value: "\(cleanup.liveMatchedEmptyFolderCount)",
+                                highlighted: cleanup.liveMatchedEmptyFolderCount > 0
+                            )
+                        } else {
+                            metricColumn(
+                                title: "小于 \(cleanup.thresholdText)",
+                                value: "\(cleanup.liveMatchedFileCount)",
+                                highlighted: cleanup.liveMatchedFileCount > 0
+                            )
+                        }
                     }
 
-                    if cleanup.liveMatchedCount > 0 {
-                        Text("已发现可清理空间约 \(DownloadFormat.bytes(cleanup.liveMatchedBytes))")
+                    if cleanup.includeSmallFiles && cleanup.liveMatchedFileCount > 0 {
+                        Text("已发现 \(cleanup.liveMatchedFileCount) 个小文件，可清理约 \(DownloadFormat.bytes(cleanup.liveMatchedBytes))")
+                            .font(Theme.Typo.meta.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    } else if cleanup.includeEmptyFolders && cleanup.liveMatchedEmptyFolderCount > 0 {
+                        Text("已发现 \(cleanup.liveMatchedEmptyFolderCount) 个空文件夹")
                             .font(Theme.Typo.meta.monospacedDigit())
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -413,8 +495,13 @@ private struct CloudBatchCleanupContent: View {
                 .surfaceCard()
                 .accessibilityIdentifier("cloud.cleanup.progress")
 
+                DesignNotice(
+                    symbol: AppIcon.info.name,
+                    text: "返回上一页或切换其他页面不会中断扫描，任务将在后台继续并在完成后通知你。"
+                )
+
                 VStack(spacing: Theme.Space.md) {
-                    if cleanup.totalScannedFiles > 0 {
+                    if cleanup.totalScannedFiles > 0 || cleanup.liveMatchedEmptyFolderCount > 0 {
                         Button("停止并查看已扫结果") {
                             Haptics.tap()
                             cleanup.stopScan(showPartialResults: true)
@@ -470,18 +557,12 @@ private struct CloudBatchCleanupContent: View {
             reviewHeader(counts: counts)
 
             if counts.all == 0 {
-                EmptyStateView(
-                    icon: AppIcon.success.name,
-                    title: "没有找到小于 \(cleanup.thresholdText) 的文件",
-                    message: "在「\(cleanup.scopeLabel)」共扫描了 \(cleanup.totalScannedFiles) 个文件，均不小于 \(cleanup.thresholdText)。可以直接调大阈值重新筛选，无需重复扫描。",
-                    actionTitle: "调整大小阈值",
-                    action: { showThresholdSheet = true }
-                )
+                emptyReviewState
             } else if visible.isEmpty {
                 EmptyStateView(
                     icon: AppIcon.file.name,
-                    title: "当前分类下没有匹配文件",
-                    message: "切换到「全部」或调大阈值可查看其他小文件。",
+                    title: "当前分类下没有匹配项",
+                    message: "切换到「全部」或调整大小阈值查看其他待清理项。",
                     actionTitle: "查看全部",
                     action: { cleanup.filterKind = .all }
                 )
@@ -497,53 +578,139 @@ private struct CloudBatchCleanupContent: View {
         }
     }
 
-    private func reviewHeader(counts: (all: Int, nonVideo: Int, video: Int)) -> some View {
-        let segments = [
-            CountSegment(id: CloudCleanupFileFilter.all.rawValue, title: "全部", count: counts.all),
-            CountSegment(id: CloudCleanupFileFilter.nonVideo.rawValue, title: "非视频", count: counts.nonVideo),
-            CountSegment(id: CloudCleanupFileFilter.video.rawValue, title: "视频", count: counts.video),
-        ]
+    @ViewBuilder
+    private var emptyReviewState: some View {
+        if cleanup.includeSmallFiles && !cleanup.includeEmptyFolders {
+            EmptyStateView(
+                icon: AppIcon.success.name,
+                title: "没有找到小于 \(cleanup.thresholdText) 的文件",
+                message: "在「\(cleanup.scopeLabel)」共扫描了 \(cleanup.totalScannedFiles) 个文件，均不小于 \(cleanup.thresholdText)。可以拖动进度条调大阈值立即重新筛选，无需重复扫描。",
+                actionTitle: "调整大小阈值",
+                action: { showThresholdSheet = true }
+            )
+        } else if !cleanup.includeSmallFiles && cleanup.includeEmptyFolders {
+            EmptyStateView(
+                icon: AppIcon.success.name,
+                title: "没有发现空文件夹",
+                message: "「\(cleanup.scopeLabel)」已扫描 \(cleanup.scannedFolders) 个目录，均包含文件。",
+                actionTitle: "返回设置",
+                action: { cleanup.resetToConfigure() }
+            )
+        } else {
+            EmptyStateView(
+                icon: AppIcon.success.name,
+                title: "没有找到需要清理的项目",
+                message: "在「\(cleanup.scopeLabel)」未发现小于 \(cleanup.thresholdText) 的文件或空文件夹。可调大大小阈值即时重新筛选。",
+                actionTitle: "调整大小阈值",
+                action: { showThresholdSheet = true }
+            )
+        }
+    }
+
+    private func reviewHeader(counts: (all: Int, nonVideo: Int, video: Int, emptyFolders: Int)) -> some View {
+        let smallFileTotal = counts.nonVideo + counts.video
+        let titleText: String = {
+            switch (cleanup.includeSmallFiles, cleanup.includeEmptyFolders) {
+            case (true, true):
+                return "共 \(counts.all) 项 · \(smallFileTotal) 个文件，\(counts.emptyFolders) 个空目录"
+            case (true, false):
+                return "小于 \(cleanup.thresholdText) · 共 \(smallFileTotal) 个文件"
+            case (false, true):
+                return "共发现 \(counts.emptyFolders) 个空文件夹"
+            case (false, false):
+                return "共 0 项"
+            }
+        }()
+
+        let subtitleText: String = {
+            if cleanup.includeSmallFiles && smallFileTotal > 0 {
+                return "\(cleanup.scopeLabel) · 可释放约 \(DownloadFormat.bytes(cleanup.liveMatchedBytes))"
+            }
+            return "\(cleanup.scopeLabel) · 已扫 \(cleanup.scannedFolders) 个目录"
+        }()
+
         return VStack(spacing: Theme.Space.md) {
             HStack(spacing: Theme.Space.md) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text("小于 \(cleanup.thresholdText) · 共 \(counts.all) 个文件")
+                    Text(titleText)
                         .font(Theme.Typo.row.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
-                    Text("\(cleanup.scopeLabel) · 合计 \(DownloadFormat.bytes(cleanup.liveMatchedBytes))")
+                    Text(subtitleText)
                         .font(Theme.Typo.caption.monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: Theme.Space.sm)
-                Button {
-                    Haptics.tap()
-                    showThresholdSheet = true
-                } label: {
-                    HStack(spacing: Theme.Space.xs) {
-                        Image(icon: .tune)
-                            .font(.scaled(13, weight: Theme.iconWeight))
-                        Text("改阈值")
-                            .font(Theme.Typo.caption.weight(.semibold))
+                if cleanup.includeSmallFiles {
+                    Button {
+                        Haptics.tap()
+                        showThresholdSheet = true
+                    } label: {
+                        HStack(spacing: Theme.Space.xs) {
+                            Image(icon: .tune)
+                                .font(.scaled(13, weight: Theme.iconWeight))
+                            Text("改阈值")
+                                .font(Theme.Typo.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, Theme.Space.md)
+                        .frame(minHeight: 32)
+                        .background(Theme.tileTint, in: Capsule())
+                        .contentShape(VerticalHitArea(extra: 6))
                     }
-                    .foregroundStyle(Theme.accent)
-                    .padding(.horizontal, Theme.Space.md)
-                    .frame(minHeight: 32)
-                    .background(Theme.tileTint, in: Capsule())
-                    .contentShape(VerticalHitArea(extra: 6))
+                    .buttonStyle(.pressable(scale: 0.95))
+                    .accessibilityIdentifier("cloud.cleanup.editThreshold")
                 }
-                .buttonStyle(.pressable(scale: 0.95))
-                .accessibilityIdentifier("cloud.cleanup.editThreshold")
             }
             .padding(Theme.Space.md)
             .surfaceCard()
 
+            if cleanup.hiddenEmptyFolderCount > 0 {
+                HStack(spacing: Theme.Space.sm) {
+                    Image(icon: .folder)
+                        .font(.scaled(15, weight: Theme.iconWeight))
+                        .foregroundStyle(Theme.accent)
+                    Text("同时发现 \(cleanup.hiddenEmptyFolderCount) 个空文件夹")
+                        .font(Theme.Typo.meta)
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer(minLength: Theme.Space.xs)
+                    Button("一并查看") {
+                        Haptics.select()
+                        cleanup.revealDiscoveredEmptyFolders()
+                    }
+                    .font(Theme.Typo.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityIdentifier("cloud.cleanup.revealEmptyFolders")
+                }
+                .padding(.horizontal, Theme.Space.md)
+                .padding(.vertical, Theme.Space.sm + 2)
+                .surfaceCard()
+            }
+
             if counts.all > 0 {
-                CountSegmentedControl(
-                    segments: segments,
-                    selection: filterBinding,
-                    identifierPrefix: "cloud.cleanup.filter"
-                )
+                if cleanup.includeSmallFiles {
+                    let segments: [CountSegment] = {
+                        var list = [
+                            CountSegment(id: CloudCleanupFileFilter.all.rawValue, title: "全部", count: counts.all),
+                            CountSegment(id: CloudCleanupFileFilter.nonVideo.rawValue, title: "非视频", count: counts.nonVideo),
+                            CountSegment(id: CloudCleanupFileFilter.video.rawValue, title: "视频", count: counts.video),
+                        ]
+                        if cleanup.includeEmptyFolders {
+                            list.append(CountSegment(
+                                id: CloudCleanupFileFilter.emptyFolder.rawValue,
+                                title: "空目录",
+                                count: counts.emptyFolders
+                            ))
+                        }
+                        return list
+                    }()
+                    CountSegmentedControl(
+                        segments: segments,
+                        selection: filterBinding,
+                        identifierPrefix: "cloud.cleanup.filter"
+                    )
+                }
 
                 HStack {
                     Menu {
@@ -592,15 +759,16 @@ private struct CloudBatchCleanupContent: View {
 
     private func candidateRow(_ item: CloudCleanupCandidate) -> some View {
         let selected = cleanup.selectedIDs.contains(item.id)
+        let rowIcon: AppIcon = item.isEmptyFolder ? .folder : (item.file.isVideo ? .video : .file)
         return Button {
             Haptics.select()
             cleanup.toggleSelection(item.id)
         } label: {
             HStack(spacing: Theme.Space.md) {
                 CheckBadge(selected: selected, size: 22)
-                Image(icon: item.file.isVideo ? .video : .file)
+                Image(icon: rowIcon)
                     .font(.scaled(18, weight: Theme.iconWeight))
-                    .foregroundStyle(Theme.textSecondary)
+                    .foregroundStyle(item.isEmptyFolder ? Theme.accent : Theme.textSecondary)
                     .frame(width: 40, height: 40)
                     .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.tile, style: .continuous))
                     .overlay {
@@ -617,6 +785,7 @@ private struct CloudBatchCleanupContent: View {
                         Text(item.sizeText)
                             .font(Theme.Typo.caption.weight(.medium).monospacedDigit())
                             .foregroundStyle(Theme.accent)
+                            .lineLimit(1)
                         Text(item.folderPath)
                             .font(Theme.Typo.caption)
                             .foregroundStyle(Theme.textTertiary)
@@ -645,15 +814,22 @@ private struct CloudBatchCleanupContent: View {
     private var reviewDock: some View {
         let selected = cleanup.visibleSelectedCandidates
         if !cleanup.visibleCandidates.isEmpty {
-            VStack(spacing: Theme.Space.sm) {
-                Text(
-                    selected.isEmpty
-                        ? "勾选要移入 115 回收站的文件"
-                        : "已选 \(selected.count) 个文件 · 共 \(DownloadFormat.bytes(cleanup.visibleSelectedBytes))"
+            let summaryText: String = {
+                guard !selected.isEmpty else { return "勾选要移入 115 回收站的项目" }
+                let itemsText = CloudBatchCleanup.deletedSummaryText(
+                    files: cleanup.visibleSelectedFileCount,
+                    folders: cleanup.visibleSelectedFolderCount
                 )
-                .font(Theme.Typo.caption.monospacedDigit())
-                .foregroundStyle(Theme.textSecondary)
-                .accessibilityIdentifier("cloud.cleanup.dock.summary")
+                if cleanup.visibleSelectedBytes > 0 {
+                    return "已选 \(itemsText) · 共 \(DownloadFormat.bytes(cleanup.visibleSelectedBytes))"
+                }
+                return "已选 \(itemsText)"
+            }()
+            VStack(spacing: Theme.Space.sm) {
+                Text(summaryText)
+                    .font(Theme.Typo.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+                    .accessibilityIdentifier("cloud.cleanup.dock.summary")
 
                 Button {
                     Haptics.tap()
@@ -693,14 +869,14 @@ private struct CloudBatchCleanupContent: View {
                             .foregroundStyle(Theme.textPrimary)
                     }
                     ThinProgressBar(fraction: fraction)
-                    Text("已完成 \(completed) / \(total) 个文件")
+                    Text("已完成 \(completed) / \(total) 项")
                         .font(Theme.Typo.meta.monospacedDigit())
                         .foregroundStyle(Theme.textSecondary)
                 }
                 .padding(Theme.Space.lg)
                 .surfaceCard()
 
-                DesignNotice(text: "为避免触发 115 频率限制，大批量文件会自动按每批 100 个分批处理，请稍候。")
+                DesignNotice(text: "返回上一页或切换其他页面不会中断清理，大批量项目会按每批 100 项在后台自动处理，完成后会弹出提示。")
             }
             .frame(maxWidth: 680)
             .frame(maxWidth: .infinity)
@@ -712,10 +888,17 @@ private struct CloudBatchCleanupContent: View {
 
     // MARK: 5. 完成
 
-    private func doneView(deletedCount: Int, freedBytes: Int64, removedFromLibrary: Int) -> some View {
+    private func doneView(
+        deletedFiles: Int,
+        deletedFolders: Int,
+        freedBytes: Int64,
+        removedFromLibrary: Int
+    ) -> some View {
+        let deletedText = CloudBatchCleanup.deletedSummaryText(files: deletedFiles, folders: deletedFolders)
+        let sizeClause = freedBytes > 0 ? "（共释放约 \(DownloadFormat.bytes(freedBytes))）" : ""
         let detail: String = {
             var lines = [
-                "已将 \(deletedCount) 个文件（共 \(DownloadFormat.bytes(freedBytes))）移入 115 回收站，如需找回可随时在回收站还原。"
+                "已将 \(deletedText)\(sizeClause) 移入 115 回收站，如需找回可随时在回收站还原。"
             ]
             if removedFromLibrary > 0 {
                 lines.append("同时已从 HPlayer 资料库移除 \(removedFromLibrary) 个视频记录。")
@@ -741,8 +924,18 @@ private struct CloudBatchCleanupContent: View {
                 .surfaceCard()
 
                 VStack(spacing: Theme.Space.md) {
-                    if cleanup.hasRemainingUnderThreshold {
-                        Button("继续查看剩余小文件") {
+                    if cleanup.hiddenEmptyFolderCount > 0 {
+                        Button {
+                            Haptics.tap()
+                            cleanup.revealDiscoveredEmptyFolders()
+                            cleanup.returnToReview()
+                        } label: {
+                            Label("顺便清理 \(cleanup.hiddenEmptyFolderCount) 个空文件夹", icon: .folder)
+                        }
+                        .buttonStyle(PrimaryActionStyle())
+                        .accessibilityIdentifier("cloud.cleanup.cleanNewlyEmpty")
+                    } else if cleanup.hasRemainingUnderThreshold {
+                        Button("继续查看剩余待清理项") {
                             Haptics.tap()
                             cleanup.returnToReview()
                         }
@@ -761,13 +954,15 @@ private struct CloudBatchCleanupContent: View {
                         .accessibilityIdentifier("cloud.cleanup.openRecycleBin")
                     }
 
+                    let hasPrimaryAbove = cleanup.hiddenEmptyFolderCount > 0 || cleanup.hasRemainingUnderThreshold
                     Button("完成") {
+                        cleanup.resetToConfigure()
                         dismiss()
                     }
                     .buttonStyle(
                         ActionButtonStyle(
-                            kind: cleanup.hasRemainingUnderThreshold ? .secondary : .primary,
-                            minHeight: cleanup.hasRemainingUnderThreshold ? 46 : 48
+                            kind: hasPrimaryAbove ? .secondary : .primary,
+                            minHeight: hasPrimaryAbove ? 46 : 48
                         )
                     )
                     .accessibilityIdentifier("cloud.cleanup.done")
@@ -803,8 +998,8 @@ private struct CloudBatchCleanupContent: View {
                         .accessibilityIdentifier("cloud.cleanup.resume")
                     }
 
-                    if !cleanup.allScannedFiles.isEmpty {
-                        Button("查看已扫到的 \(cleanup.liveMatchedCount) 个小文件") {
+                    if !cleanup.allScannedFiles.isEmpty || !cleanup.emptyFolderCandidates.isEmpty {
+                        Button("查看已扫到的结果") {
                             Haptics.tap()
                             cleanup.stopScan(showPartialResults: true)
                         }
@@ -825,60 +1020,148 @@ private struct CloudBatchCleanupContent: View {
         }
         .scrollIndicators(.hidden)
     }
+}
 
-    // MARK: 辅助控件
+// MARK: - 大小阈值拖动进度条控件
 
-    private func unitSelector(
-        selection: Binding<CloudCleanupSizeUnit>,
-        onChange: @escaping (CloudCleanupSizeUnit) -> Void
-    ) -> some View {
-        HStack(spacing: 2) {
-            ForEach(CloudCleanupSizeUnit.allCases) { unit in
-                let selected = selection.wrappedValue == unit
-                Button {
-                    guard !selected else { return }
-                    Haptics.select()
-                    selection.wrappedValue = unit
-                    onChange(unit)
-                } label: {
-                    Text(unit.rawValue)
-                        .font(Theme.Typo.meta.weight(selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                        .frame(minWidth: 42, minHeight: 38)
-                        .background(
-                            selected ? Theme.surfaceHigh : Color.clear,
-                            in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
+private struct ThresholdSliderControl: View {
+    @Binding var value: Double
+    let currentBytes: Int64
+    let sliderIdentifier: String
+    let tickIdentifierPrefix: String
+    let onSelectTick: (Int) -> Void
+
+    var body: some View {
+        VStack(spacing: Theme.Space.sm) {
+            Slider(
+                value: $value,
+                in: 0...Double(CloudCleanupThreshold.maxSliderIndex),
+                step: 1
+            )
+            .tint(Theme.accentFill)
+            .accessibilityLabel("清理大小阈值")
+            .accessibilityValue(CloudCleanupThreshold.formatted(currentBytes))
+            .accessibilityIdentifier(sliderIdentifier)
+
+            HStack(spacing: 0) {
+                ForEach(Array(CloudCleanupThreshold.sliderTickIndices.enumerated()), id: \.offset) { position, tickIndex in
+                    if position > 0 { Spacer(minLength: 0) }
+                    let tickBytes = CloudCleanupThreshold.bytes(atSliderIndex: tickIndex)
+                    let active = currentBytes == tickBytes
+                    Button {
+                        Haptics.select()
+                        onSelectTick(tickIndex)
+                    } label: {
+                        Text(CloudCleanupThreshold.label(atSliderIndex: tickIndex))
+                            .font(Theme.Typo.caption.weight(active ? .semibold : .regular).monospacedDigit())
+                            .foregroundStyle(active ? Theme.accent : Theme.textTertiary)
+                            .padding(.vertical, Theme.Space.xs)
+                            .contentShape(VerticalHitArea(extra: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("\(tickIdentifierPrefix).\(CloudCleanupThreshold.sliderStopsMB[tickIndex])")
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("cloud.cleanup.unit.\(unit.rawValue)")
             }
         }
-        .padding(3)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: Theme.Stroke.hairline)
-        }
-    }
-
-    private func applyCustomInput(text: String, unit: CloudCleanupSizeUnit) {
-        if let bytes = CloudCleanupThreshold.parse(text, unit: unit) {
-            cleanup.thresholdBytes = bytes
-        }
-    }
-
-    private func syncCustomInput(with bytes: Int64) {
-        let decomposed = CloudCleanupThreshold.decompose(bytes)
-        customSizeText = decomposed.text
-        customUnit = decomposed.unit
     }
 }
 
-// MARK: - 结果页快捷调整阈值弹层
+// MARK: - 结果页快捷拖动调整阈值弹层
 
-private struct ThresholdEditorSheet: View {
+private struct ThresholdSliderSheet: View {
+    let onApply: (Int64) -> Void
+
+    @State private var thresholdBytes: Int64
+    @State private var lastIndex: Int
+    @State private var showManual = false
+    @Environment(\.dismiss) private var dismiss
+
+    init(initialBytes: Int64, onApply: @escaping (Int64) -> Void) {
+        self.onApply = onApply
+        _thresholdBytes = State(initialValue: initialBytes)
+        _lastIndex = State(initialValue: CloudCleanupThreshold.nearestSliderIndex(for: initialBytes))
+    }
+
+    private var sliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(CloudCleanupThreshold.nearestSliderIndex(for: thresholdBytes)) },
+            set: { raw in
+                let index = min(max(0, Int(raw.rounded())), CloudCleanupThreshold.maxSliderIndex)
+                if index != lastIndex {
+                    lastIndex = index
+                    Haptics.select()
+                }
+                thresholdBytes = CloudCleanupThreshold.bytes(atSliderIndex: index)
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.lg) {
+            HStack {
+                Text("调整文件大小阈值")
+                    .font(Theme.Typo.headline)
+                    .foregroundStyle(Theme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                SheetCloseButton()
+            }
+
+            HStack(alignment: .firstTextBaseline) {
+                Text("清理小于")
+                    .font(Theme.Typo.row)
+                    .foregroundStyle(Theme.textSecondary)
+                Spacer()
+                Text(CloudCleanupThreshold.formatted(thresholdBytes))
+                    .font(Theme.Typo.detailTitle.monospacedDigit())
+                    .foregroundStyle(Theme.accent)
+            }
+
+            ThresholdSliderControl(
+                value: sliderBinding,
+                currentBytes: thresholdBytes,
+                sliderIdentifier: "cloud.cleanup.sheet.slider",
+                tickIdentifierPrefix: "cloud.cleanup.sheet.tick"
+            ) { index in
+                lastIndex = index
+                thresholdBytes = CloudCleanupThreshold.bytes(atSliderIndex: index)
+            }
+
+            Button {
+                Haptics.tap()
+                dismiss()
+                onApply(thresholdBytes)
+            } label: {
+                Text("筛选小于 \(CloudCleanupThreshold.formatted(thresholdBytes)) 的文件")
+            }
+            .buttonStyle(PrimaryActionStyle())
+            .accessibilityIdentifier("cloud.cleanup.sheet.apply")
+
+            Button("手动精确输入数值") {
+                Haptics.tap()
+                showManual = true
+            }
+            .buttonStyle(SecondaryActionStyle())
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.lg)
+        .padding(.top, Theme.Space.lg)
+        .background(Theme.surface.ignoresSafeArea())
+        .designSheet()
+        .presentationDetents([.medium])
+        .sheet(isPresented: $showManual) {
+            ManualThresholdSheet(initialBytes: thresholdBytes) { newBytes in
+                thresholdBytes = newBytes
+                lastIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
+            }
+        }
+    }
+}
+
+// MARK: - 精确数值输入弹层（可选，用于 KB 或超大自定义值）
+
+private struct ManualThresholdSheet: View {
     let onApply: (Int64) -> Void
 
     @State private var text: String
@@ -900,26 +1183,12 @@ private struct ThresholdEditorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
             HStack {
-                Text("调整文件大小阈值")
+                Text("精确输入大小阈值")
                     .font(Theme.Typo.headline)
                     .foregroundStyle(Theme.textPrimary)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 SheetCloseButton()
-            }
-
-            FlowLayout(spacing: Theme.Space.sm) {
-                ForEach(CloudCleanupThreshold.presetsMB, id: \.self) { mb in
-                    let bytes = CloudCleanupThreshold.presetBytes(mb: mb)
-                    SelectionPill(
-                        title: CloudCleanupThreshold.presetLabel(mb: mb),
-                        selected: parsedBytes == bytes
-                    ) {
-                        let decomposed = CloudCleanupThreshold.decompose(bytes)
-                        text = decomposed.text
-                        unit = decomposed.unit
-                    }
-                }
             }
 
             HStack(spacing: Theme.Space.sm) {
@@ -936,7 +1205,7 @@ private struct ThresholdEditorSheet: View {
                 .padding(.horizontal, Theme.Space.md)
                 .frame(minHeight: 46)
                 .fieldChrome(focused: focused, enabled: true)
-                .accessibilityIdentifier("cloud.cleanup.sheet.input")
+                .accessibilityIdentifier("cloud.cleanup.manual.input")
 
                 HStack(spacing: 2) {
                     ForEach(CloudCleanupSizeUnit.allCases) { item in
@@ -956,10 +1225,17 @@ private struct ThresholdEditorSheet: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("cloud.cleanup.manual.unit.\(item.rawValue)")
                     }
                 }
                 .padding(3)
                 .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            }
+
+            if parsedBytes == nil {
+                Text("请输入大于 0 的数字（支持 KB / MB / GB）")
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.warning)
             }
 
             Button {
@@ -968,11 +1244,11 @@ private struct ThresholdEditorSheet: View {
                 dismiss()
                 onApply(bytes)
             } label: {
-                Text(parsedBytes.map { "筛选小于 \(CloudCleanupThreshold.formatted($0)) 的文件" } ?? "请输入大于 0 的数字")
+                Text(parsedBytes.map { "设为小于 \(CloudCleanupThreshold.formatted($0))" } ?? "请输入大于 0 的数字")
             }
             .buttonStyle(PrimaryActionStyle())
             .disabled(parsedBytes == nil)
-            .accessibilityIdentifier("cloud.cleanup.sheet.apply")
+            .accessibilityIdentifier("cloud.cleanup.manual.apply")
 
             Spacer(minLength: 0)
         }
@@ -980,6 +1256,10 @@ private struct ThresholdEditorSheet: View {
         .padding(.top, Theme.Space.lg)
         .background(Theme.surface.ignoresSafeArea())
         .designSheet()
-        .presentationDetents([.medium])
+        .presentationDetents([.height(280)])
+        .task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            focused = true
+        }
     }
 }

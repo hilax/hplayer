@@ -7,6 +7,7 @@ struct LibraryStoreRefs {
     let localStore: LocalMediaStore
     let metadataStore: MediaMetadataStore
     let scanner: CloudLibraryScanner
+    let batchCleanup: CloudBatchCleanup
 }
 
 private struct LibraryStoreRefsKey: EnvironmentKey {
@@ -30,6 +31,7 @@ private final class HomeStoreBag: ObservableObject {
     let localStore: LocalMediaStore
     let metadataStore: MediaMetadataStore
     let scanner: CloudLibraryScanner
+    let batchCleanup: CloudBatchCleanup
     let accountInfo: P115AccountInfoStore
     let navigation: HomeNavigation
     let rootBar: RootNavigationBarState
@@ -41,12 +43,20 @@ private final class HomeStoreBag: ObservableObject {
          accountInfo: P115AccountInfoStore?, navigation: HomeNavigation?) {
         self.appState = appState
         self.recents = recents ?? RecentStore.shared
-        self.mediaLibrary = library ?? MediaLibraryStore()
+        let resolvedLibrary = library ?? MediaLibraryStore()
+        self.mediaLibrary = resolvedLibrary
         self.localStore = local ?? LocalMediaStore()
         self.metadataStore = metadata ?? MediaMetadataStore(concurrency: 3, restoring: true, performerLookup: { code, contentID in
             await MetadataSearch.shared.performers(for: code, contentID: contentID)
         })
-        self.scanner = CloudLibraryScanner()
+        let resolvedScanner = CloudLibraryScanner()
+        self.scanner = resolvedScanner
+        self.batchCleanup = CloudBatchCleanup(
+            appState: appState,
+            library: resolvedLibrary,
+            scanner: resolvedScanner,
+            recents: recents ?? RecentStore.shared
+        )
         self.accountInfo = accountInfo ?? P115AccountInfoStore()
         self.navigation = navigation ?? HomeNavigation()
         self.rootBar = RootNavigationBarState()
@@ -55,7 +65,13 @@ private final class HomeStoreBag: ObservableObject {
     }
 
     var storeRefs: LibraryStoreRefs {
-        LibraryStoreRefs(mediaLibrary: mediaLibrary, localStore: localStore, metadataStore: metadataStore, scanner: scanner)
+        LibraryStoreRefs(
+            mediaLibrary: mediaLibrary,
+            localStore: localStore,
+            metadataStore: metadataStore,
+            scanner: scanner,
+            batchCleanup: batchCleanup
+        )
     }
 }
 
@@ -111,6 +127,7 @@ struct HomeView: View {
                     localStore: stores.localStore,
                     metadataStore: stores.metadataStore,
                     scanner: stores.scanner,
+                    batchCleanup: stores.batchCleanup,
                     accountInfo: stores.accountInfo,
                     navigation: stores.navigation,
                     librarySnapshots: stores.librarySnapshots,
@@ -364,6 +381,7 @@ private struct HomeLibraryCoordinator: View {
     @ObservedObject var localStore: LocalMediaStore
     @ObservedObject var metadataStore: MediaMetadataStore
     @ObservedObject var scanner: CloudLibraryScanner
+    let batchCleanup: CloudBatchCleanup
     @ObservedObject var accountInfo: P115AccountInfoStore
     let navigation: HomeNavigation
     @ObservedObject var librarySnapshots: LibrarySnapshotStore
@@ -378,7 +396,10 @@ private struct HomeLibraryCoordinator: View {
     var body: some View {
         Color.clear
             .onAppear(perform: restoreOnce)
-            .task(id: appState.sessionID) { await refreshAccountInfo() }
+            .task(id: appState.sessionID) {
+                batchCleanup.syncSession()
+                await refreshAccountInfo()
+            }
             .onChange(of: selection) { section in
                 navigation.setCloudRoutes([])
                 if section == .cloud || section == .mine { Task { await refreshAccountInfo() } }

@@ -48,7 +48,7 @@ final class CloudNavigationUITests: XCTestCase {
         attach("CloudNavigation-returned")
     }
 
-    /// 批量清理从网盘根页进入，默认 50 MB 且支持切换预设与自定义阈值，返回后回到网盘根页
+    /// 批量清理从网盘根页进入，支持进度条拖动调整阈值与空文件夹开关，返回后回到网盘根页
     func testCloudBatchCleanupEntryOpensAndCustomizesThreshold() {
         let app = launchCloud()
         defer { app.terminate() }
@@ -59,21 +59,30 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["批量清理"].waitForExistence(timeout: 10))
         XCTAssertFalse(cloud.isHittable)
 
+        let emptyFolderSwitch = app.switches["cloud.cleanup.toggleEmptyFolders"]
+        XCTAssertTrue(emptyFolderSwitch.waitForExistence(timeout: 5))
+
+        let slider = app.sliders["cloud.cleanup.slider"]
+        XCTAssertTrue(slider.waitForExistence(timeout: 5))
+
         let thresholdValue = app.staticTexts["cloud.cleanup.thresholdValue"]
         XCTAssertTrue(thresholdValue.waitForExistence(timeout: 5))
 
-        let preset100 = app.buttons["cloud.cleanup.preset.100"]
-        XCTAssertTrue(preset100.waitForExistence(timeout: 5))
-        preset100.tap()
-        XCTAssertEqual(thresholdValue.label, "100 MB")
+        let tick200 = app.buttons["cloud.cleanup.tick.200"]
+        XCTAssertTrue(tick200.waitForExistence(timeout: 5))
+        tick200.tap()
+        XCTAssertEqual(thresholdValue.label, "200 MB")
 
-        let preset50 = app.buttons["cloud.cleanup.preset.50"]
-        XCTAssertTrue(preset50.exists)
-        preset50.tap()
+        let tick50 = app.buttons["cloud.cleanup.tick.50"]
+        XCTAssertTrue(tick50.exists)
+        tick50.tap()
         XCTAssertEqual(thresholdValue.label, "50 MB")
 
-        let customInput = app.textFields["cloud.cleanup.customInput"]
-        XCTAssertTrue(customInput.exists)
+        slider.adjust(toNormalizedSliderPosition: 0.75)
+        XCTAssertNotEqual(thresholdValue.label, "50 MB")
+        tick50.tap()
+        XCTAssertEqual(thresholdValue.label, "50 MB")
+
         attach("CloudNavigation-batch-cleanup")
 
         app.navigationBars.buttons.element(boundBy: 0).tap()

@@ -17,6 +17,7 @@ struct CloudTab: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var accountInfo: P115AccountInfoStore
     @EnvironmentObject private var navigation: HomeNavigation
+    @Environment(\.libraryStoreRefs) private var storeRefs
     private var path: [CloudRoute] {
         get { navigation.cloudRoutes }
         nonmutating set { navigation.setCloudRoutes(newValue) }
@@ -148,8 +149,14 @@ struct CloudTab: View {
             Rectangle()
                 .fill(Theme.hairline)
                 .frame(width: Theme.Stroke.hairline, height: 20)
-            QuickEntryButton(icon: .sparkles, title: "批量清理", identifier: "cloud.batchCleanup") {
-                openPage(.batchCleanup(nil))
+            if let cleanup = storeRefs?.batchCleanup {
+                BatchCleanupQuickEntryButton(cleanup: cleanup) {
+                    openPage(.batchCleanup(nil))
+                }
+            } else {
+                QuickEntryButton(icon: .sparkles, title: "批量清理", identifier: "cloud.batchCleanup") {
+                    openPage(.batchCleanup(nil))
+                }
             }
             Rectangle()
                 .fill(Theme.hairline)
@@ -468,25 +475,50 @@ private struct QuotaBar: View {
     }
 }
 
-/// 网盘根页的快捷入口：线框图标、标题，下面一行小字（有下载时显示数量，琥珀色）
+/// 单独订阅批量清理状态的快捷入口：清理后台运行时在入口下显示琥珀状态，不影响网盘文件列表重绘。
+private struct BatchCleanupQuickEntryButton: View {
+    @ObservedObject var cleanup: CloudBatchCleanup
+    let action: () -> Void
+
+    var body: some View {
+        QuickEntryButton(
+            icon: .sparkles,
+            title: "批量清理",
+            badge: cleanup.rootBadgeText,
+            identifier: "cloud.batchCleanup",
+            action: action
+        )
+    }
+}
+
+/// 网盘根页的快捷入口：线框图标、标题，下面可选一行小字（有后台清理进度时用琥珀色）
 private struct QuickEntryButton: View {
     let icon: AppIcon
     let title: String
+    var badge: String? = nil
     let identifier: String
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Theme.Space.xs + 2) {
-                Image(appIconNamed: icon.name)
-                    .font(.scaled(16, weight: Theme.iconWeight))
-                    .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 20)
-                Text(title)
-                    .font(Theme.Typo.row.weight(.medium))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+            VStack(spacing: Theme.Space.hair) {
+                HStack(spacing: Theme.Space.xs + 2) {
+                    Image(appIconNamed: icon.name)
+                        .font(.scaled(16, weight: Theme.iconWeight))
+                        .foregroundStyle(badge != nil ? Theme.accent : Theme.textPrimary)
+                        .frame(width: 20)
+                    Text(title)
+                        .font(Theme.Typo.row.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                if let badge, !badge.isEmpty {
+                    Text(badge)
+                        .font(Theme.Typo.badge.monospacedDigit())
+                        .foregroundStyle(Theme.accent)
+                        .lineLimit(1)
+                }
             }
             .padding(.horizontal, Theme.Space.xs)
             .frame(maxWidth: .infinity, minHeight: 52)
