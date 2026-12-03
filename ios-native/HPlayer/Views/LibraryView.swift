@@ -49,6 +49,7 @@ enum DirectorySheet: Identifiable {
 /// 目录页「更多」菜单里能打开的二级页面
 enum ManagementPage: Hashable {
     case offline
+    case batchCleanup(Crumb? = nil)
     case recycleBin
     case downloads
     /// 本机视频（「我的」页入口，含正在下载）
@@ -589,6 +590,12 @@ struct DirectoryView: View {
                     onOpenPage?(.offline)
                 } label: {
                     Label("离线下载", image: AppIcon.cloudDownload.name)
+                }
+                Button {
+                    let currentFolder = cid == "0" ? nil : (trail.last ?? Crumb(cid: cid, name: "当前文件夹"))
+                    onOpenPage?(.batchCleanup(currentFolder))
+                } label: {
+                    Label("批量清理", image: AppIcon.sparkles.name)
                 }
                 Button {
                     onOpenPage?(.recycleBin)

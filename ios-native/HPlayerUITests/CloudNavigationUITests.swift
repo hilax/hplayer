@@ -9,7 +9,7 @@ final class CloudNavigationUITests: XCTestCase {
         let movies = app.buttons["library.file.100"]
         XCTAssertTrue(movies.waitForExistence(timeout: 25), "Signed in, the Cloud tab lists the root folder directly")
         XCTAssertTrue(app.buttons["library.account"].exists, "The account strip sits above the files")
-        XCTAssertTrue(app.buttons["cloud.offline"].exists && app.buttons["cloud.recycleBin"].exists, "Quick entries stay on the root")
+        XCTAssertTrue(app.buttons["cloud.offline"].exists && app.buttons["cloud.batchCleanup"].exists && app.buttons["cloud.recycleBin"].exists, "Quick entries stay on the root")
         XCTAssertFalse(app.buttons["cloud.transfers"].exists, "The transfer center is gone")
         XCTAssertFalse(app.buttons["cloud.browse"].exists, "There is no separate browse entry any more")
         XCTAssertTrue(cloud.isHittable && cloud.isSelected)
@@ -46,6 +46,39 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertTrue(movies.waitForExistence(timeout: 5) && movies.isHittable)
         XCTAssertTrue(cloud.isHittable && cloud.isSelected)
         attach("CloudNavigation-returned")
+    }
+
+    /// 批量清理从网盘根页进入，默认 50 MB 且支持切换预设与自定义阈值，返回后回到网盘根页
+    func testCloudBatchCleanupEntryOpensAndCustomizesThreshold() {
+        let app = launchCloud()
+        defer { app.terminate() }
+        let cloud = app.tabButton("网盘")
+        let entry = app.buttons["cloud.batchCleanup"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 25))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars["批量清理"].waitForExistence(timeout: 10))
+        XCTAssertFalse(cloud.isHittable)
+
+        let thresholdValue = app.staticTexts["cloud.cleanup.thresholdValue"]
+        XCTAssertTrue(thresholdValue.waitForExistence(timeout: 5))
+
+        let preset100 = app.buttons["cloud.cleanup.preset.100"]
+        XCTAssertTrue(preset100.waitForExistence(timeout: 5))
+        preset100.tap()
+        XCTAssertEqual(thresholdValue.label, "100 MB")
+
+        let preset50 = app.buttons["cloud.cleanup.preset.50"]
+        XCTAssertTrue(preset50.exists)
+        preset50.tap()
+        XCTAssertEqual(thresholdValue.label, "50 MB")
+
+        let customInput = app.textFields["cloud.cleanup.customInput"]
+        XCTAssertTrue(customInput.exists)
+        attach("CloudNavigation-batch-cleanup")
+
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(entry.waitForExistence(timeout: 5) && entry.isHittable)
+        XCTAssertTrue(cloud.isHittable && cloud.isSelected)
     }
 
     /// 离线下载从网盘页进，返回后网盘根页和标签栏都回来

@@ -6,29 +6,60 @@ struct ScanFolderTarget: Identifiable, Hashable {
     let name: String
 }
 
-/// 选择要扫描的 115 文件夹：支持单选（清理失效文件）和多选（媒体库管理）。
-/// 多选模式下可在不同层级勾选多个文件夹，底部统一启动扫描并在扫到视频时自动匹配封面。
+/// 选择要扫描的 115 文件夹：支持单选（清理失效文件）和多选（媒体库管理、批量清理）。
+/// 多选模式下可在不同层级勾选多个文件夹，底部统一确认。
 struct ScanFolderPicker: View {
+    struct Copy {
+        var navigationTitle = "选择要扫描的文件夹"
+        var pageTitle = "选择扫描目录"
+        var multiSubtitle = "可勾选多个文件夹一并扫描，扫到视频后会自动匹配封面。"
+        var singleSubtitle = "只整理需要的文件夹，保留目录中的原文件。"
+        var multiRootNotice = "可勾选多个存放影片的文件夹一起扫描，扫描到视频后会自动匹配封面。整个网盘文件较多时耗时较长。"
+        var multiSubNotice = "会扫描所选文件夹及其中的所有子文件夹，并在扫描到视频后自动匹配封面。"
+        var singleRootNotice = "整个网盘文件较多时耗时较长，建议只选择存放影片的文件夹。"
+        var actionVerb = "扫描"
+        var actionIcon: AppIcon = .scan
+        var selectedRowSubtitle = "已加入扫描列表 · 点按进入子文件夹"
+
+        static let libraryScan = Copy()
+
+        static let batchCleanup = Copy(
+            navigationTitle: "选择要清理的文件夹",
+            pageTitle: "选择清理目录",
+            multiSubtitle: "可勾选一个或多个文件夹，仅扫描所选目录及子目录内的小文件。",
+            singleSubtitle: "选择要清理的文件夹，仅扫描该目录及子目录。",
+            multiRootNotice: "可勾选一个或多个文件夹进行批量清理；不勾选直接确认将清理整个网盘。",
+            multiSubNotice: "会扫描所选文件夹及其中的所有子文件夹，扫描完成后再由你确认删除。",
+            singleRootNotice: "整个网盘文件较多时扫描较慢，可进入并选择需要清理的具体文件夹。",
+            actionVerb: "选择",
+            actionIcon: .check,
+            selectedRowSubtitle: "已加入清理范围 · 点按进入子文件夹"
+        )
+    }
+
     private let allowsMultipleSelection: Bool
     private let onSelectSingle: ((String, String) -> Void)?
     private let onSelectMultiple: (([ScanFolderTarget]) -> Void)?
+    private let copy: Copy
     var initialFolders: [P115File]? = nil
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var path: [Crumb] = []
     @State private var selectedFolders: [ScanFolderTarget] = []
 
-    init(onSelect: @escaping (String, String) -> Void, initialFolders: [P115File]? = nil) {
+    init(onSelect: @escaping (String, String) -> Void, copy: Copy = .libraryScan, initialFolders: [P115File]? = nil) {
         self.allowsMultipleSelection = false
         self.onSelectSingle = onSelect
         self.onSelectMultiple = nil
+        self.copy = copy
         self.initialFolders = initialFolders
     }
 
-    init(onSelectFolders: @escaping ([ScanFolderTarget]) -> Void, initialFolders: [P115File]? = nil) {
+    init(onSelectFolders: @escaping ([ScanFolderTarget]) -> Void, copy: Copy = .libraryScan, initialFolders: [P115File]? = nil) {
         self.allowsMultipleSelection = true
         self.onSelectSingle = nil
         self.onSelectMultiple = onSelectFolders
+        self.copy = copy
         self.initialFolders = initialFolders
     }
 
@@ -38,19 +69,21 @@ struct ScanFolderPicker: View {
                 cid: "0",
                 name: "115 网盘",
                 allowsMultipleSelection: allowsMultipleSelection,
+                copy: copy,
                 selectedFolders: $selectedFolders,
                 onOpen: { path.append($0) },
                 onConfirm: confirm,
                 initialFolders: initialFolders
             )
             .libraryFormStyle()
-            .navigationTitle("选择要扫描的文件夹")
+            .navigationTitle(copy.navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: Crumb.self) { crumb in
                 FolderList(
                     cid: crumb.cid,
                     name: crumb.name,
                     allowsMultipleSelection: allowsMultipleSelection,
+                    copy: copy,
                     selectedFolders: $selectedFolders,
                     onOpen: { path.append($0) },
                     onConfirm: confirm
@@ -84,6 +117,7 @@ private struct FolderList: View {
     let cid: String
     let name: String
     let allowsMultipleSelection: Bool
+    let copy: ScanFolderPicker.Copy
     @Binding var selectedFolders: [ScanFolderTarget]
     let onOpen: (Crumb) -> Void
     let onConfirm: ([ScanFolderTarget]) -> Void
@@ -97,6 +131,7 @@ private struct FolderList: View {
         cid: String,
         name: String,
         allowsMultipleSelection: Bool,
+        copy: ScanFolderPicker.Copy = .libraryScan,
         selectedFolders: Binding<[ScanFolderTarget]>,
         onOpen: @escaping (Crumb) -> Void,
         onConfirm: @escaping ([ScanFolderTarget]) -> Void,
@@ -105,6 +140,7 @@ private struct FolderList: View {
         self.cid = cid
         self.name = name
         self.allowsMultipleSelection = allowsMultipleSelection
+        self.copy = copy
         _selectedFolders = selectedFolders
         self.onOpen = onOpen
         self.onConfirm = onConfirm
@@ -131,32 +167,26 @@ private struct FolderList: View {
     private var primaryButtonTitle: String {
         if allowsMultipleSelection && !selectedFolders.isEmpty {
             if selectedFolders.count == 1 {
-                return "扫描「\(selectedFolders[0].name)」"
+                return "\(copy.actionVerb)「\(selectedFolders[0].name)」"
             }
-            return "扫描已选的 \(selectedFolders.count) 个文件夹"
+            return "\(copy.actionVerb)已选的 \(selectedFolders.count) 个文件夹"
         }
-        return cid == "0" ? "扫描整个网盘" : "扫描此文件夹"
+        return cid == "0" ? "\(copy.actionVerb)整个网盘" : "\(copy.actionVerb)此文件夹"
     }
 
     private var subtitleText: String {
-        allowsMultipleSelection
-            ? "可勾选多个文件夹一并扫描，扫到视频后会自动匹配封面。"
-            : "只整理需要的文件夹，保留目录中的原文件。"
+        allowsMultipleSelection ? copy.multiSubtitle : copy.singleSubtitle
     }
 
     private var noticeText: String {
         if allowsMultipleSelection {
-            return cid == "0"
-                ? "可勾选多个存放影片的文件夹一起扫描，扫描到视频后会自动匹配封面。整个网盘文件较多时耗时较长。"
-                : "会扫描所选文件夹及其中的所有子文件夹，并在扫描到视频后自动匹配封面。"
+            return cid == "0" ? copy.multiRootNotice : copy.multiSubNotice
         }
-        return cid == "0"
-            ? "整个网盘文件较多时耗时较长，建议只选择存放影片的文件夹。"
-            : "会扫描「\(name)」及其中的所有子文件夹。"
+        return cid == "0" ? copy.singleRootNotice : "会扫描「\(name)」及其中的所有子文件夹。"
     }
 
     var body: some View {
-        DesignPage(eyebrow: "Choose a folder", title: "选择扫描目录", subtitle: subtitleText) {
+        DesignPage(eyebrow: "Choose a folder", title: copy.pageTitle, subtitle: subtitleText) {
             currentFolderCard
             GroupLabel(title: "子文件夹")
             DesignGroup {
@@ -249,7 +279,7 @@ private struct FolderList: View {
                                 .font(Theme.Typo.row.weight(.medium))
                                 .foregroundStyle(Theme.textPrimary)
                                 .lineLimit(1)
-                            Text(selected ? "已加入扫描列表 · 点按进入子文件夹" : "进入子文件夹")
+                            Text(selected ? copy.selectedRowSubtitle : "进入子文件夹")
                                 .font(Theme.Typo.caption)
                                 .foregroundStyle(selected ? Theme.accent : Theme.textSecondary)
                                 .lineLimit(1)
@@ -330,7 +360,7 @@ private struct FolderList: View {
                     : [currentTarget]
                 onConfirm(targets)
             } label: {
-                Label(primaryButtonTitle, image: AppIcon.scan.name)
+                Label(primaryButtonTitle, image: copy.actionIcon.name)
             }
             .buttonStyle(PrimaryActionStyle())
             .accessibilityIdentifier("scan.pickFolder")

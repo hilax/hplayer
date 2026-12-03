@@ -293,6 +293,8 @@ private struct HomeNavigationShell<Content: View>: View {
                         AnimeMessagesView()
                     case .page(.offline):
                         OfflineTasksView()
+                    case .page(.batchCleanup(let folder)):
+                        CloudBatchCleanupView(initialFolder: folder)
                     case .page(.downloads):
                         DownloadsView()
                     case .page(.recycleBin):

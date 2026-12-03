@@ -139,11 +139,17 @@ struct CloudTab: View {
         .accessibilityIdentifier("library.account")
     }
 
-    /// 离线下载、回收站：一张卡片里的两格。本机视频在「我的」，下载进度也在那里看
+    /// 离线下载、批量清理、回收站：一张卡片里的三格。本机视频在「我的」，下载进度也在那里看
     private var quickEntries: some View {
         HStack(spacing: 0) {
             QuickEntryButton(icon: .cloudDownload, title: "离线下载", identifier: "cloud.offline") {
                 openPage(.offline)
+            }
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(width: Theme.Stroke.hairline, height: 20)
+            QuickEntryButton(icon: .sparkles, title: "批量清理", identifier: "cloud.batchCleanup") {
+                openPage(.batchCleanup(nil))
             }
             Rectangle()
                 .fill(Theme.hairline)
@@ -348,6 +354,8 @@ struct CloudTab: View {
         switch page {
         case .offline:
             OfflineTasksView(onShowFolder: { showFolder($0) })
+        case .batchCleanup(let folder):
+            CloudBatchCleanupView(initialFolder: folder, onOpenRecycleBin: { openPage(.recycleBin) })
         case .recycleBin:
             RecycleBinView()
         case .downloads:
@@ -403,10 +411,10 @@ struct CloudTab: View {
         path = entries.dropFirst().map { .folder(Crumb(cid: $0.id, name: $0.name)) }
     }
 
-    /// 打开二级页面；离线下载、回收站要 115 登录，没登录时先去登录
+    /// 打开二级页面；离线下载、批量清理、回收站要 115 登录，没登录时先去登录
     private func openPage(_ page: ManagementPage) {
         switch page {
-        case .offline, .recycleBin:
+        case .offline, .batchCleanup, .recycleBin:
             guard appState.isAuthenticated, appState.directClient() != nil else {
                 showDirectLogin = true
                 return
@@ -469,17 +477,18 @@ private struct QuickEntryButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: Theme.Space.sm) {
+            HStack(spacing: Theme.Space.xs + 2) {
                 Image(appIconNamed: icon.name)
-                    .font(.scaled(17, weight: Theme.iconWeight))
+                    .font(.scaled(16, weight: Theme.iconWeight))
                     .foregroundStyle(Theme.textPrimary)
-                    .frame(width: 24)
+                    .frame(width: 20)
                 Text(title)
-                    .font(Theme.Typo.body.weight(.medium))
+                    .font(Theme.Typo.row.weight(.medium))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
             }
+            .padding(.horizontal, Theme.Space.xs)
             .frame(maxWidth: .infinity, minHeight: 52)
             .contentShape(Rectangle())
         }
