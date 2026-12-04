@@ -22,7 +22,7 @@ enum FileSortKey: String, CaseIterable, Identifiable {
     }
 }
 
-/// 目录页弹出的各种面板
+/// 目录页操作动作：起名走居中 `.alert`、目标目录与文件信息走右推整页、批量/入库删除保留确认面板。
 enum DirectorySheet: Identifiable {
     case newFolder
     case rename(P115File)
@@ -42,6 +42,62 @@ enum DirectorySheet: Identifiable {
             return "destination|" + mode.rawValue + "|" + files.map { $0.id }.joined(separator: ",")
         case .info(let file):
             return "info|" + file.id
+        }
+    }
+}
+
+/// 压入公共导航栈的目录二级页面路由（移动/复制到、文件信息）。
+struct DirectoryPushRoute: Identifiable, Hashable {
+    enum Kind {
+        case destination(
+            client: Direct115Client?,
+            files: [P115File],
+            sourceFolderID: String,
+            trail: [Crumb],
+            mode: FileDestinationMode,
+            preloadedFolders: [P115File]?,
+            onConfirm: (FileDestinationMode, Crumb) -> Void
+        )
+        case info(
+            file: P115File,
+            client: Direct115Client?,
+            inLibrary: Bool,
+            onPlay: (() -> Void)?,
+            onRename: (String) -> Void,
+            onDownload: (() -> Void)?,
+            preloaded: Direct115FileInfo?
+        )
+    }
+
+    let id = UUID()
+    let kind: Kind
+
+    static func == (lhs: DirectoryPushRoute, rhs: DirectoryPushRoute) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
+    @ViewBuilder
+    var destinationView: some View {
+        switch kind {
+        case let .destination(client, files, sourceFolderID, trail, mode, preloadedFolders, onConfirm):
+            FolderPickerSheet(
+                client: client,
+                files: files,
+                sourceFolderID: sourceFolderID,
+                trail: trail,
+                mode: mode,
+                preloadedFolders: preloadedFolders,
+                onConfirm: onConfirm
+            )
+        case let .info(file, client, inLibrary, onPlay, onRename, onDownload, preloaded):
+            FileInfoSheet(
+                file: file,
+                client: client,
+                inLibrary: inLibrary,
+                onPlay: onPlay,
+                onRename: onRename,
+                onDownload: onDownload,
+                preloaded: preloaded
+            )
         }
     }
 }
@@ -70,6 +126,8 @@ struct DirectoryView: View {
     var management = false
     /// 菜单里的离线下载、回收站、下载管理由上一层的导航栈打开
     var onOpenPage: ((ManagementPage) -> Void)? = nil
+    /// 文件信息 / 移动复制由外层公共导航栈推入（避免 TabView 根页内 `navigationDestination(isPresented:)` 失效）
+    var onPushRoute: ((DirectoryPushRoute) -> Void)? = nil
     /// 网盘标签根页：不显示导航栏，列表顶上是页面标题、rootHeader（账号条、快捷入口）和「全部文件」，
     /// 下面直接是根目录的文件。nil 时是普通的目录页。
     var rootTitle: String? = nil
@@ -103,6 +161,12 @@ struct DirectoryView: View {
     @State private var loadRequestID = UUID()
     @State private var loadedSessionID: UUID?
     @State private var sheet: DirectorySheet?
+    @State private var namePrompt: NamePromptRequest?
+    @State private var renameTarget: P115File?
+    @State private var singleDeleteFile: P115File?
+    @State private var deleteBatchFiles: [P115File]?
+    @State private var localPushRoute: DirectoryPushRoute?
+    @State private var didApplyInitialSheet = false
     /// 正在进行的网盘操作；非空时界面显示进度并挡住重复点击
     @State private var operation: String?
     /// 操作失败的原因
@@ -116,13 +180,14 @@ struct DirectoryView: View {
          onOpenDir: @escaping (Crumb) -> Void, onPlay: @escaping (P115File, [P115File]) -> Void,
          onImported: (() -> Void)? = nil, management: Bool = false,
          onOpenPage: ((ManagementPage) -> Void)? = nil,
+         onPushRoute: ((DirectoryPushRoute) -> Void)? = nil,
          initialFiles: [P115File]? = nil, initialSelection: Set<String>? = nil,
          initialSheet: DirectorySheet? = nil, initialInfo: Direct115FileInfo? = nil,
          rootTitle: String? = nil, rootHeader: AnyView? = nil, onSearch: (() -> Void)? = nil) {
         self.rootTitle = rootTitle; self.rootHeader = rootHeader; self.onSearch = onSearch
         self.cid = cid; self.trail = trail; self.onJump = onJump
         self.onOpenDir = onOpenDir; self.onPlay = onPlay; self.onImported = onImported
-        self.management = management; self.onOpenPage = onOpenPage
+        self.management = management; self.onOpenPage = onOpenPage; self.onPushRoute = onPushRoute
         self.previewInfo = initialInfo
         _listed = State(initialValue: initialFiles ?? [])
         _files = State(initialValue: initialFiles ?? [])
@@ -163,8 +228,62 @@ struct DirectoryView: View {
                 }
             }
             .hudProgress(operation)
-            .sheet(item: $sheet) { current in
-                sheetContent(current)
+            .onChange(of: sheet?.id) { _ in
+                if let pending = sheet {
+                    sheet = nil
+                    dispatchAction(pending)
+                }
+            }
+            .onAppear {
+                if !didApplyInitialSheet, let pending = sheet {
+                    didApplyInitialSheet = true
+                    sheet = nil
+                    dispatchAction(pending)
+                }
+            }
+            .namePromptAlert(request: $namePrompt) { _, value in
+                if let file = renameTarget {
+                    renameTarget = nil
+                    rename(file, to: value)
+                } else {
+                    createFolder(value)
+                }
+            }
+            .alert(
+                singleDeleteFile.map { "删除「\($0.name)」？" } ?? "",
+                isPresented: Binding(get: { singleDeleteFile != nil }, set: { if !$0 { singleDeleteFile = nil } }),
+                presenting: singleDeleteFile
+            ) { file in
+                Button("移入回收站", role: .destructive) {
+                    singleDeleteFile = nil
+                    delete([file])
+                }
+                .accessibilityIdentifier("library.delete.confirm")
+                Button("取消", role: .cancel) { singleDeleteFile = nil }
+                    .accessibilityIdentifier("library.delete.cancel")
+            } message: { file in
+                Text(file.isDir
+                     ? "文件夹及其中的文件会移入 115 回收站，可在回收站中还原。"
+                     : "文件会移入 115 回收站，可在回收站中还原。")
+            }
+            .sheet(isPresented: Binding(
+                get: { deleteBatchFiles != nil },
+                set: { if !$0 { deleteBatchFiles = nil } }
+            )) {
+                if let chosen = deleteBatchFiles {
+                    DeleteConfirmSheet(files: chosen, libraryVideoCount: affectedLibraryCount(chosen),
+                                       removeFromLibrary: $removeFromLibrary) {
+                        delete(chosen)
+                    }
+                }
+            }
+            .navigationDestination(isPresented: Binding(
+                get: { localPushRoute != nil },
+                set: { if !$0 { localPushRoute = nil } }
+            )) {
+                if let route = localPushRoute {
+                    route.destinationView
+                }
             }
             .alert("已加入首页媒体库", isPresented: $addedToHome) {
                 Button("好", role: .cancel) { }
@@ -732,52 +851,75 @@ struct DirectoryView: View {
         if let onImported { onImported() } else { addedToHome = true }
     }
 
-    // MARK: 弹层
+    // MARK: 动作分发（弹窗 / 推入页 / 批量删除确认）
 
     private var previewFolders: [P115File]? {
         InterfacePreview.active ? listed.filter { $0.isDir } : nil
     }
 
-    @ViewBuilder
-    private func sheetContent(_ current: DirectorySheet) -> some View {
+    private func dispatchAction(_ current: DirectorySheet) {
         switch current {
         case .newFolder:
-            NamePromptSheet(title: "新建文件夹", hint: "会创建在当前文件夹里面。", confirmTitle: "创建",
-                            placeholder: "文件夹名称") { name in
-                createFolder(name)
-            }
+            renameTarget = nil
+            namePrompt = NamePromptRequest(
+                title: "新建文件夹",
+                hint: "会创建在当前文件夹里面。",
+                confirmTitle: "创建",
+                placeholder: "文件夹名称"
+            )
         case .rename(let file):
-            NamePromptSheet(title: "重命名", confirmTitle: "完成", placeholder: "新名称", initial: file.name) { name in
-                rename(file, to: name)
-            }
+            renameTarget = file
+            namePrompt = NamePromptRequest(
+                title: "重命名",
+                confirmTitle: "完成",
+                placeholder: "新名称",
+                initial: file.name
+            )
         case .delete(let chosen):
-            DeleteConfirmSheet(files: chosen, libraryVideoCount: affectedLibraryCount(chosen),
-                               removeFromLibrary: $removeFromLibrary) {
-                delete(chosen)
+            // 分级确认：单文件且未入库时用轻量居中 Alert；批量或涉及已入库视频切换开关时保留确认面板
+            if chosen.count == 1, affectedLibraryCount(chosen) == 0, let only = chosen.first {
+                singleDeleteFile = only
+            } else {
+                deleteBatchFiles = chosen
             }
         case .destination(let chosen, let mode):
-            FolderPickerSheet(client: appState.directClient(), files: chosen, sourceFolderID: cid, trail: trail,
-                              mode: mode, preloadedFolders: previewFolders) { chosenMode, destination in
-                transfer(chosen, mode: chosenMode, to: destination)
-            }
+            let route = DirectoryPushRoute(kind: .destination(
+                client: appState.directClient(),
+                files: chosen,
+                sourceFolderID: cid,
+                trail: trail,
+                mode: mode,
+                preloadedFolders: previewFolders,
+                onConfirm: { chosenMode, destination in
+                    transfer(chosen, mode: chosenMode, to: destination)
+                }
+            ))
+            pushDirectoryRoute(route)
         case .info(let file):
-            NavigationStack {
-                FileInfoSheet(file: file, client: appState.directClient(),
-                              inLibrary: mediaLibrary.pickCodes(for: appState).contains(file.pickCode),
-                              onPlay: infoPlayAction(for: file),
-                              onRename: { switchSheet(to: .rename(file)) },
-                              onDownload: infoDownloadAction(for: file),
-                              preloaded: previewInfo)
-            }
-            .navigationButtonTint()
-            .hudHost(.sheet)
+            let route = DirectoryPushRoute(kind: .info(
+                file: file,
+                client: appState.directClient(),
+                inLibrary: mediaLibrary.pickCodes(for: appState).contains(file.pickCode),
+                onPlay: infoPlayAction(for: file),
+                onRename: { newName in rename(file, to: newName) },
+                onDownload: infoDownloadAction(for: file),
+                preloaded: previewInfo
+            ))
+            pushDirectoryRoute(route)
+        }
+    }
+
+    private func pushDirectoryRoute(_ route: DirectoryPushRoute) {
+        if let onPushRoute {
+            onPushRoute(route)
+        } else {
+            localPushRoute = route
         }
     }
 
     private func infoPlayAction(for file: P115File) -> (() -> Void)? {
         guard file.isVideo, !file.pickCode.isEmpty else { return nil }
         return {
-            sheet = nil
             onPlay(file, items.filter { !$0.isDir && $0.isVideo && !$0.pickCode.isEmpty })
         }
     }
@@ -785,17 +927,7 @@ struct DirectoryView: View {
     private func infoDownloadAction(for file: P115File) -> (() -> Void)? {
         guard !file.isDir, !file.pickCode.isEmpty else { return nil }
         return {
-            sheet = nil
             download([file])
-        }
-    }
-
-    /// 从一个面板换到另一个面板：先收起，等动画结束再弹出，避免系统吞掉第二次弹出
-    private func switchSheet(to next: DirectorySheet) {
-        sheet = nil
-        Task {
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            sheet = next
         }
     }
 

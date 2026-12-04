@@ -28,7 +28,7 @@ struct InterfaceCatalogHost: View {
         .tint(Theme.accent)
         .preferredColorScheme(ProcessInfo.processInfo.environment["HPLAYER_DESIGN_STYLE"] == "light" ? .light : .dark)
         .task {
-            await fixture.prepare(empty: screen == "home-empty")
+            await fixture.prepare(empty: screen == "home-empty" || screen == "add")
             snapshots.seed(fixture.snapshot)
             ready = true
         }
@@ -39,11 +39,6 @@ struct InterfaceCatalogHost: View {
         case "home", "home-more", "home-empty", "film-menu": tabs(.home)
         case "add":
             tabs(.home)
-                .sheet(isPresented: .constant(true)) {
-                    AddMediaSheet { _ in }
-                        .presentationDetents([.height(460)])
-                        .presentationDragIndicator(.visible)
-                }
         case "library", "library-empty": tabs(.cloud)
         case "catalog": tabs(.home, channel: .library)
         case "magnet-tab": tabs(.magnet)
@@ -71,13 +66,37 @@ struct InterfaceCatalogHost: View {
         case "person": NavigationStack { PerformerCollectionView(group: fixture.snapshot.performers[0]) }
         case "detail": NavigationStack { SeriesDetailView(seriesID: "tt11280740") }
         case "continue": NavigationStack { ContinueHistoryFixture(entries: fixture.history) }
-        case "files", "files-select", "files-menu", "files-delete", "files-move", "file-info":
+        case "files", "files-select", "files-menu", "files-delete":
             NavigationStack {
                 DirectoryView(cid: "100", trail: fixture.trail, onOpenDir: { _ in }, onPlay: { _, _ in },
                               management: true, onOpenPage: { _ in }, initialFiles: fixture.directory,
-                              initialSelection: managementSelection, initialSheet: managementSheet,
-                              initialInfo: screen == "file-info" ? fixture.fileInfo : nil)
+                              initialSelection: managementSelection, initialSheet: managementSheet)
                     .navigationTitle("115 网盘")
+            }
+        case "files-move":
+            NavigationStack {
+                FolderPickerSheet(
+                    client: nil,
+                    files: fixture.directory.filter { Self.selectedFixtureIDs.contains($0.id) },
+                    sourceFolderID: "100",
+                    trail: fixture.trail,
+                    mode: .move,
+                    preloadedFolders: fixture.directory.filter(\.isDir)
+                ) { _, _ in }
+            }
+        case "file-info":
+            NavigationStack {
+                if let file = fixture.directory.first(where: { $0.id == "movie-0" }) {
+                    FileInfoSheet(
+                        file: file,
+                        client: nil,
+                        inLibrary: true,
+                        onPlay: {},
+                        onRename: { _ in },
+                        onDownload: {},
+                        preloaded: fixture.fileInfo
+                    )
+                }
             }
         case "files-import":
             // 导入流程里的目录选择（只能选视频），不属于原型截图，供批量选择的交互测试使用
@@ -98,16 +117,18 @@ struct InterfaceCatalogHost: View {
         case "watchlist": NavigationStack { AnimeWatchlistView() }
         case "magnet-history": NavigationStack { MagnetHistoryView() }
         case "offline-add":
-            OfflineAddPreviewHost(tasks: fixture.offlineTasks, folders: fixture.offlineFolders)
+            NavigationStack {
+                OfflineAddSheet(client: nil, initialText: Self.offlinePreviewLinks) { _ in }
+            }
         case "downloads":
             NavigationStack {
                 DownloadsView(manager: fixture.downloads, initialTab: "active", fixedStorage: fixture.downloadStorage)
             }
         case "local": NavigationStack { LocalVideosView() }
         case "manage": HomeLibraryScanView(onStart: { _ in }, onStartFolders: { _ in }, onRetryMatching: {})
-        case "folder-picker": ScanFolderPicker(onSelect: { _, _ in }, initialFolders: fixture.directory.filter(\.isDir))
+        case "folder-picker": NavigationStack { ScanFolderPicker(onSelect: { _, _ in }, initialFolders: fixture.directory.filter(\.isDir)) }
         case "unmatched": NavigationStack { HomeUnmatchedMediaView() }
-        case "match": MetadataMatchView(file: fixture.unmatched, current: nil, onMatch: { _ in }, initialQuery: "Arrival", initialResults: [fixture.movies[3], fixture.movies[0]])
+        case "match": NavigationStack { MetadataMatchView(file: fixture.unmatched, current: nil, onMatch: { _ in }, initialQuery: "Arrival", initialResults: [fixture.movies[3], fixture.movies[0]]) }
         case "metadata": NavigationStack { MetadataSourcesView() }
         case "credentials": NavigationStack { MetadataCredentialsView() }
         case "appearance": NavigationStack { AppearanceSettingsView() }
@@ -129,14 +150,12 @@ struct InterfaceCatalogHost: View {
         ["files-select", "files-delete", "files-move"].contains(screen) ? Self.selectedFixtureIDs : nil
     }
 
+    private static let offlinePreviewLinks = "magnet:?xt=urn:btih:8E3F1C7A92B04D5E6F8091A2B3C4D5E6F7081920&dn=sample\nhttps://example.com/files/sample-movie.mp4"
+
     private var managementSheet: DirectorySheet? {
         let chosen = fixture.directory.filter { Self.selectedFixtureIDs.contains($0.id) }
         switch screen {
         case "files-delete": return .delete(chosen)
-        case "files-move": return .destination(chosen, .move)
-        case "file-info":
-            guard let file = fixture.directory.first(where: { $0.id == "movie-0" }) else { return nil }
-            return .info(file)
         default: return nil
         }
     }
@@ -148,24 +167,6 @@ struct InterfaceCatalogHost: View {
                  sourceQuota: screen == "library-empty" ? nil : QuotaResponse(usedText: "2.4 TB", totalText: "5 TB", usedBytes: 2_640_000_000_000, totalBytes: 5_500_000_000_000),
                  initialSearch: screen == "search-results" ? "沙丘" : screen == "search-empty" ? "未找到的影片" : "",
                  searchFiles: screen == "search-results" ? Array(fixture.directory.filter { !$0.isDir }.prefix(2)) : [])
-    }
-}
-
-/// 离线下载页上叠着「添加离线任务」面板，链接已经填好，用来检查识别结果和保存设置。
-private struct OfflineAddPreviewHost: View {
-    let tasks: [Direct115OfflineTask]
-    let folders: [String: String]
-    @State private var presenting = true
-
-    private static let links = "magnet:?xt=urn:btih:8E3F1C7A92B04D5E6F8091A2B3C4D5E6F7081920&dn=sample\nhttps://example.com/files/sample-movie.mp4"
-
-    var body: some View {
-        NavigationStack {
-            OfflineTasksView(initialTasks: tasks, initialFilter: .running, initialFolderLabels: folders)
-        }
-        .sheet(isPresented: $presenting) {
-            OfflineAddSheet(client: nil, initialText: Self.links) { _ in }
-        }
     }
 }
 

@@ -181,6 +181,7 @@ struct CatalogTab: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.libraryStoreRefs) private var storeRefs
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var navigation: HomeNavigation
 
     /// 分组和网格条目由 HomeView 在后台算好（见 LibrarySnapshotStore），第一次打开片库不用再在主线程重算。
     @EnvironmentObject private var librarySnapshots: LibrarySnapshotStore
@@ -196,7 +197,6 @@ struct CatalogTab: View {
     @State private var year: CatalogYear = .all
     @State private var sort: CatalogSort = .recentlyAdded
     @State private var playing: PlaybackQueue?
-    @State private var matching: MatchRequest?
     @State private var cloudDelete: CloudDeleteRequest?
     @State private var cloudDeleteProblem: String?
 
@@ -223,15 +223,6 @@ struct CatalogTab: View {
         .playerWindow(item: $playing) { queue in
             PlayerView(source: queue.source, playlist: queue.items)
                 .environmentObject(appState)
-        }
-        .sheet(item: $matching) { request in
-            MetadataMatchView(file: request.file, current: request.current, onMatch: { metadata in
-                guard let metadataStore = storeRefs?.metadataStore else { return }
-                for target in request.targets { await metadataStore.match(metadata, to: target) }
-            }, onClear: request.current == nil ? nil : { () async -> Void in
-                guard let metadataStore = storeRefs?.metadataStore else { return }
-                for target in request.targets { await metadataStore.unmatch(target) }
-            })
         }
         .cloudVideoDelete(request: $cloudDelete, problem: $cloudDeleteProblem)
     }
@@ -295,7 +286,10 @@ struct CatalogTab: View {
                     playing = HomeLibrary.queue(for: item, in: snapshot.items)
                 }
                 Button("匹配封面", icon: AppIcon.poster.name) {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { matching = MatchRequest(item: item) }
+                    let req = MatchRequest(item: item)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        navigation.path.append(HomeRoute.match(req))
+                    }
                 }
                 if item.isCloud {
                     Section {
@@ -495,7 +489,7 @@ struct CatalogTab: View {
             }, onDelete: {
                 delete(item)
             }, onMatch: {
-                matching = MatchRequest(item: item)
+                navigation.path.append(HomeRoute.match(MatchRequest(item: item)))
             }, onDeleteCloud: item.isCloud ? {
                 requestCloudDelete(item)
             } : nil)
@@ -508,7 +502,9 @@ struct CatalogTab: View {
             .buttonStyle(PosterButtonStyle())
             .accessibilityIdentifier("catalog.series.\(group.id)")
             .contextMenu {
-                Button("匹配封面", icon: AppIcon.poster.name) { matching = MatchRequest(group: group) }
+                Button("匹配封面", icon: AppIcon.poster.name) {
+                    if let req = MatchRequest(group: group) { navigation.path.append(HomeRoute.match(req)) }
+                }
                 if group.episodes.contains(where: \.isCloud) {
                     Section {
                         Button("删除 115 网盘影片", icon: AppIcon.trash.name, role: .destructive) {

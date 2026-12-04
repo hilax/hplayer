@@ -86,102 +86,100 @@ struct FileActionDock: View {
     }
 }
 
-// MARK: - 起名弹层（新建文件夹、重命名）
+// MARK: - 起名弹窗（新建文件夹、重命名）
 
-struct NamePromptSheet: View {
+/// 使用系统居中 `.alert` + `TextField`，避免在目录页或目录选择器上再叠一层底部 Sheet。
+struct NamePromptRequest: Identifiable, Equatable {
+    let id = UUID()
     let title: String
     var hint = ""
     let confirmTitle: String
     let placeholder: String
-    let onConfirm: (String) -> Void
+    var initial = ""
+}
 
-    @State private var text: String
-    @FocusState private var focused: Bool
-    @Environment(\.dismiss) private var dismiss
+private struct NamePromptAlertModifier: ViewModifier {
+    @Binding var request: NamePromptRequest?
+    let onConfirm: (NamePromptRequest, String) -> Void
 
-    init(title: String, hint: String = "", confirmTitle: String, placeholder: String,
-         initial: String = "", onConfirm: @escaping (String) -> Void) {
-        self.title = title
-        self.hint = hint
-        self.confirmTitle = confirmTitle
-        self.placeholder = placeholder
-        self.onConfirm = onConfirm
-        _text = State(initialValue: initial)
+    @State private var text = ""
+    @State private var active: NamePromptRequest?
+    @State private var errorHint = ""
+
+    private var isPresented: Binding<Bool> {
+        Binding(
+            get: { active != nil },
+            set: { if !$0 { active = nil; request = nil } }
+        )
     }
 
     private var cleaned: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var invalidCharacters: Bool { cleaned.contains("/") || cleaned.contains("\\") }
     private var canConfirm: Bool { !cleaned.isEmpty && !invalidCharacters }
 
-    var body: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                Text(title).font(.scaled(17, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                HStack {
-                    Button("取消") { dismiss() }
-                        .font(.scaled(16))
-                        .foregroundStyle(Theme.textSecondary)
-                        .accessibilityIdentifier("library.name.cancel")
-                    Spacer()
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: request) { next in
+                guard let next else { active = nil; return }
+                text = next.initial
+                errorHint = ""
+                active = next
+            }
+            .onAppear {
+                if let initial = request, active == nil {
+                    text = initial.initial
+                    errorHint = ""
+                    active = initial
                 }
             }
-            .frame(height: 44)
-
-            TextField(placeholder, text: $text)
-                .focused($focused)
-                .submitLabel(.done)
-                .onSubmit(confirm)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.scaled(16))
-                .padding(.horizontal, 14)
-                .frame(minHeight: 50)
-                .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.tile, style: .continuous))
-                .overlay(alignment: .trailing) {
-                    if !text.isEmpty {
-                        Button { text = "" } label: {
-                            Image(appIconNamed: AppIcon.clear.name)
-                                .font(.scaled(16))
-                                .foregroundStyle(Theme.textTertiary)
-                                .frame(width: 44, height: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除")
+            .alert(active?.title ?? "", isPresented: isPresented, presenting: active) { current in
+                TextField(current.placeholder, text: $text)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("library.name.field")
+                Button("取消", role: .cancel) {
+                    active = nil
+                    request = nil
+                }
+                .accessibilityIdentifier("library.name.cancel")
+                Button(current.confirmTitle) {
+                    let value = cleaned
+                    guard !value.isEmpty else { return }
+                    if value.contains("/") || value.contains("\\") {
+                        Haptics.warning()
+                        HUD.show("名称里不能包含 / 或 \\", .error)
+                        let retry = NamePromptRequest(
+                            title: current.title,
+                            hint: "名称里不能包含 / 或 \\",
+                            confirmTitle: current.confirmTitle,
+                            placeholder: current.placeholder,
+                            initial: text
+                        )
+                        DispatchQueue.main.async { request = retry }
+                        return
                     }
+                    active = nil
+                    request = nil
+                    onConfirm(current, value)
                 }
-                .accessibilityIdentifier("library.name.field")
-
-            if invalidCharacters {
-                DesignNotice(symbol: AppIcon.alert.name, text: "名称里不能包含 / 或 \\", warning: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else if !hint.isEmpty {
-                DesignNotice(text: hint)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            Button(confirmTitle, action: confirm)
-                .buttonStyle(PrimaryActionStyle())
                 .disabled(!canConfirm)
                 .accessibilityIdentifier("library.name.confirm")
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 8)
-        .background(Theme.surface.ignoresSafeArea())
-        .presentationDetents([.medium])
-        .presentationDragIndicator(.visible)
-        .task {
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            focused = true
-        }
+            } message: { current in
+                if !errorHint.isEmpty {
+                    Text(errorHint)
+                } else if !current.hint.isEmpty {
+                    Text(current.hint)
+                }
+            }
     }
+}
 
-    private func confirm() {
-        guard canConfirm else { return }
-        let value = cleaned
-        dismiss()
-        onConfirm(value)
+extension View {
+    func namePromptAlert(
+        request: Binding<NamePromptRequest?>,
+        onConfirm: @escaping (NamePromptRequest, String) -> Void
+    ) -> some View {
+        modifier(NamePromptAlertModifier(request: request, onConfirm: onConfirm))
     }
 }
 
@@ -330,7 +328,8 @@ struct DeleteConfirmSheet: View {
     }
 }
 
-/// 片库卡片删除 115 网盘影片的统一确认弹层、进度遮罩与错误提示。
+/// 片库卡片删除 115 网盘影片的统一确认、进度遮罩与错误提示。
+/// 单文件降级为系统居中 `.alert`，多文件（如整部剧集）保留带文件清单的 `DeleteConfirmSheet`。
 private struct CloudVideoDeleteModifier: ViewModifier {
     @Binding var request: CloudDeleteRequest?
     @Binding var problem: String?
@@ -338,10 +337,40 @@ private struct CloudVideoDeleteModifier: ViewModifier {
     @Environment(\.libraryStoreRefs) private var storeRefs
     @State private var operation: String?
 
+    private var singleRequest: CloudDeleteRequest? {
+        guard let request, request.files.count <= 1 else { return nil }
+        return request
+    }
+
+    private var batchBinding: Binding<CloudDeleteRequest?> {
+        Binding(
+            get: {
+                guard let request, request.files.count > 1 else { return nil }
+                return request
+            },
+            set: { if $0 == nil { request = nil } }
+        )
+    }
+
     func body(content: Content) -> some View {
         content
             .hudProgress(operation)
-            .sheet(item: $request) { current in
+            .alert(
+                singleRequest?.confirmTitle ?? "",
+                isPresented: Binding(get: { singleRequest != nil }, set: { if !$0 { request = nil } }),
+                presenting: singleRequest
+            ) { current in
+                Button("移入 115 回收站", role: .destructive) {
+                    request = nil
+                    perform(current)
+                }
+                .accessibilityIdentifier("library.delete.confirm")
+                Button("取消", role: .cancel) { request = nil }
+                    .accessibilityIdentifier("library.delete.cancel")
+            } message: { current in
+                Text(current.explanation)
+            }
+            .sheet(item: batchBinding) { current in
                 DeleteConfirmSheet(
                     files: current.files,
                     libraryVideoCount: 0,
@@ -428,7 +457,7 @@ struct FolderPickerSheet: View {
     @State private var folders: [P115File]
     @State private var loading: Bool
     @State private var error = ""
-    @State private var showNewFolder = false
+    @State private var newFolderPrompt: NamePromptRequest?
     @State private var skipFirstLoad: Bool
     @Environment(\.dismiss) private var dismiss
 
@@ -455,16 +484,31 @@ struct FolderPickerSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
             modePicker
+                .padding(.top, 8)
             summaryCard
             breadcrumb
             folderList
             footer
         }
-        .background(Theme.surface.ignoresSafeArea())
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .background(Theme.pageBackground.ignoresSafeArea())
+        .navigationTitle("选择目标文件夹")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("新建") {
+                    newFolderPrompt = NamePromptRequest(
+                        title: "新建文件夹",
+                        hint: "会创建在「\(current.name)」里面。",
+                        confirmTitle: "创建",
+                        placeholder: "文件夹名称"
+                    )
+                }
+                .fontWeight(.medium)
+                .accessibilityIdentifier("library.picker.new")
+            }
+        }
         .task(id: current.cid) {
             if skipFirstLoad {
                 skipFirstLoad = false
@@ -472,37 +516,12 @@ struct FolderPickerSheet: View {
             }
             await load(current.cid)
         }
-        .sheet(isPresented: $showNewFolder) {
-            NamePromptSheet(title: "新建文件夹", hint: "会创建在「\(current.name)」里面。",
-                            confirmTitle: "创建", placeholder: "文件夹名称") { name in
-                createFolder(name)
-            }
+        .namePromptAlert(request: $newFolderPrompt) { _, name in
+            createFolder(name)
         }
     }
 
     // MARK: 版面
-
-    private var header: some View {
-        HStack {
-            Button("取消") { dismiss() }
-                .font(.scaled(16))
-                .foregroundStyle(Theme.textSecondary)
-                .accessibilityIdentifier("library.picker.cancel")
-            Spacer()
-            Text("选择目标文件夹")
-                .font(.scaled(17, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Button("新建") { showNewFolder = true }
-                .font(.scaled(16, weight: .medium))
-                .foregroundStyle(Theme.accent)
-                .accessibilityIdentifier("library.picker.new")
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 20)
-        .padding(.bottom, 6)
-        .frame(minHeight: 56)
-    }
 
     private var modePicker: some View {
         HStack(spacing: 0) {
@@ -748,10 +767,12 @@ struct FileInfoSheet: View {
     let client: Direct115Client?
     let inLibrary: Bool
     let onPlay: (() -> Void)?
-    let onRename: () -> Void
+    let onRename: (String) -> Void
     let onDownload: (() -> Void)?
     var preloaded: Direct115FileInfo?
 
+    @State private var displayName: String
+    @State private var renamePrompt: NamePromptRequest?
     @State private var info: Direct115FileInfo?
     @State private var loading = true
     @State private var error = ""
@@ -759,7 +780,7 @@ struct FileInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     init(file: P115File, client: Direct115Client?, inLibrary: Bool, onPlay: (() -> Void)?,
-         onRename: @escaping () -> Void, onDownload: (() -> Void)?, preloaded: Direct115FileInfo? = nil) {
+         onRename: @escaping (String) -> Void, onDownload: (() -> Void)?, preloaded: Direct115FileInfo? = nil) {
         self.file = file
         self.client = client
         self.inLibrary = inLibrary
@@ -767,6 +788,7 @@ struct FileInfoSheet: View {
         self.onRename = onRename
         self.onDownload = onDownload
         self.preloaded = preloaded
+        _displayName = State(initialValue: file.name)
         _info = State(initialValue: preloaded)
         _loading = State(initialValue: preloaded == nil)
     }
@@ -799,12 +821,10 @@ struct FileInfoSheet: View {
         .background(Theme.pageBackground.ignoresSafeArea())
         .navigationTitle("文件信息")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("完成") { dismiss() }
-                    .fontWeight(.semibold)
-                    .accessibilityIdentifier("library.info.done")
-            }
+        .toolbar(.visible, for: .navigationBar)
+        .namePromptAlert(request: $renamePrompt) { _, newName in
+            displayName = newName
+            onRename(newName)
         }
         .task {
             guard preloaded == nil else { return }
@@ -847,7 +867,7 @@ struct FileInfoSheet: View {
 
     private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(file.name)
+            Text(displayName)
                 .font(.scaled(18, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("library.info.name")
@@ -990,6 +1010,7 @@ struct FileInfoSheet: View {
         HStack(spacing: 10) {
             if let onPlay {
                 Button {
+                    dismiss()
                     onPlay()
                 } label: {
                     Label("播放", image: AppIcon.play.name)
@@ -998,7 +1019,12 @@ struct FileInfoSheet: View {
                 .accessibilityIdentifier("library.info.play")
             }
             Button {
-                onRename()
+                renamePrompt = NamePromptRequest(
+                    title: "重命名",
+                    confirmTitle: "完成",
+                    placeholder: "新名称",
+                    initial: displayName
+                )
             } label: {
                 Label("重命名", image: AppIcon.rename.name)
             }
@@ -1006,6 +1032,7 @@ struct FileInfoSheet: View {
             .accessibilityIdentifier("library.info.rename")
             if let onDownload {
                 Button {
+                    dismiss()
                     onDownload()
                 } label: {
                     Label("下载", image: AppIcon.download.name)

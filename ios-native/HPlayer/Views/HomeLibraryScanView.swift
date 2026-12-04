@@ -54,14 +54,24 @@ struct HomeLibraryScanView: View {
 
     private var hasExtraSources: Bool { hasTMDBKey || adultMatching }
 
+    private var pageWithDestinations: some View {
+        page
+            .navigationDestination(isPresented: $pickingFolder) {
+                ScanFolderPicker(onSelectFolders: onStartFolders).environmentObject(appState)
+            }
+            .navigationDestination(isPresented: $showCleanup) {
+                LibraryCleanupView(appState: appState, library: library).environmentObject(appState)
+            }
+    }
+
     var body: some View {
         Group {
             if pushed {
-                page
+                pageWithDestinations
                     .toolbar(.visible, for: .navigationBar)
             } else {
                 NavigationStack {
-                    page
+                    pageWithDestinations
                         .toolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
                                 Button { dismiss() } label: {
@@ -76,12 +86,6 @@ struct HomeLibraryScanView: View {
         }
         .navigationButtonTint()
         .designScreen("manage")
-        .sheet(isPresented: $pickingFolder) {
-            ScanFolderPicker(onSelectFolders: onStartFolders).environmentObject(appState)
-        }
-        .sheet(isPresented: $showCleanup) {
-            LibraryCleanupView(appState: appState, library: library).environmentObject(appState)
-        }
     }
 
     private var page: some View {
@@ -261,7 +265,7 @@ struct HomeLibraryScanView: View {
                 )
             }
             .buttonStyle(.pressable(scale: 0.985))
-            .confirmationDialog("清空继续观看记录？", isPresented: $confirmClearHistory, titleVisibility: .visible) {
+            .alert("清空继续观看记录？", isPresented: $confirmClearHistory) {
                 Button("清空记录", role: .destructive) {
                     RecentStore.shared.clear()
                     MagnetHistoryStore.shared.removeAll()
@@ -819,10 +823,12 @@ struct HomeUnmatchedMediaView: View {
         .toolbar(.visible, for: .navigationBar)
         .navigationTitle("未匹配影片")
         .designScreen("unmatched")
-        .sheet(item: $matching) { request in
-            MetadataMatchView(file: request.file, current: request.current, onMatch: { result in
-                await metadata.match(result, to: request.file)
-            }, onClear: nil)
+        .navigationDestination(isPresented: Binding(get: { matching != nil }, set: { if !$0 { matching = nil } })) {
+            if let request = matching {
+                MetadataMatchView(file: request.file, current: request.current, onMatch: { result in
+                    await metadata.match(result, to: request.file)
+                }, onClear: nil)
+            }
         }
         .playerWindow(item: $playing) { queue in
             PlayerView(source: queue.source, playlist: queue.items).environmentObject(appState)

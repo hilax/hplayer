@@ -100,9 +100,19 @@ struct RecycleBinView: View {
             .task {
                 if !InterfacePreview.active { await load() }
             }
-            .sheet(item: $keyRequest) { request in
-                SecurityKeySheet(request: request) { key in
-                    await submitDeleteWithKey(request.scope, key: key)
+            .overlay {
+                if let request = keyRequest {
+                    SecurityKeySheet(
+                        request: request,
+                        onClose: {
+                            withAnimation(Motion.snappy) { keyRequest = nil }
+                        },
+                        onSubmit: { key in
+                            await submitDeleteWithKey(request.scope, key: key)
+                        }
+                    )
+                    .transition(.opacity)
+                    .zIndex(10)
                 }
             }
             .alert(confirmationTitle, isPresented: confirmationBinding, presenting: confirmation) { pending in
@@ -575,6 +585,7 @@ struct RecycleBinView: View {
 /// 115 开启了安全密钥时，彻底删除需要输入 6 位数字密钥。只在当前页面生命周期内记住，不会持久化保存。
 struct SecurityKeySheet: View {
     let request: RecycleKeyRequest
+    var onClose: (() -> Void)? = nil
     let onSubmit: (String) async -> SecurityKeySubmission
 
     @State private var key = ""
@@ -586,16 +597,30 @@ struct SecurityKeySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(request: RecycleKeyRequest, onSubmit: @escaping (String) async -> SecurityKeySubmission) {
+    init(request: RecycleKeyRequest, onClose: (() -> Void)? = nil,
+         onSubmit: @escaping (String) async -> SecurityKeySubmission) {
         self.request = request
+        self.onClose = onClose
         self.onSubmit = onSubmit
         _errorMessage = State(initialValue: request.initialNotice)
+    }
+
+    private func close() {
+        guard !submitting else { return }
+        focused = false
+        if let onClose { onClose() } else { dismiss() }
     }
 
     private var canConfirm: Bool { key.count == 6 }
 
     var body: some View {
-        ScrollView {
+        ZStack {
+            Theme.HUD.scrim
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture(perform: close)
+                .accessibilityHidden(true)
+
             VStack(spacing: 0) {
                 header
                 inputField
@@ -608,24 +633,28 @@ struct SecurityKeySheet: View {
             .padding(.horizontal, Theme.Space.lg + Theme.Space.xs)
             .padding(.top, Theme.Space.xl)
             .padding(.bottom, Theme.Space.lg)
-        }
-        .scrollIndicators(.hidden)
-        .scrollDismissesKeyboard(.interactively)
-        .overlay(alignment: .topTrailing) {
-            SheetCloseButton()
+            .overlay(alignment: .topTrailing) {
+                Button(action: close) {
+                    Image(icon: .close)
+                        .font(.scaled(15, weight: Theme.iconWeight))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressable(scale: 0.9))
                 .disabled(submitting)
-                .padding(.top, Theme.Space.md)
-                .padding(.trailing, Theme.Space.md)
+                .padding(.top, Theme.Space.xs)
+                .padding(.trailing, Theme.Space.xs)
+                .accessibilityLabel("关闭")
                 .accessibilityIdentifier("library.recycle.key.cancel")
+            }
+            .frame(maxWidth: 360)
+            .floatingSurface(cornerRadius: Theme.Radius.sheet)
+            .padding(.horizontal, Theme.Space.page)
+            .animation(reduceMotion ? nil : Motion.smooth, value: errorMessage.isEmpty)
         }
-        .background(Theme.surface.ignoresSafeArea())
-        .designSheet()
-        .presentationDetents([.medium, .large])
-        .interactiveDismissDisabled(submitting)
-        .animation(reduceMotion ? nil : Motion.smooth, value: errorMessage.isEmpty)
         .task {
-            // 等弹层过渡动画完成后再聚焦键盘，避免弹出过程中与键盘动画打架或失焦
-            try? await Task.sleep(nanoseconds: reduceMotion ? 100_000_000 : 400_000_000)
+            try? await Task.sleep(nanoseconds: reduceMotion ? 80_000_000 : 200_000_000)
             if !Task.isCancelled && !submitting {
                 focused = true
             }
@@ -835,7 +864,7 @@ struct SecurityKeySheet: View {
             submitting = false
             switch outcome {
             case .succeeded:
-                dismiss()
+                close()
             case .wrongKey(let message):
                 errorMessage = message.isEmpty ? "安全密钥错误，请重新输入" : message
                 key = ""

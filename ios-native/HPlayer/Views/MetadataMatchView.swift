@@ -12,7 +12,6 @@ struct MetadataMatchView: View {
     @State private var searching = false
     @State private var searched = false
     @State private var applying = false
-    @State private var showTMDB = false
     @State private var tmdbEnabled = !TMDBClient.storedKey.isEmpty
     @State private var searchGeneration = 0
     @State private var searchTask: Task<Void, Never>?
@@ -28,100 +27,96 @@ struct MetadataMatchView: View {
     private var parsed: MediaNameParser.ParsedName { MediaNameParser.parse(file.name) }
 
     var body: some View {
-        NavigationStack {
-            DesignPage(eyebrow: "Find the right story", title: "匹配封面", subtitle: "为这份文件，找到正确的影片资料。") {
-                HStack(spacing: 12) {
-                    Image(appIconNamed: AppIcon.video.name).font(.title2).foregroundStyle(Theme.accent)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("源文件").font(.caption).foregroundStyle(.secondary)
-                        Text(file.name).font(.subheadline.weight(.medium)).lineLimit(2).textSelection(.enabled)
-                    }
-                }.padding(16).surfaceCard()
-                HStack(spacing: 12) {
-                    Image(appIconNamed: AppIcon.search.name).foregroundStyle(.secondary)
-                    TextField("输入片名或番号", text: $query)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .submitLabel(.search).onSubmit { startSearch() }
-                        .accessibilityIdentifier("metadata.query")
-                    if searching { ProgressView() }
-                    else if !query.isEmpty {
-                        Button { query = "" } label: { Image(appIconNamed: AppIcon.clear.name) }.accessibilityLabel("清空")
-                    }
-                }.padding(15).surfaceCard()
-                if !parsed.searchTitles.isEmpty {
-                    ScrollView(.horizontal) {
-                        HStack(spacing: 8) {
-                            ForEach(parsed.searchTitles, id: \.self) { title in
-                                SelectionPill(title: title, selected: query == title) { query = title; startSearch() }
-                            }
+        DesignPage(eyebrow: "Find the right story", title: "匹配封面", subtitle: "为这份文件，找到正确的影片资料。") {
+            HStack(spacing: 12) {
+                Image(appIconNamed: AppIcon.video.name).font(.title2).foregroundStyle(Theme.accent)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("源文件").font(.caption).foregroundStyle(.secondary)
+                    Text(file.name).font(.subheadline.weight(.medium)).lineLimit(2).textSelection(.enabled)
+                }
+            }.padding(16).surfaceCard()
+            HStack(spacing: 12) {
+                Image(appIconNamed: AppIcon.search.name).foregroundStyle(.secondary)
+                TextField("输入片名或番号", text: $query)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.search).onSubmit { startSearch() }
+                    .accessibilityIdentifier("metadata.query")
+                if searching { ProgressView() }
+                else if !query.isEmpty {
+                    Button { query = "" } label: { Image(appIconNamed: AppIcon.clear.name) }.accessibilityLabel("清空")
+                }
+            }.padding(15).surfaceCard()
+            if !parsed.searchTitles.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(parsed.searchTitles, id: \.self) { title in
+                            SelectionPill(title: title, selected: query == title) { query = title; startSearch() }
                         }
-                    }.scrollIndicators(.hidden)
-                }
-                if let current {
-                    GroupLabel(title: "当前资料")
-                    MetadataRow(metadata: current, selected: true).padding(14).surfaceCard()
-                    if let onClear {
-                        Button("取消当前匹配", role: .destructive) {
-                            applying = true; Task { await onClear(); dismiss() }
-                        }.font(.subheadline).disabled(applying)
                     }
-                }
-                HStack {
-                    Text("搜索结果").font(.headline)
-                    Spacer()
-                    Text(searching ? "搜索中" : "\(results.count) 项").font(.caption).foregroundStyle(.secondary)
-                }
-                if searched && results.isEmpty {
-                    EmptyStateView(icon: AppIcon.search.name, title: "暂时没有找到", message: "可以换个片名或检查番号后再试。", actionTitle: "重新搜索", action: startSearch)
-                }
-                ForEach(results) { metadata in
-                    Button {
-                        applying = true; Task { await onMatch(metadata); dismiss() }
-                    } label: {
-                        MetadataRow(metadata: metadata, selected: metadata.imdbID == current?.imdbID)
-                            .padding(14).surfaceCard()
-                    }.buttonStyle(.plain).disabled(applying)
-                    .accessibilityIdentifier("metadata.result.\(metadata.imdbID)")
-                }
-                DesignNotice(symbol: AppIcon.privacy.name, text: "搜索仅向资料来源发送片名或已识别的番号，不发送网盘 Cookie、文件路径或视频内容。")
+                }.scrollIndicators(.hidden)
             }
-            .designScreen("match")
-            .navigationTitle("匹配封面")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showTMDB = true } label: { NavigationIcon(.tune) }.accessibilityLabel("资料来源")
+            if let current {
+                GroupLabel(title: "当前资料")
+                MetadataRow(metadata: current, selected: true).padding(14).surfaceCard()
+                if let onClear {
+                    Button("取消当前匹配", role: .destructive) {
+                        applying = true; Task { await onClear(); dismiss() }
+                    }.font(.subheadline).disabled(applying)
                 }
             }
-            .task {
-                guard query.isEmpty, !InterfacePreview.active else { return }
-                query = (adultMatching ? parsed.catalogCode : nil) ?? parsed.chineseTitle ?? parsed.title
-                startSearch()
+            HStack {
+                Text("搜索结果").font(.headline)
+                Spacer()
+                Text(searching ? "搜索中" : "\(results.count) 项").font(.caption).foregroundStyle(.secondary)
             }
-            .onChange(of: adultMatching) { enabled in
-                if enabled {
-                    if let code = parsed.catalogCode { query = code }
-                    startSearch()
-                } else {
-                    cancelSearch()
-                    results = []
-                    searched = false
-                }
+            if searched && results.isEmpty {
+                EmptyStateView(icon: AppIcon.search.name, title: "暂时没有找到", message: "可以换个片名或检查番号后再试。", actionTitle: "重新搜索", action: startSearch)
             }
-            .onDisappear { searchTask?.cancel() }
-            .scrollDismissesKeyboard(.interactively)
-            .sheet(isPresented: $showTMDB, onDismiss: {
-                let enabled = !TMDBClient.storedKey.isEmpty
-                if enabled != tmdbEnabled {
-                    tmdbEnabled = enabled
-                    startSearch()
-                }
-            }) {
-                NavigationStack { MetadataSourcesView(showsCloseButton: true) }.navigationButtonTint().hudHost(.sheet)
+            ForEach(results) { metadata in
+                Button {
+                    applying = true; Task { await onMatch(metadata); dismiss() }
+                } label: {
+                    MetadataRow(metadata: metadata, selected: metadata.imdbID == current?.imdbID)
+                        .padding(14).surfaceCard()
+                }.buttonStyle(.plain).disabled(applying)
+                .accessibilityIdentifier("metadata.result.\(metadata.imdbID)")
+            }
+            DesignNotice(symbol: AppIcon.privacy.name, text: "搜索仅向资料来源发送片名或已识别的番号，不发送网盘 Cookie、文件路径或视频内容。")
+        }
+        .designScreen("match")
+        .navigationTitle("匹配封面")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink { MetadataSourcesView() } label: { NavigationIcon(.tune) }
+                    .accessibilityLabel("资料来源")
             }
         }
-        .navigationButtonTint()
-        .hudHost(.sheet)
+        .task {
+            guard query.isEmpty, !InterfacePreview.active else { return }
+            query = (adultMatching ? parsed.catalogCode : nil) ?? parsed.chineseTitle ?? parsed.title
+            startSearch()
+        }
+        .onAppear {
+            let enabled = !TMDBClient.storedKey.isEmpty
+            if enabled != tmdbEnabled {
+                tmdbEnabled = enabled
+                if !query.isEmpty, !InterfacePreview.active { startSearch() }
+            }
+        }
+        .onChange(of: adultMatching) { enabled in
+            if enabled {
+                if let code = parsed.catalogCode { query = code }
+                startSearch()
+            } else {
+                cancelSearch()
+                results = []
+                searched = false
+            }
+        }
+        .onDisappear { searchTask?.cancel() }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func startSearch() {
@@ -208,39 +203,31 @@ struct MetadataRow: View {
     }
 }
 
-/// 填写 TMDB API Key：v3 的 API Key 或 v4 的「API 读访问令牌」都可以，存在钥匙串里
-struct TMDBKeyView: View {
-    var body: some View { NavigationStack { MetadataCredentialsView() }.navigationButtonTint().hudHost(.sheet) }
-}
-
 struct HomeCloudBrowser: View {
+    var folder: Crumb? = nil
+    var onOpenDir: (Crumb) -> Void
+    var onDone: () -> Void
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var mediaLibrary: MediaLibraryStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var path: [Crumb] = []
 
     var body: some View {
-        NavigationStack(path: $path) {
-            Group {
-                if appState.isAuthenticated {
-                    directory("0").navigationTitle("选择 115 文件夹")
-                        .navigationDestination(for: Crumb.self) { crumb in
-                            directory(crumb.cid).navigationTitle(crumb.name)
-                        }
-                } else {
-                    CookieWebLoginView(dismissOnConnected: false, onConnected: { })
-                }
+        Group {
+            if appState.isAuthenticated {
+                DirectoryView(
+                    cid: folder?.cid ?? "0",
+                    onOpenDir: onOpenDir,
+                    onPlay: { _, files in
+                        mediaLibrary.add(files, for: appState)
+                        onDone()
+                    },
+                    onImported: onDone
+                )
+                .navigationTitle(folder?.name ?? "选择 115 文件夹")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar(.visible, for: .navigationBar)
+            } else {
+                CookieWebLoginView(dismissOnConnected: false, onConnected: { })
             }
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
         }
-        .navigationButtonTint()
-        .hudHost(.sheet)
-    }
-
-    private func directory(_ cid: String) -> some View {
-        DirectoryView(cid: cid, onOpenDir: { path.append($0) }, onPlay: { _, files in
-            mediaLibrary.add(files, for: appState)
-            dismiss()
-        }, onImported: { dismiss() })
     }
 }

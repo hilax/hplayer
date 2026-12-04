@@ -44,7 +44,7 @@ struct ScanFolderPicker: View {
     var initialFolders: [P115File]? = nil
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var path: [Crumb] = []
+    @State private var trail: [Crumb] = [Crumb(cid: "0", name: "115 网盘")]
     @State private var selectedFolders: [ScanFolderTarget] = []
 
     init(onSelect: @escaping (String, String) -> Void, copy: Copy = .libraryScan, initialFolders: [P115File]? = nil) {
@@ -63,41 +63,35 @@ struct ScanFolderPicker: View {
         self.initialFolders = initialFolders
     }
 
+    private var current: Crumb { trail.last ?? Crumb(cid: "0", name: "115 网盘") }
+
     var body: some View {
-        NavigationStack(path: $path) {
+        VStack(spacing: 0) {
+            if trail.count > 1 {
+                FolderTrailBar(trail: trail, identifierPrefix: "scan.picker") { index in
+                    trail = Array(trail.prefix(index + 1))
+                }
+            }
             FolderList(
-                cid: "0",
-                name: "115 网盘",
+                cid: current.cid,
+                name: current.name,
                 allowsMultipleSelection: allowsMultipleSelection,
                 copy: copy,
                 selectedFolders: $selectedFolders,
-                onOpen: { path.append($0) },
+                onOpen: { crumb in
+                    if crumb.cid != current.cid { trail.append(crumb) }
+                },
                 onConfirm: confirm,
-                initialFolders: initialFolders
+                initialFolders: current.cid == "0" ? initialFolders : nil
             )
-            .libraryFormStyle()
-            .navigationTitle(copy.navigationTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(for: Crumb.self) { crumb in
-                FolderList(
-                    cid: crumb.cid,
-                    name: crumb.name,
-                    allowsMultipleSelection: allowsMultipleSelection,
-                    copy: copy,
-                    selectedFolders: $selectedFolders,
-                    onOpen: { path.append($0) },
-                    onConfirm: confirm
-                )
-                .libraryFormStyle()
-                .navigationTitle(crumb.name)
-                .navigationBarTitleDisplayMode(.inline)
-            }
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .id(current.cid)
         }
-        .navigationButtonTint()
-        .hudHost(.sheet)
+        .libraryFormStyle()
+        .navigationTitle(current.cid == "0" ? copy.navigationTitle : current.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .onChange(of: appState.sessionID) { _ in
-            path = []
+            trail = [Crumb(cid: "0", name: "115 网盘")]
             selectedFolders = []
         }
     }

@@ -6,6 +6,8 @@ enum CloudRoute: Hashable {
     case page(ManagementPage)
     /// 115 账号：点账号条推进来的整页（切换账号、刷新登录状态、退出 115）
     case account
+    /// 连接 / 切换 115 账号（扫码或官方网页登录）
+    case login
 }
 
 /// 网盘：登录了 115 就直接是根目录的文件，顶上是账号条和快捷入口（传输中心、离线下载、本机视频、回收站）；
@@ -23,7 +25,6 @@ struct CloudTab: View {
         nonmutating set { navigation.setCloudRoutes(newValue) }
     }
     @State private var playing: PlaybackQueue?
-    @State private var showDirectLogin = false
     @State private var confirmLogout = false
     /// 未登录页的大标题已经滚出屏幕
     @State private var titleAway = false
@@ -42,17 +43,6 @@ struct CloudTab: View {
         .playerWindow(item: $playing) { queue in
             PlayerView(source: queue.source, playlist: queue.items).environmentObject(appState)
         }
-        .sheet(isPresented: $showDirectLogin) {
-            NavigationStack {
-                // 登录成功后根页自动换成文件列表
-                CookieWebLoginView {
-                    showDirectLogin = false
-                }
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showDirectLogin = false } } }
-            }
-            .navigationButtonTint()
-            .hudHost(.sheet)
-        }
         .onChange(of: appState.sessionID) { _ in
             path = []; playing = nil
         }
@@ -64,6 +54,7 @@ struct CloudTab: View {
             DirectoryView(cid: "0", onOpenDir: { path.append(.folder($0)) }, onPlay: { file, files in
                 play(file, files)
             }, management: true, onOpenPage: { openPage($0) },
+                          onPushRoute: { navigation.path.append($0) },
                           initialFiles: previewFiles(cid: "0"),
                           rootTitle: "网盘", rootHeader: AnyView(rootHeader), onSearch: onSearch)
             .id(appState.sessionID)
@@ -178,7 +169,7 @@ struct CloudTab: View {
                 accountSummary
                 SettingsSection(title: "") {
                     Button {
-                        showDirectLogin = true
+                        path.append(.login)
                     } label: {
                         LibraryActionRow(symbol: AppIcon.switchAccount.name, title: "切换账号", value: "重新登录")
                     }
@@ -198,7 +189,7 @@ struct CloudTab: View {
                     Button("退出 115 登录") { confirmLogout = true }
                         .buttonStyle(ActionButtonStyle(kind: .secondaryDestructive, minHeight: 46))
                         .accessibilityIdentifier("cloud.account.logout")
-                        .confirmationDialog("退出后将断开 115 网盘连接", isPresented: $confirmLogout, titleVisibility: .visible) {
+                        .alert("退出后将断开 115 网盘连接", isPresented: $confirmLogout) {
                             Button("退出 115", role: .destructive) { appState.logout() }
                                 .accessibilityIdentifier("cloud.account.confirmLogout")
                             Button("取消", role: .cancel) {}
@@ -306,7 +297,7 @@ struct CloudTab: View {
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, Theme.Space.xs)
-            Button("登录 115") { showDirectLogin = true }
+            Button("登录 115") { path.append(.login) }
                 .buttonStyle(PrimaryActionStyle())
                 .padding(.top, Theme.Space.sm)
                 .accessibilityIdentifier("cloud.login")
@@ -329,6 +320,10 @@ struct CloudTab: View {
             managementPage(page)
         case .account:
             accountPage
+        case .login:
+            CookieWebLoginView(dismissOnConnected: false) {
+                path = []
+            }
         }
     }
 
@@ -337,6 +332,7 @@ struct CloudTab: View {
                       onOpenDir: { path.append(.folder($0)) }, onPlay: { file, files in
             play(file, files)
         }, management: true, onOpenPage: { openPage($0) },
+                      onPushRoute: { navigation.path.append($0) },
                       initialFiles: previewFiles(cid: crumb.cid))
         .navigationTitle(crumb.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -423,7 +419,7 @@ struct CloudTab: View {
         switch page {
         case .offline, .batchCleanup, .recycleBin:
             guard appState.isAuthenticated, appState.directClient() != nil else {
-                showDirectLogin = true
+                path.append(.login)
                 return
             }
         case .downloads, .localVideos:

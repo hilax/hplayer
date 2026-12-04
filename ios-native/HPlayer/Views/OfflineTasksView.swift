@@ -150,7 +150,7 @@ struct OfflineTasksView: View {
                 if hasRunning, operation == nil, !showAdd { await load(silent: true, onlyFirstPage: true) }
             }
         }
-        .sheet(isPresented: $showAdd) {
+        .navigationDestination(isPresented: $showAdd) {
             OfflineAddSheet(client: appState.directClient()) { summary in
                 filter = OfflineFilter.running.rawValue
                 HUD.show("已添加 \(summary.succeeded) 个离线任务", .success)
@@ -674,10 +674,10 @@ struct OfflineAddSheet: View {
     var body: some View {
         let batch = OfflineLinkBatch.parse(text)
         return VStack(spacing: 0) {
-            header
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     linksLabel
+                        .padding(.top, 8)
                     editor
                     hintRow(batch)
                     Text("保存设置")
@@ -694,11 +694,12 @@ struct OfflineAddSheet: View {
             .scrollDismissesKeyboard(.interactively)
             footer(batch)
         }
-        .background(Theme.surface.ignoresSafeArea())
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .background(Theme.pageBackground.ignoresSafeArea())
+        .navigationTitle("添加离线任务")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         .designScreen("offline-add")
-        .sheet(isPresented: $showFolderPicker) {
+        .navigationDestination(isPresented: $showFolderPicker) {
             SaveFolderPickerSheet(client: client) { id, path in
                 savedFolderID = id
                 savedFolderPath = path
@@ -707,25 +708,6 @@ struct OfflineAddSheet: View {
     }
 
     // MARK: 版面
-
-    private var header: some View {
-        HStack {
-            Button("取消") { dismiss() }
-                .font(.scaled(16))
-                .foregroundStyle(Theme.textSecondary)
-                .accessibilityIdentifier("library.offlineAdd.cancel")
-            Spacer()
-            Text("添加离线任务")
-                .font(.scaled(17, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Color.clear.frame(width: 32, height: 1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 20)
-        .padding(.bottom, 6)
-        .frame(minHeight: 56)
-    }
 
     private var linksLabel: some View {
         HStack {
@@ -931,7 +913,7 @@ struct SaveFolderPickerSheet: View {
     @State private var folders: [P115File]
     @State private var loading: Bool
     @State private var error = ""
-    @State private var showNewFolder = false
+    @State private var newFolderPrompt: NamePromptRequest?
     @State private var skipFirstLoad: Bool
     @Environment(\.dismiss) private var dismiss
 
@@ -949,16 +931,31 @@ struct SaveFolderPickerSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
             FolderTrailBar(trail: trail, identifierPrefix: "library.savePicker") { index in
                 trail = Array(trail.prefix(index + 1))
             }
+            .padding(.top, 6)
             folderList
             footer
         }
-        .background(Theme.surface.ignoresSafeArea())
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .background(Theme.pageBackground.ignoresSafeArea())
+        .navigationTitle("选择保存位置")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("新建") {
+                    newFolderPrompt = NamePromptRequest(
+                        title: "新建文件夹",
+                        hint: "会创建在「\(current.name)」里面。",
+                        confirmTitle: "创建",
+                        placeholder: "文件夹名称"
+                    )
+                }
+                .fontWeight(.medium)
+                .accessibilityIdentifier("library.savePicker.new")
+            }
+        }
         .task(id: current.cid) {
             if skipFirstLoad {
                 skipFirstLoad = false
@@ -966,34 +963,9 @@ struct SaveFolderPickerSheet: View {
             }
             await load(current.cid)
         }
-        .sheet(isPresented: $showNewFolder) {
-            NamePromptSheet(title: "新建文件夹", hint: "会创建在「\(current.name)」里面。",
-                            confirmTitle: "创建", placeholder: "文件夹名称") { name in
-                createFolder(name)
-            }
+        .namePromptAlert(request: $newFolderPrompt) { _, name in
+            createFolder(name)
         }
-    }
-
-    private var header: some View {
-        HStack {
-            Button("取消") { dismiss() }
-                .font(.scaled(16))
-                .foregroundStyle(Theme.textSecondary)
-                .accessibilityIdentifier("library.savePicker.cancel")
-            Spacer()
-            Text("选择保存位置")
-                .font(.scaled(17, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Button("新建") { showNewFolder = true }
-                .font(.scaled(16, weight: .medium))
-                .foregroundStyle(Theme.accent)
-                .accessibilityIdentifier("library.savePicker.new")
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 20)
-        .padding(.bottom, 6)
-        .frame(minHeight: 56)
     }
 
     @ViewBuilder

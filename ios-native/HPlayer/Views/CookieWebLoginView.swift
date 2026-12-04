@@ -10,13 +10,7 @@ struct CookieWebLoginView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var showingWeb = false
-    @State private var candidate = ""
-    @State private var lastAttempt = ""
-    @State private var checking = false
-    @State private var pageLoading = true
     @State private var error = ""
-    @State private var connectionTask: Task<Void, Never>?
-    @State private var connectionID = UUID()
     @State private var pendingConnected = false
 
     // 扫码登录
@@ -40,8 +34,9 @@ struct CookieWebLoginView: View {
                 Text("在网页里输入账号密码，登录后自动连接。")
                     .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Button {
-                    error = ""; candidate = ""; lastAttempt = ""; pageLoading = true
-                    pendingConnected = false; showingWeb = true
+                    error = ""
+                    pendingConnected = false
+                    showingWeb = true
                 } label: { Label("打开官方登录页面", image: AppIcon.openExternal.name) }
                     .buttonStyle(SecondaryActionStyle()).accessibilityIdentifier("connect115.openWeb")
             }.frame(maxWidth: .infinity).padding(20).surfaceCard()
@@ -52,33 +47,23 @@ struct CookieWebLoginView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .designScreen("connect115")
-        .sheet(isPresented: $showingWeb, onDismiss: finishWebSession) {
-            NavigationStack {
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        if checking || pageLoading { ProgressView() }
-                        Text(checking ? "正在验证登录状态…" : "完成官方网页登录后，会自动连接。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }.padding(12)
-                    if !error.isEmpty {
-                        VStack(spacing: 8) {
-                            Text(error).font(.caption).foregroundStyle(Theme.warning)
-                            if !candidate.isEmpty { Button("重新验证") { connect(candidate) }.disabled(checking) }
-                        }.padding(.horizontal)
-                    }
-                    OfficialLoginWebView(onCookie: received, onLoading: { pageLoading = $0 }, onError: { error = $0 })
-                }
-                .navigationTitle("115 官方登录").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showingWeb = false } } }
+        .navigationDestination(isPresented: $showingWeb) {
+            OfficialLoginWebPage {
+                pendingConnected = true
+                showingWeb = false
             }
-            .navigationButtonTint()
-            .hudHost(.sheet)
         }
         .onChange(of: showingWeb) { visible in
-            if !visible { cancelConnection() }
+            if !visible { finishWebSession() }
         }
-        .task { if !InterfacePreview.active, qrPhase == .idle { startQR() } }
-        .onDisappear { cancelConnection(); stopQR() }
+        .onAppear {
+            if pendingConnected {
+                finishWebSession()
+            } else if !InterfacePreview.active, !showingWeb, qrPhase == .idle {
+                startQR()
+            }
+        }
+        .onDisappear { stopQR() }
     }
 
     // MARK: 扫码登录
@@ -283,15 +268,62 @@ struct CookieWebLoginView: View {
         return UIImage(cgImage: image)
     }
 
+    private func finishWebSession() {
+        guard pendingConnected else { return }
+        pendingConnected = false
+        onConnected()
+        if dismissOnConnected { dismiss() }
+    }
+}
+
+/// 推入式 115 官方网页登录页：独立持有连接校验任务，避免父页 onDisappear 误取消请求。
+private struct OfficialLoginWebPage: View {
+    let onConnected: () -> Void
+    @EnvironmentObject private var appState: AppState
+    @State private var candidate = ""
+    @State private var lastAttempt = ""
+    @State private var checking = false
+    @State private var pageLoading = true
+    @State private var error = ""
+    @State private var connectionTask: Task<Void, Never>?
+    @State private var connectionID = UUID()
+    @State private var active = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if checking || pageLoading { ProgressView() }
+                Text(checking ? "正在验证登录状态…" : "完成官方网页登录后，会自动连接。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(12)
+            if !error.isEmpty {
+                VStack(spacing: 8) {
+                    Text(error).font(.caption).foregroundStyle(Theme.warning)
+                    if !candidate.isEmpty { Button("重新验证") { connect(candidate) }.disabled(checking) }
+                }.padding(.horizontal)
+            }
+            OfficialLoginWebView(onCookie: received, onLoading: { pageLoading = $0 }, onError: { error = $0 })
+        }
+        .background(Theme.pageBackground.ignoresSafeArea())
+        .navigationTitle("115 官方登录")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .onAppear { active = true }
+        .onDisappear {
+            active = false
+            cancelConnection()
+        }
+    }
+
     private func received(_ cookie: String) {
-        guard showingWeb else { return }
+        guard active else { return }
         candidate = cookie
         guard !checking, cookie != lastAttempt else { return }
         connect(cookie)
     }
 
     private func connect(_ cookie: String) {
-        guard showingWeb, !checking else { return }
+        guard active, !checking else { return }
         let request = UUID()
         connectionID = request
         checking = true
@@ -304,8 +336,7 @@ struct CookieWebLoginView: View {
             do {
                 try await appState.connectDirect(cookie: cookie)
                 guard !Task.isCancelled, connectionID == request else { return }
-                pendingConnected = true
-                showingWeb = false
+                onConnected()
             } catch {
                 guard !Task.isCancelled, connectionID == request, !(error is CancellationError) else { return }
                 self.error = "暂时无法验证登录状态，请确认已登录后重试：\(error.userMessage)"
@@ -318,16 +349,6 @@ struct CookieWebLoginView: View {
         connectionTask = nil
         connectionID = UUID()
         checking = false
-    }
-
-    private func finishWebSession() {
-        cancelConnection()
-        candidate = ""; lastAttempt = ""
-        guard pendingConnected else { return }
-        pendingConnected = false
-        // 等网页子 sheet 关闭后再切换父级，避免同时关闭两层呈现。
-        onConnected()
-        if dismissOnConnected { dismiss() }
     }
 }
 

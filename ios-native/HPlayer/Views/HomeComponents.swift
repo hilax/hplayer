@@ -216,7 +216,7 @@ enum HomeLibrary {
 }
 
 /// 打开「匹配封面」：单个文件，或者一整部剧的所有集
-struct MatchRequest: Identifiable {
+struct MatchRequest: Identifiable, Hashable {
     let id = UUID()
     let file: LibraryMedia
     let current: MediaMetadata?
@@ -234,12 +234,16 @@ struct MatchRequest: Identifiable {
         current = group.metadata
         targets = group.episodes.map(\.media)
     }
+
+    static func == (lhs: MatchRequest, rhs: MatchRequest) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-/// 弹出磁力播放页，value 为空时只显示输入框
-struct MagnetLaunch: Identifiable {
-    let id = UUID()
-    let value: String
+/// 从首页 / 片库根页压入公共导航栈的二级页面路由。
+enum HomeRoute: Hashable {
+    case match(MatchRequest)
+    case cloudBrowser(Crumb?, returnDepth: Int)
+    case magnetPlayer(String)
 }
 
 /// 首页「继续观看」的一张卡片：普通播放记录或者磁力记录
@@ -563,7 +567,7 @@ struct ContinueHistoryView: View {
             .accessibilityLabel("历史选项")
             .accessibilityIdentifier("continue.more")
             .disabled(entries.isEmpty)
-            .confirmationDialog("清空继续观看记录？", isPresented: $confirmClear, titleVisibility: .visible) {
+            .alert("清空继续观看记录？", isPresented: $confirmClear) {
                 Button("清空记录", role: .destructive) { entries.forEach(onRemove) }
                 Button("取消", role: .cancel) {}
             } message: {

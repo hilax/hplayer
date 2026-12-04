@@ -72,7 +72,7 @@ struct MagnetHistoryView: View {
                 }
             }
         }
-        .confirmationDialog("清空全部磁力播放记录？", isPresented: $confirmClear, titleVisibility: .visible) {
+        .alert("清空全部磁力播放记录？", isPresented: $confirmClear) {
             Button("清空记录", role: .destructive) {
                 for item in history.items {
                     PlaybackFrameStore.shared.remove(PlaybackFrameStore.key(forMagnet: item.infoHash))

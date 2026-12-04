@@ -487,6 +487,8 @@ struct AnimeCommentsView: View {
     var root: AnimeComment? = nil
     /// 打开回复页时直接弹出输入框（点了「回复」进来的）
     var startsReplying = false
+    /// 位于独立播放窗口下半信息区时为 true：回复仅覆在信息区内不遮挡视频，登录保持模态弹出。
+    var inPlayer = false
 
     private enum Sort: String, CaseIterable, Identifiable {
         case hot, latest
@@ -630,9 +632,42 @@ struct AnimeCommentsView: View {
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
         }
-        .animeSignInSheet(isPresented: $showSignIn)
-        .sheet(item: $repliesRequest) { request in
-            AnimeRepliesSheet(vid: vid, request: request)
+        .overlay(alignment: .bottom) {
+            if inPlayer, let request = repliesRequest {
+                ZStack(alignment: .bottom) {
+                    Theme.HUD.scrim
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(Motion.smooth) { repliesRequest = nil }
+                        }
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
+                    AnimeRepliesPlayerOverlay(vid: vid, bottomInset: bottomInset, request: request) {
+                        withAnimation(Motion.smooth) { repliesRequest = nil }
+                    }
+                    .transition(.move(edge: .bottom))
+                }
+                .zIndex(4)
+            }
+        }
+        .animeSignInSheet(isPresented: Binding(
+            get: { inPlayer && showSignIn },
+            set: { if !$0 { showSignIn = false } }
+        ))
+        .navigationDestination(isPresented: Binding(
+            get: { !inPlayer && showSignIn },
+            set: { if !$0 { showSignIn = false } }
+        )) {
+            AnimeSignInSheet(modal: false)
+        }
+        .navigationDestination(isPresented: Binding(
+            get: { !inPlayer && repliesRequest != nil },
+            set: { if !$0 { repliesRequest = nil } }
+        )) {
+            if let request = repliesRequest {
+                AnimeRepliesPage(vid: vid, request: request)
+            }
         }
         .task {
             guard startsReplying, root != nil else { return }
@@ -646,7 +681,13 @@ struct AnimeCommentsView: View {
 
     private func openReplies(_ comment: AnimeComment, reply: Bool) {
         guard root == nil else { compose(comment); return }
-        repliesRequest = AnimeRepliesRequest(root: comment, startsReplying: reply)
+        if inPlayer {
+            withAnimation(Motion.smooth) {
+                repliesRequest = AnimeRepliesRequest(root: comment, startsReplying: reply)
+            }
+        } else {
+            repliesRequest = AnimeRepliesRequest(root: comment, startsReplying: reply)
+        }
     }
 
     private var needsSignIn: Bool {
@@ -1104,27 +1145,58 @@ struct AnimeRepliesRequest: Identifiable {
     var id: String { root.id + (startsReplying ? "#reply" : "") }
 }
 
-/// 一条评论的全部回复（从评论区、详情页弹出）：游标分页加载全部回复、直接回复楼主或楼中楼、点赞
-struct AnimeRepliesSheet: View {
+/// 常规页面内推入的一条评论的全部回复页（详情页、评论全部页共用）。
+struct AnimeRepliesPage: View {
     let vid: Int
     let request: AnimeRepliesRequest
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            AnimeCommentsView(vid: vid, root: request.root, startsReplying: request.startsReplying)
-                .background(Theme.pageBackground.ignoresSafeArea())
-                .navigationTitle("回复")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { dismiss() }
-                            .accessibilityIdentifier("comments.replies.close")
-                    }
+        AnimeCommentsView(vid: vid, root: request.root, startsReplying: request.startsReplying, inPlayer: false)
+            .background(Theme.pageBackground.ignoresSafeArea())
+            .navigationTitle("回复")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .navigationBar)
+    }
+}
+
+/// 播放窗口内一条评论的全部回复：仅覆盖下半信息区，保留上方视频画面持续可见。
+private struct AnimeRepliesPlayerOverlay: View {
+    let vid: Int
+    let bottomInset: CGFloat
+    let request: AnimeRepliesRequest
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("回复")
+                    .font(.scaled(16, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: onClose) {
+                    Image(icon: .close).iconStyle(size: 16, color: Theme.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.pressable(scale: 0.9))
+                .accessibilityLabel("关闭")
+                .accessibilityIdentifier("comments.replies.close")
+            }
+            .padding(.leading, 16)
+            .padding(.trailing, 4)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 12).onEnded { drag in
+                if drag.translation.height > 60 { onClose() }
+            })
+            Theme.rule.frame(height: Theme.Stroke.hairline)
+
+            AnimeCommentsView(vid: vid, bottomInset: bottomInset, root: request.root,
+                              startsReplying: request.startsReplying, inPlayer: true)
         }
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.pageBackground.ignoresSafeArea(edges: .bottom))
     }
 }
 

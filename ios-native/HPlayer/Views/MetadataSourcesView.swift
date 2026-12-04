@@ -3,10 +3,7 @@ import SwiftUI
 /// 资料来源：影视资料、番号资料、接口凭证三组。
 /// 所有行都是同一种设置行：自动使用的来源右边写状态，可配置的来源点进凭证页，开关用系统开关。
 struct MetadataSourcesView: View {
-    var showsCloseButton = false
-    @Environment(\.dismiss) private var dismiss
     @AppStorage(AdultMetadataSettings.enabledKey) private var adultMatching = false
-    @State private var credentials = false
     @State private var tmdbEnabled = !TMDBClient.storedKey.isEmpty
     @State private var dmmEnabled = DMMClient.storedCredentials() != nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -19,7 +16,7 @@ struct MetadataSourcesView: View {
                                      value: "自动使用", showsChevron: false)
                     LibraryActionRow(symbol: AppIcon.video.name, title: "IMDb / Cinemeta", subtitle: "电影与剧集资料",
                                      value: "自动使用", showsChevron: false)
-                    Button { credentials = true } label: {
+                    NavigationLink { MetadataCredentialsView() } label: {
                         LibraryActionRow(symbol: AppIcon.key.name, title: "TMDB", subtitle: "可选的中文海报与影片资料",
                                          value: tmdbEnabled ? "已开启" : "未配置", valueHighlighted: tmdbEnabled)
                     }
@@ -39,7 +36,7 @@ struct MetadataSourcesView: View {
                         LibraryActionRow(symbol: AppIcon.series.name, title: "R18.dev", subtitle: "开启番号匹配后自动使用",
                                          value: "已开启", showsChevron: false)
                             .transition(.opacity)
-                        Button { credentials = true } label: {
+                        NavigationLink { MetadataCredentialsView() } label: {
                             LibraryActionRow(symbol: AppIcon.key.name, title: "FANZA（DMM）", subtitle: "可选，需要 API 凭证",
                                              value: dmmEnabled ? "已开启" : "可选", valueHighlighted: dmmEnabled)
                         }
@@ -50,7 +47,7 @@ struct MetadataSourcesView: View {
                 }
 
                 SettingsSection(title: "接口凭证", footnote: "关闭或删除资料来源不会删除已经匹配的封面与资料。") {
-                    Button { credentials = true } label: {
+                    NavigationLink { MetadataCredentialsView() } label: {
                         LibraryActionRow(symbol: AppIcon.keyHorizontal.name, title: "管理接口凭证",
                                          value: tmdbEnabled || dmmEnabled ? "已保存" : "")
                     }
@@ -69,12 +66,9 @@ struct MetadataSourcesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .designScreen("metadata")
-        .toolbar {
-            if showsCloseButton { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-        }
-        .sheet(isPresented: $credentials, onDismiss: {
+        .onAppear {
             tmdbEnabled = !TMDBClient.storedKey.isEmpty
             dmmEnabled = DMMClient.storedCredentials() != nil
-        }) { NavigationStack { MetadataCredentialsView() }.navigationButtonTint().hudHost(.sheet) }
+        }
     }
 }

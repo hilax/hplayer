@@ -102,10 +102,14 @@ struct AnimeDetailView: View {
             PlayerView(source: queue.source, playlist: queue.items)
                 .environmentObject(appState)
         }
-        .sheet(item: $repliesRequest) { request in
-            AnimeRepliesSheet(vid: animeId, request: request)
+        .navigationDestination(isPresented: Binding(get: { repliesRequest != nil }, set: { if !$0 { repliesRequest = nil } })) {
+            if let request = repliesRequest {
+                AnimeRepliesPage(vid: animeId, request: request)
+            }
         }
-        .animeSignInSheet(isPresented: $showSignIn)
+        .navigationDestination(isPresented: $showSignIn) {
+            AnimeSignInSheet(modal: false)
+        }
     }
 
     // MARK: - 氛围拉伸大图背景

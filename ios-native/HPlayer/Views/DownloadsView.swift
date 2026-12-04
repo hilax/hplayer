@@ -52,8 +52,7 @@ struct DownloadsView: View {
             PlayerView(source: queue.source, playlist: queue.items)
                 .environmentObject(appState)
         }
-        .confirmationDialog("删除这个下载？", isPresented: removalBinding, titleVisibility: .visible,
-                            presenting: removal) { item in
+        .alert("删除这个下载？", isPresented: removalBinding, presenting: removal) { item in
             Button("删除文件", role: .destructive) { manager.delete(item.id) }
             Button("取消", role: .cancel) { }
         } message: { item in

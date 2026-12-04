@@ -17,7 +17,6 @@ struct SettingsView: View {
 
     @AppStorage(AppearanceMode.storageKey) private var appearance: AppearanceMode = .system
     @State private var titleAway = false
-    @State private var signInMode: AnimeSignInSheet.Mode?
     @State private var confirmSignOut = false
     @State private var signing = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -53,7 +52,6 @@ struct SettingsView: View {
         .designScreen("settings")
         .refreshable { await account.refresh() }
         .task { await account.refreshIfNeeded() }
-        .sheet(item: $signInMode) { mode in AnimeSignInSheet(startWith: mode) }
     }
 
     // MARK: 账号
@@ -110,12 +108,16 @@ struct SettingsView: View {
                 DesignNotice(symbol: AppIcon.alert.name, text: account.lastError, warning: true)
             }
             HStack(spacing: Theme.Space.md) {
-                Button("登录") { signInMode = .signIn }
-                    .buttonStyle(PrimaryActionStyle())
-                    .accessibilityIdentifier("mine.account.signIn")
-                Button("注册") { signInMode = .signUp }
-                    .buttonStyle(SecondaryActionStyle())
-                    .accessibilityIdentifier("mine.account.signUp")
+                NavigationLink(value: MineRoute.signIn(.signIn)) {
+                    Text("登录")
+                }
+                .buttonStyle(PrimaryActionStyle())
+                .accessibilityIdentifier("mine.account.signIn")
+                NavigationLink(value: MineRoute.signIn(.signUp)) {
+                    Text("注册")
+                }
+                .buttonStyle(SecondaryActionStyle())
+                .accessibilityIdentifier("mine.account.signUp")
             }
         }
         .padding(Theme.Space.lg)
@@ -257,7 +259,7 @@ struct SettingsView: View {
         .buttonStyle(.pressable(scale: 0.985))
         .surfaceCard()
         .accessibilityIdentifier("mine.account.signOut")
-        .confirmationDialog("退出 HPlayer 账号？", isPresented: $confirmSignOut, titleVisibility: .visible) {
+        .alert("退出 HPlayer 账号？", isPresented: $confirmSignOut) {
             Button("退出登录", role: .destructive) { Task { await account.signOut() } }
             Button("取消", role: .cancel) {}
         } message: {
@@ -930,5 +932,6 @@ enum MineRoute: Hashable {
     case watchlist
     case tasks
     case messages
+    case signIn(AnimeSignInSheet.Mode)
     case page(ManagementPage)
 }

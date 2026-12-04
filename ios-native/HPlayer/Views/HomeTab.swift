@@ -15,24 +15,18 @@ struct HomeTab: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.libraryStoreRefs) private var storeRefs
     @EnvironmentObject private var appState: AppState
+    @EnvironmentObject private var navigation: HomeNavigation
     /// 2.0：首页融合在线内容——我的追番、热门新番、最新更新
     @ObservedObject private var watchlist = AnimeWatchlistStore.shared
     @ObservedObject private var online = HomeOnlineFeed.shared
 
-    @State private var showAdd = false
-    @State private var addAction: AddMediaAction?
-    @State private var actionItem: HomeMediaItem?
-    @State private var pendingPlayback: PlaybackQueue?
-    @State private var pendingMatch: HomeMediaItem?
+    @State private var pendingRemove: HomeMediaItem?
     @State private var showImporter = false
     @State private var playing: PlaybackQueue?
     @State private var importError = ""
     @State private var playError = ""
-    @State private var showCloudBrowser = false
-    @State private var matching: MatchRequest?
     @State private var cloudDelete: CloudDeleteRequest?
     @State private var cloudDeleteProblem: String?
-    @State private var magnetLaunch: MagnetLaunch?
     /// 继续观看里的磁力记录：直接打开播放窗口续播
     @State private var magnetPlay: MagnetPlaybackRequest?
     /// 首页和片库共用的分组结果：HomeView 在后台算好（先等封面缓存恢复完，第一屏直接带封面），
@@ -118,65 +112,24 @@ struct HomeTab: View {
             .onAppear { if snapshotReady { prefetchArtwork(snapshot) } }
         }
         .designScreen(library.featured.isEmpty ? "home-empty" : "home")
-        .sheet(isPresented: $showAdd, onDismiss: performAddAction) {
-            AddMediaSheet { action in addAction = action; showAdd = false }
-                .presentationDetents([.height(460)])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(item: $actionItem, onDismiss: {
-            if let queue = pendingPlayback { pendingPlayback = nil; playing = queue }
-            else if let item = pendingMatch { pendingMatch = nil; matching = MatchRequest(item: item) }
-        }) { item in
-            MediaActionSheet(item: item, position: RecentStore.shared.position(for: item.media.source), onPlay: {
-                pendingPlayback = HomeLibrary.queue(for: item, in: snapshot.items); actionItem = nil
-            }, onMatch: { pendingMatch = item; actionItem = nil }, onRemove: { delete(item); actionItem = nil },
-            onHideFeatured: canHideFromFeatured(item) ? {
-                if let id = item.metadata?.imdbID { FeaturedStore.shared.hide(id) }
-                actionItem = nil
-            } : nil)
-            .presentationDetents([.height(canHideFromFeatured(item) ? 664 : 590)])
-            .presentationDragIndicator(.visible)
+        .alert(
+            pendingRemove?.isCloud == true ? "从首页移除这部影片？" : "删除这个本机文件？",
+            isPresented: Binding(get: { pendingRemove != nil }, set: { if !$0 { pendingRemove = nil } }),
+            presenting: pendingRemove
+        ) { item in
+            Button(item.isCloud ? "移除" : "删除", role: .destructive) {
+                delete(item)
+                pendingRemove = nil
+            }
+            Button("取消", role: .cancel) { pendingRemove = nil }
+        } message: { item in
+            Text(item.isCloud ? "保留网盘中的原始文件" : "删除导入到 HPlayer 的副本")
         }
         .playerWindow(item: $playing) { queue in
             PlayerView(source: queue.source, playlist: queue.items)
                 .environmentObject(appState)
         }
-        .sheet(isPresented: $showCloudBrowser) {
-            if let mediaLibrary = storeRefs?.mediaLibrary {
-                HomeCloudBrowser()
-                    .environmentObject(appState)
-                    .environmentObject(mediaLibrary)
-            }
-        }
-        .sheet(item: $matching) { request in
-            MetadataMatchView(file: request.file, current: request.current, onMatch: { metadata in
-                guard let metadataStore = storeRefs?.metadataStore else { return }
-                for target in request.targets {
-                    await metadataStore.match(metadata, to: target)
-                }
-            }, onClear: request.current == nil ? nil : { () async -> Void in
-                guard let metadataStore = storeRefs?.metadataStore else { return }
-                for target in request.targets {
-                    await metadataStore.unmatch(target)
-                }
-            })
-        }
         .magnetPlayer(item: $magnetPlay)
-        .sheet(item: $magnetLaunch) { launch in
-            NavigationStack {
-                MagnetPlayerView(initialMagnet: launch.value)
-                    .toolbar {
-                        if launch.value.isEmpty {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("关闭") { magnetLaunch = nil }
-                            }
-                        }
-                    }
-            }
-            .navigationButtonTint()
-            .hudHost(.sheet)
-            .environmentObject(appState)
-        }
         .cloudVideoDelete(request: $cloudDelete, problem: $cloudDeleteProblem)
     }
 
@@ -207,22 +160,24 @@ struct HomeTab: View {
             .accessibilityLabel("\(RecentStore.shared.position(for: item.media.source) == nil ? "播放" : "继续播放") \(item.title)")
             .accessibilityIdentifier("home.heroPlay")
             .contextMenu {
-                Button("播放", icon: AppIcon.play.name) {
+                let pos = RecentStore.shared.position(for: item.media.source)
+                Button(pos == nil ? "播放" : "继续播放", icon: AppIcon.play.name) {
                     playing = HomeLibrary.queue(for: item, in: library.items)
                 }
                 Button("匹配封面", icon: AppIcon.poster.name) {
-                    afterMenu { matching = MatchRequest(item: item) }
+                    afterMenu { openMatch(MatchRequest(item: item)) }
                 }
                 if canHideFromFeatured(item) {
                     Button("不在精选中显示", icon: AppIcon.hidden.name) {
                         if let id = item.metadata?.imdbID { FeaturedStore.shared.hide(id) }
                     }
+                    .accessibilityIdentifier("film.hideFeatured")
                 }
-                Button("更多选项", icon: AppIcon.more.name) {
-                    afterMenu { actionItem = item }
-                }
-                if item.isCloud {
-                    Section {
+                Section {
+                    Button(item.isCloud ? "从首页移除" : "删除本机文件", icon: item.isCloud ? AppIcon.remove.name : AppIcon.trash.name, role: .destructive) {
+                        afterMenu { pendingRemove = item }
+                    }
+                    if item.isCloud {
                         Button("删除 115 网盘影片", icon: AppIcon.trash.name, role: .destructive) {
                             requestCloudDelete(item)
                         }
@@ -254,15 +209,16 @@ struct HomeTab: View {
         return snapshot.featured.contains { $0.metadata?.imdbID == id }
     }
 
-    private func performAddAction() {
-        defer { addAction = nil }
-        switch addAction {
-        case .local:
-            if storeRefs?.localStore.isImporting == true { importError = "已有视频正在导入，请稍后再试。" }
-            else { showImporter = true }
-        case .cloud: showCloudBrowser = true
-        case .magnet: magnetLaunch = MagnetLaunch(value: "")
-        case nil: break
+    private func openMatch(_ request: MatchRequest?) {
+        guard let request else { return }
+        navigation.path.append(HomeRoute.match(request))
+    }
+
+    private func importLocalVideos() {
+        if storeRefs?.localStore.isImporting == true {
+            importError = "已有视频正在导入，请稍后再试。"
+        } else {
+            showImporter = true
         }
     }
 
@@ -528,7 +484,7 @@ struct HomeTab: View {
         }, onDelete: {
             delete(item)
         }, onMatch: {
-            matching = MatchRequest(item: item)
+            openMatch(MatchRequest(item: item))
         }, onDeleteCloud: item.isCloud ? {
             requestCloudDelete(item)
         } : nil)
@@ -602,7 +558,7 @@ struct HomeTab: View {
         .accessibilityIdentifier("home.series.\(group.id)")
         .contextMenu {
             Button("匹配封面", icon: AppIcon.poster.name) {
-                matching = MatchRequest(group: group)
+                openMatch(MatchRequest(group: group))
             }
             if group.episodes.contains(where: \.isCloud) {
                 Section {
@@ -665,7 +621,17 @@ struct HomeTab: View {
                 .multilineTextAlignment(.center)
                 .lineSpacing(5)
                 .reveal(2)
-            Button { showAdd = true } label: {
+            Menu {
+                Button("导入本机视频", icon: AppIcon.folder.name) {
+                    importLocalVideos()
+                }
+                Button("添加 115 文件夹", icon: AppIcon.cloud.name) {
+                    navigation.path.append(HomeRoute.cloudBrowser(nil, returnDepth: navigation.path.count))
+                }
+                Button("打开磁力链接", icon: AppIcon.link.name) {
+                    navigation.path.append(HomeRoute.magnetPlayer(""))
+                }
+            } label: {
                 Label("添加影片", image: AppIcon.add.name)
             }
             .buttonStyle(PrimaryActionStyle())

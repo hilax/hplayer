@@ -135,26 +135,32 @@ struct AnimeSignInSheet: View {
     @State private var codeCountdown = 0
     @State private var countdownTask: Task<Void, Never>?
 
-    init(startWith mode: Mode = .signIn) {
+    var modal = true
+
+    init(startWith mode: Mode = .signIn, modal: Bool = true) {
+        self.modal = modal
         _mode = State(initialValue: mode)
     }
 
     var body: some View {
-        ScrollView {
+        let base = ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                HStack {
-                    Text(mode.title)
-                        .font(Theme.Typo.detailTitle)
-                        .foregroundStyle(Theme.textPrimary)
-                    Spacer()
-                    SheetCloseButton()
+                if modal {
+                    HStack {
+                        Text(mode.title)
+                            .font(Theme.Typo.detailTitle)
+                            .foregroundStyle(Theme.textPrimary)
+                        Spacer()
+                        SheetCloseButton()
+                    }
+                    .padding(.top, Theme.Space.lg)
                 }
-                .padding(.top, Theme.Space.lg)
 
                 Picker("登录或注册", selection: $mode) {
                     ForEach(Mode.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
+                .padding(.top, modal ? 0 : Theme.Space.lg)
                 .accessibilityIdentifier("account.mode")
 
                 VStack(alignment: .leading, spacing: Theme.Space.md + 2) {
@@ -230,10 +236,7 @@ struct AnimeSignInSheet: View {
             .animation(Motion.smooth, value: error)
         }
         .scrollDismissesKeyboard(.interactively)
-        .background(Theme.surface.ignoresSafeArea())
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-        .designSheet()
+        .background((modal ? Theme.surface : Theme.pageBackground).ignoresSafeArea())
         .designScreen("account-sign-in")
         .task { if mode == .signUp && captcha == nil { loadCaptcha() } }
         .onChange(of: mode) { newMode in
@@ -242,6 +245,18 @@ struct AnimeSignInSheet: View {
             if newMode == .signUp { loadCaptcha() }
         }
         .onDisappear { countdownTask?.cancel() }
+
+        if modal {
+            base
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+                .designSheet()
+        } else {
+            base
+                .navigationTitle(mode.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar(.visible, for: .navigationBar)
+        }
     }
 
     private var trimmedLogin: String { login.trimmingCharacters(in: .whitespacesAndNewlines) }

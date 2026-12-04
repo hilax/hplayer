@@ -176,23 +176,22 @@ final class RedesignFlowUITests: XCTestCase {
         let emptyAdd = emptyApp.buttons["添加影片"].firstMatch
         XCTAssertTrue(emptyAdd.waitForExistence(timeout: 20))
         emptyAdd.tap()
-        XCTAssertTrue(emptyApp.staticTexts["添加影片"].waitForExistence(timeout: 5))
-        for title in ["导入本机视频", "添加 115 文件夹", "打开磁力链接"] { XCTAssertTrue(emptyApp.staticTexts[title].exists) }
-        XCTAssertFalse(emptyApp.staticTexts["开始全盘扫描"].exists, "Home's add panel only concerns playable content")
-        emptyApp.buttons["关闭"].tap()
+        for title in ["导入本机视频", "添加 115 文件夹", "打开磁力链接"] {
+            XCTAssertTrue(emptyApp.buttons[title].waitForExistence(timeout: 5), "Add menu should show \(title)")
+        }
+        XCTAssertFalse(emptyApp.buttons["开始全盘扫描"].exists, "Home's add menu only concerns playable content")
         emptyApp.terminate()
 
         let app = launch("home")
         defer { app.terminate() }
-        // 轮播卡片上没有按钮：长按卡片弹出菜单，「更多选项」打开影片选项面板。
+        // 轮播卡片上没有按钮：长按卡片直接弹出合并后的菜单，无需再点「更多选项」二次弹层。
         XCTAssertTrue(app.buttons["home.heroPlay"].firstMatch.waitForExistence(timeout: 20))
         app.buttons["home.heroPlay"].firstMatch.press(forDuration: 1.2)
-        let more = app.buttons["更多选项"].firstMatch
-        XCTAssertTrue(more.waitForExistence(timeout: 5), "Long-pressing a featured slide shows its menu")
-        XCTAssertTrue(app.buttons["匹配封面"].firstMatch.exists)
-        more.tap()
-        XCTAssertTrue(app.staticTexts["影片选项"].waitForExistence(timeout: 5))
-        app.staticTexts["匹配封面"].tap()
+        let match = app.buttons["匹配封面"].firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: 5), "Long-pressing a featured slide shows its menu")
+        XCTAssertFalse(app.buttons["更多选项"].exists, "Redundant MediaActionSheet should be removed")
+        XCTAssertTrue(app.buttons["从首页移除"].firstMatch.exists || app.buttons["删除本机文件"].firstMatch.exists)
+        match.tap()
         XCTAssertTrue(app.textFields["metadata.query"].waitForExistence(timeout: 5))
     }
 

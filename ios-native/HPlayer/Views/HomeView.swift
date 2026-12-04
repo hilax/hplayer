@@ -154,7 +154,9 @@ struct HomeView: View {
     private var tabs: some View {
         ZStack {
             HomeNavigationShell(navigation: stores.navigation, rootBar: stores.rootBar,
-                                librarySnapshots: stores.librarySnapshots) {
+                                librarySnapshots: stores.librarySnapshots,
+                                storeRefs: stores.storeRefs,
+                                searchOpen: searchOpen) {
                 tabPages
             }
             .accessibilityHidden(searchOpen)
@@ -260,6 +262,8 @@ private struct HomeNavigationShell<Content: View>: View {
     @ObservedObject var navigation: HomeNavigation
     let rootBar: RootNavigationBarState
     let librarySnapshots: LibrarySnapshotStore
+    let storeRefs: LibraryStoreRefs
+    let searchOpen: Bool
     @ViewBuilder var content: () -> Content
 
     var body: some View {
@@ -296,9 +300,44 @@ private struct HomeNavigationShell<Content: View>: View {
                 .navigationDestination(for: MissAVBrowseRoute.self) { route in
                     MissAVBrowseView(route: route)
                 }
+                .navigationDestination(for: HomeRoute.self) { route in
+                    switch route {
+                    case .match(let request):
+                        MetadataMatchView(
+                            file: request.file,
+                            current: request.current,
+                            onMatch: { metadata in
+                                for target in request.targets {
+                                    await storeRefs.metadataStore.match(metadata, to: target)
+                                }
+                            },
+                            onClear: request.current == nil ? nil : { () async -> Void in
+                                for target in request.targets {
+                                    await storeRefs.metadataStore.unmatch(target)
+                                }
+                            }
+                        )
+                    case .cloudBrowser(let folder, let returnDepth):
+                        HomeCloudBrowser(
+                            folder: folder,
+                            onOpenDir: { crumb in
+                                navigation.path.append(HomeRoute.cloudBrowser(crumb, returnDepth: returnDepth))
+                            },
+                            onDone: {
+                                let removeCount = max(0, navigation.path.count - returnDepth)
+                                if removeCount > 0 { navigation.path.removeLast(removeCount) }
+                            }
+                        )
+                    case .magnetPlayer(let initial):
+                        MagnetPlayerView(initialMagnet: initial)
+                    }
+                }
                 // 程序化路径的目标注册在整个 TabView 的外层，网盘根页退场后仍可解析。
                 .navigationDestination(for: CloudRoute.self) { route in
                     CloudTab(route: route)
+                }
+                .navigationDestination(for: DirectoryPushRoute.self) { route in
+                    route.destinationView
                 }
                 .navigationDestination(for: MineRoute.self) { route in
                     switch route {
@@ -308,6 +347,8 @@ private struct HomeNavigationShell<Content: View>: View {
                         AnimeTasksView()
                     case .messages:
                         AnimeMessagesView()
+                    case .signIn(let mode):
+                        AnimeSignInSheet(startWith: mode, modal: false)
                     case .page(.offline):
                         OfflineTasksView()
                     case .page(.batchCleanup(let folder)):
@@ -323,7 +364,9 @@ private struct HomeNavigationShell<Content: View>: View {
         }
         // 导航栏按键（返回键和右上角按钮）统一用主题的导航栏按键色
         .navigationButtonTint()
-        .ignoresSafeArea(.keyboard, edges: .bottom)
+        // 仅在根标签页或搜索浮层打开时忽略底部键盘避让，避免 TabView 跳动；
+        // 推入的二级表单页（添加离线、登录/注册、凭证、匹配封面等）保留原生键盘避让。
+        .ignoresSafeArea(searchOpen || navigation.path.isEmpty ? .keyboard : [], edges: .bottom)
     }
 }
 

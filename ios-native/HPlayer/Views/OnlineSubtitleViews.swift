@@ -70,7 +70,7 @@ struct OnlineSubtitleSourcesView: View {
         .onChange(of: subtitlecat) { OnlineSubtitlePrefs.setSourceEnabled(.subtitlecat, $0) }
         .onChange(of: shooter) { OnlineSubtitlePrefs.setSourceEnabled(.shooter, $0) }
         .onChange(of: opensubtitles) { OnlineSubtitlePrefs.setSourceEnabled(.opensubtitles, $0) }
-        .confirmationDialog("清空已下载的在线字幕缓存？", isPresented: $clearing, titleVisibility: .visible) {
+        .alert("清空已下载的在线字幕缓存？", isPresented: $clearing) {
             Button("清空缓存", role: .destructive) {
                 OnlineSubtitleCache.shared.clearAll()
                 reload()

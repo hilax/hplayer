@@ -60,16 +60,17 @@ struct MetadataCredentialsView: View {
         .background(Theme.pageBackground.ignoresSafeArea())
         .navigationBarTitleDisplayMode(.inline)
         .navigationTitle("资料接口凭证")
+        .toolbar(.visible, for: .navigationBar)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("完成") { focusedField = nil } }
         }
-        .confirmationDialog("删除这台设备上的资料接口凭证？", isPresented: $deleting, titleVisibility: .visible) {
+        .alert("删除这台设备上的资料接口凭证？", isPresented: $deleting) {
             Button("删除凭证", role: .destructive) {
                 TMDBClient.saveKey("")
                 DMMClient.saveCredentials(apiID: "", affiliateID: "")
                 dismiss()
             }
+            Button("取消", role: .cancel) {}
         }
         .designScreen("credentials")
     }

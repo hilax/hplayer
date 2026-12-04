@@ -78,7 +78,8 @@ private struct CloudBatchCleanupContent: View {
     @State private var pickingFolder = false
     @State private var confirmingDelete = false
     @State private var showThresholdSheet = false
-    @State private var showManualInputSheet = false
+    @State private var showReviewThreshold = false
+    @State private var showInlineManualInput = false
     @State private var lastSliderIndex: Int
 
     init(
@@ -155,7 +156,7 @@ private struct CloudBatchCleanupContent: View {
                     reviewDock
                 }
             }
-            .sheet(isPresented: $pickingFolder) {
+            .navigationDestination(isPresented: $pickingFolder) {
                 ScanFolderPicker(
                     onSelectFolders: { targets in cleanup.setScope(targets) },
                     copy: .batchCleanup
@@ -182,12 +183,6 @@ private struct CloudBatchCleanupContent: View {
             .sheet(isPresented: $showThresholdSheet) {
                 ThresholdSliderSheet(initialBytes: cleanup.thresholdBytes) { newBytes in
                     cleanup.updateThresholdInReview(newBytes)
-                    lastSliderIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
-                }
-            }
-            .sheet(isPresented: $showManualInputSheet) {
-                ManualThresholdSheet(initialBytes: cleanup.thresholdBytes) { newBytes in
-                    cleanup.thresholdBytes = newBytes
                     lastSliderIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
                 }
             }
@@ -342,11 +337,11 @@ private struct CloudBatchCleanupContent: View {
                         .accessibilityIdentifier("cloud.cleanup.thresholdValue")
                     Button {
                         Haptics.tap()
-                        showManualInputSheet = true
+                        withAnimation(Motion.snappy) { showInlineManualInput.toggle() }
                     } label: {
-                        Text("精确输入")
+                        Text(showInlineManualInput ? "收起输入" : "精确输入")
                             .font(Theme.Typo.caption.weight(.medium))
-                            .foregroundStyle(Theme.textSecondary)
+                            .foregroundStyle(showInlineManualInput ? Theme.accent : Theme.textSecondary)
                             .padding(.horizontal, Theme.Space.sm + 2)
                             .frame(minHeight: 28)
                             .background(Theme.surfaceRaised, in: Capsule())
@@ -364,6 +359,16 @@ private struct CloudBatchCleanupContent: View {
                 ) { chosenIndex in
                     lastSliderIndex = chosenIndex
                     cleanup.thresholdBytes = CloudCleanupThreshold.bytes(atSliderIndex: chosenIndex)
+                }
+
+                if showInlineManualInput {
+                    ManualThresholdInlineEditor(initialBytes: cleanup.thresholdBytes) { newBytes in
+                        cleanup.thresholdBytes = newBytes
+                        lastSliderIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
+                        withAnimation(Motion.snappy) { showInlineManualInput = false }
+                    }
+                    .padding(.top, Theme.Space.xs)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
             .padding(Theme.Space.lg)
@@ -645,12 +650,12 @@ private struct CloudBatchCleanupContent: View {
                 if cleanup.includeSmallFiles {
                     Button {
                         Haptics.tap()
-                        showThresholdSheet = true
+                        withAnimation(Motion.snappy) { showReviewThreshold.toggle() }
                     } label: {
                         HStack(spacing: Theme.Space.xs) {
                             Image(icon: .tune)
                                 .font(.scaled(13, weight: Theme.iconWeight))
-                            Text("改阈值")
+                            Text(showReviewThreshold ? "收起阈值" : "改阈值")
                                 .font(Theme.Typo.caption.weight(.semibold))
                         }
                         .foregroundStyle(Theme.accent)
@@ -665,6 +670,14 @@ private struct CloudBatchCleanupContent: View {
             }
             .padding(Theme.Space.md)
             .surfaceCard()
+
+            if showReviewThreshold && cleanup.includeSmallFiles {
+                ReviewInlineThresholdCard(initialBytes: cleanup.thresholdBytes) { newBytes in
+                    cleanup.updateThresholdInReview(newBytes)
+                    lastSliderIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
             if cleanup.hiddenEmptyFolderCount > 0 {
                 HStack(spacing: Theme.Space.sm) {
@@ -1066,14 +1079,97 @@ private struct ThresholdSliderControl: View {
     }
 }
 
-// MARK: - 结果页快捷拖动调整阈值弹层
+// MARK: - 阈值调节：内联卡片 & 单层半屏（内置精确输入，消除嵌套 Sheet）
 
+private enum ThresholdInputMode: String, CaseIterable, Identifiable {
+    case slider, manual
+    var id: String { rawValue }
+    var title: String { self == .slider ? "滑块" : "精确输入" }
+}
+
+private struct ReviewInlineThresholdCard: View {
+    let initialBytes: Int64
+    let onApply: (Int64) -> Void
+
+    @State private var mode: ThresholdInputMode = .slider
+    @State private var thresholdBytes: Int64
+    @State private var lastIndex: Int
+
+    init(initialBytes: Int64, onApply: @escaping (Int64) -> Void) {
+        self.initialBytes = initialBytes
+        self.onApply = onApply
+        _thresholdBytes = State(initialValue: initialBytes)
+        _lastIndex = State(initialValue: CloudCleanupThreshold.nearestSliderIndex(for: initialBytes))
+    }
+
+    private var sliderBinding: Binding<Double> {
+        Binding(
+            get: { Double(CloudCleanupThreshold.nearestSliderIndex(for: thresholdBytes)) },
+            set: { raw in
+                let index = min(max(0, Int(raw.rounded())), CloudCleanupThreshold.maxSliderIndex)
+                if index != lastIndex {
+                    lastIndex = index
+                    Haptics.select()
+                }
+                let updated = CloudCleanupThreshold.bytes(atSliderIndex: index)
+                thresholdBytes = updated
+                onApply(updated)
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            HStack(spacing: Theme.Space.sm) {
+                Picker("调节方式", selection: $mode) {
+                    ForEach(ThresholdInputMode.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 168)
+                Spacer(minLength: Theme.Space.sm)
+                Text(CloudCleanupThreshold.formatted(thresholdBytes))
+                    .font(Theme.Typo.headline.monospacedDigit())
+                    .foregroundStyle(Theme.accent)
+            }
+
+            if mode == .slider {
+                ThresholdSliderControl(
+                    value: sliderBinding,
+                    currentBytes: thresholdBytes,
+                    sliderIdentifier: "cloud.cleanup.sheet.slider",
+                    tickIdentifierPrefix: "cloud.cleanup.sheet.tick"
+                ) { index in
+                    lastIndex = index
+                    let updated = CloudCleanupThreshold.bytes(atSliderIndex: index)
+                    thresholdBytes = updated
+                    onApply(updated)
+                }
+            } else {
+                ManualThresholdInlineEditor(initialBytes: thresholdBytes) { newBytes in
+                    thresholdBytes = newBytes
+                    lastIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
+                    onApply(newBytes)
+                }
+            }
+        }
+        .padding(Theme.Space.md)
+        .surfaceCard()
+        .onChange(of: initialBytes) { next in
+            if next != thresholdBytes {
+                thresholdBytes = next
+                lastIndex = CloudCleanupThreshold.nearestSliderIndex(for: next)
+            }
+        }
+    }
+}
+
+/// 空结果页保留的单层半屏阈值调节面板（内置「滑块 / 精确输入」切换，不再叠第二层 Sheet）。
 private struct ThresholdSliderSheet: View {
     let onApply: (Int64) -> Void
 
+    @State private var mode: ThresholdInputMode = .slider
     @State private var thresholdBytes: Int64
     @State private var lastIndex: Int
-    @State private var showManual = false
     @Environment(\.dismiss) private var dismiss
 
     init(initialBytes: Int64, onApply: @escaping (Int64) -> Void) {
@@ -1107,41 +1203,49 @@ private struct ThresholdSliderSheet: View {
                 SheetCloseButton()
             }
 
-            HStack(alignment: .firstTextBaseline) {
-                Text("清理小于")
-                    .font(Theme.Typo.row)
-                    .foregroundStyle(Theme.textSecondary)
-                Spacer()
-                Text(CloudCleanupThreshold.formatted(thresholdBytes))
-                    .font(Theme.Typo.detailTitle.monospacedDigit())
-                    .foregroundStyle(Theme.accent)
+            Picker("调节方式", selection: $mode) {
+                ForEach(ThresholdInputMode.allCases) { Text($0.title).tag($0) }
             }
+            .pickerStyle(.segmented)
 
-            ThresholdSliderControl(
-                value: sliderBinding,
-                currentBytes: thresholdBytes,
-                sliderIdentifier: "cloud.cleanup.sheet.slider",
-                tickIdentifierPrefix: "cloud.cleanup.sheet.tick"
-            ) { index in
-                lastIndex = index
-                thresholdBytes = CloudCleanupThreshold.bytes(atSliderIndex: index)
-            }
+            if mode == .slider {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("清理小于")
+                        .font(Theme.Typo.row)
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    Text(CloudCleanupThreshold.formatted(thresholdBytes))
+                        .font(Theme.Typo.detailTitle.monospacedDigit())
+                        .foregroundStyle(Theme.accent)
+                }
 
-            Button {
-                Haptics.tap()
-                dismiss()
-                onApply(thresholdBytes)
-            } label: {
-                Text("筛选小于 \(CloudCleanupThreshold.formatted(thresholdBytes)) 的文件")
-            }
-            .buttonStyle(PrimaryActionStyle())
-            .accessibilityIdentifier("cloud.cleanup.sheet.apply")
+                ThresholdSliderControl(
+                    value: sliderBinding,
+                    currentBytes: thresholdBytes,
+                    sliderIdentifier: "cloud.cleanup.sheet.slider",
+                    tickIdentifierPrefix: "cloud.cleanup.sheet.tick"
+                ) { index in
+                    lastIndex = index
+                    thresholdBytes = CloudCleanupThreshold.bytes(atSliderIndex: index)
+                }
 
-            Button("手动精确输入数值") {
-                Haptics.tap()
-                showManual = true
+                Button {
+                    Haptics.tap()
+                    dismiss()
+                    onApply(thresholdBytes)
+                } label: {
+                    Text("筛选小于 \(CloudCleanupThreshold.formatted(thresholdBytes)) 的文件")
+                }
+                .buttonStyle(PrimaryActionStyle())
+                .accessibilityIdentifier("cloud.cleanup.sheet.apply")
+            } else {
+                ManualThresholdInlineEditor(initialBytes: thresholdBytes, autoFocus: true) { newBytes in
+                    thresholdBytes = newBytes
+                    lastIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
+                    dismiss()
+                    onApply(newBytes)
+                }
             }
-            .buttonStyle(SecondaryActionStyle())
 
             Spacer(minLength: 0)
         }
@@ -1150,26 +1254,21 @@ private struct ThresholdSliderSheet: View {
         .background(Theme.surface.ignoresSafeArea())
         .designSheet()
         .presentationDetents([.medium])
-        .sheet(isPresented: $showManual) {
-            ManualThresholdSheet(initialBytes: thresholdBytes) { newBytes in
-                thresholdBytes = newBytes
-                lastIndex = CloudCleanupThreshold.nearestSliderIndex(for: newBytes)
-            }
-        }
     }
 }
 
-// MARK: - 精确数值输入弹层（可选，用于 KB 或超大自定义值）
+// MARK: - 内联精确数值输入行（用于 KB 或超大自定义值，替代独立 Sheet）
 
-private struct ManualThresholdSheet: View {
+private struct ManualThresholdInlineEditor: View {
+    var autoFocus = false
     let onApply: (Int64) -> Void
 
     @State private var text: String
     @State private var unit: CloudCleanupSizeUnit
     @FocusState private var focused: Bool
-    @Environment(\.dismiss) private var dismiss
 
-    init(initialBytes: Int64, onApply: @escaping (Int64) -> Void) {
+    init(initialBytes: Int64, autoFocus: Bool = false, onApply: @escaping (Int64) -> Void) {
+        self.autoFocus = autoFocus
         self.onApply = onApply
         let decomposed = CloudCleanupThreshold.decompose(initialBytes)
         _text = State(initialValue: decomposed.text)
@@ -1181,16 +1280,7 @@ private struct ManualThresholdSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.lg) {
-            HStack {
-                Text("精确输入大小阈值")
-                    .font(Theme.Typo.headline)
-                    .foregroundStyle(Theme.textPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                SheetCloseButton()
-            }
-
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack(spacing: Theme.Space.sm) {
                 TextField(
                     "50",
@@ -1203,7 +1293,7 @@ private struct ManualThresholdSheet: View {
                 .foregroundStyle(Theme.textPrimary)
                 .tint(Theme.accent)
                 .padding(.horizontal, Theme.Space.md)
-                .frame(minHeight: 46)
+                .frame(minHeight: 44)
                 .fieldChrome(focused: focused, enabled: true)
                 .accessibilityIdentifier("cloud.cleanup.manual.input")
 
@@ -1217,7 +1307,7 @@ private struct ManualThresholdSheet: View {
                             Text(item.rawValue)
                                 .font(Theme.Typo.meta.weight(selected ? .semibold : .regular))
                                 .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                                .frame(minWidth: 42, minHeight: 38)
+                                .frame(minWidth: 40, minHeight: 36)
                                 .background(
                                     selected ? Theme.surfaceHigh : Color.clear,
                                     in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous)
@@ -1241,7 +1331,7 @@ private struct ManualThresholdSheet: View {
             Button {
                 guard let bytes = parsedBytes else { return }
                 Haptics.tap()
-                dismiss()
+                focused = false
                 onApply(bytes)
             } label: {
                 Text(parsedBytes.map { "设为小于 \(CloudCleanupThreshold.formatted($0))" } ?? "请输入大于 0 的数字")
@@ -1249,16 +1339,10 @@ private struct ManualThresholdSheet: View {
             .buttonStyle(PrimaryActionStyle())
             .disabled(parsedBytes == nil)
             .accessibilityIdentifier("cloud.cleanup.manual.apply")
-
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, Theme.Space.lg)
-        .padding(.top, Theme.Space.lg)
-        .background(Theme.surface.ignoresSafeArea())
-        .designSheet()
-        .presentationDetents([.height(280)])
         .task {
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard autoFocus else { return }
+            try? await Task.sleep(nanoseconds: 250_000_000)
             focused = true
         }
     }

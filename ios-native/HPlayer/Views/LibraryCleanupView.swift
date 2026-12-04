@@ -16,28 +16,24 @@ struct LibraryCleanupView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            DesignPage(eyebrow: "Tidy up", title: "清理已失效文件") {
-                // 页面里的按钮、进度条保留琥珀强调色；导航栏按键统一用导航栏按键色
-                content.tint(Theme.accent)
-            }
-            .navigationTitle("清理已失效文件")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-            }
+        DesignPage(eyebrow: "Tidy up", title: "清理已失效文件") {
+            // 页面里的按钮、进度条保留琥珀强调色；导航栏按键统一用导航栏按键色
+            content.tint(Theme.accent)
         }
-        .navigationButtonTint()
-        .hudHost(.sheet)
-        .sheet(isPresented: $pickingFolder) {
+        .navigationTitle("清理已失效文件")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .navigationDestination(isPresented: $pickingFolder) {
             ScanFolderPicker(onSelect: { id, name in cleanup.start(scope: (id: id, name: name)) })
                 .environmentObject(appState)
         }
         .onChange(of: cleanup.phase) { phase in
             if phase == .review { selected = Set(cleanup.groups.map(\.folderID)) }
         }
-        .onDisappear { cleanup.cancel() }
+        .onDisappear {
+            // 推入目录选择器时也会触发父页 onDisappear，不要误取消
+            if !pickingFolder { cleanup.cancel() }
+        }
         .designScreen("cleanup")
     }
 
@@ -126,7 +122,7 @@ struct LibraryCleanupView: View {
             .buttonStyle(PrimaryActionStyle())
             .disabled(chosenCount == 0)
             .accessibilityIdentifier("cleanup.remove")
-            .confirmationDialog("从首页和片库移除 \(chosenCount) 个视频？", isPresented: $confirming, titleVisibility: .visible) {
+            .alert("从首页和片库移除 \(chosenCount) 个视频？", isPresented: $confirming) {
                 Button("移除", role: .destructive) { cleanup.remove(folderIDs: selected) }
                     .accessibilityIdentifier("cleanup.confirmRemove")
                 Button("取消", role: .cancel) {}

@@ -73,11 +73,6 @@ struct MagnetPlayerView: View {
                 Spacer()
                 Button("完成") { inputFocused = false }
             }
-            if !initialMagnet.isEmpty {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
         }
         .task {
             guard !InterfacePreview.active else { return }

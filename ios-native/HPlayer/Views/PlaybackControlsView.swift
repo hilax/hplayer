@@ -2024,7 +2024,7 @@ struct PlaybackControlsView: View {
                     withAnimation(reduceMotion ? nil : Motion.smooth) { showDanmakuSettings = true }
                 }
                 if infoTab == .comments {
-                    AnimeCommentsView(vid: commentsVid, bottomInset: bottomInset)
+                    AnimeCommentsView(vid: commentsVid, bottomInset: bottomInset, inPlayer: true)
                         .transition(.opacity)
                 } else {
                     introPage(bottomInset: bottomInset)
@@ -3023,7 +3023,7 @@ struct PlaybackControlsView: View {
             .playerPanelBackground(cornerRadius: landscape ? 0 : Theme.Radius.sheet)
             .designScreen("episodes")
         }
-        .transition(.move(edge: .trailing).combined(with: .opacity))
+        .transition(.move(edge: landscape ? .trailing : .bottom).combined(with: .opacity))
     }
 
     private func playlistRow(_ item: PlaybackListItem, index: Int) -> some View {

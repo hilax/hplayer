@@ -68,11 +68,10 @@ struct SeriesDetailView: View {
             PlayerView(source: queue.source, playlist: queue.items)
                 .environmentObject(appState)
         }
-        // 本地文件删了就找不回来，网盘的这集也会从首页消失：都先确认，措辞和影片选项面板一致
-        .confirmationDialog(
+        // 本地文件删了就找不回来，网盘的这集也会从首页消失：都先确认
+        .alert(
             pendingRemoval?.isCloud == true ? "从首页移除这一集？" : "删除这个本机文件？",
             isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
-            titleVisibility: .visible,
             presenting: pendingRemoval
         ) { episode in
             Button(episode.isCloud ? "移除" : "删除", role: .destructive) {
@@ -84,16 +83,18 @@ struct SeriesDetailView: View {
         } message: { episode in
             Text(episode.isCloud ? "保留网盘中的原始文件" : "导入到 HPlayer 的副本会被删除，无法恢复")
         }
-        .sheet(item: $matching) { request in
-            MetadataMatchView(file: request.file, current: request.current, onMatch: { metadata in
-                for target in request.targets {
-                    await metadataStore.match(metadata, to: target)
-                }
-            }, onClear: request.current == nil ? nil : { () async -> Void in
-                for target in request.targets {
-                    await metadataStore.unmatch(target)
-                }
-            })
+        .navigationDestination(isPresented: Binding(get: { matching != nil }, set: { if !$0 { matching = nil } })) {
+            if let request = matching {
+                MetadataMatchView(file: request.file, current: request.current, onMatch: { metadata in
+                    for target in request.targets {
+                        await metadataStore.match(metadata, to: target)
+                    }
+                }, onClear: request.current == nil ? nil : { () async -> Void in
+                    for target in request.targets {
+                        await metadataStore.unmatch(target)
+                    }
+                })
+            }
         }
     }
 

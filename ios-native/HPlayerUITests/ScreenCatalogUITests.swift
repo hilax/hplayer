@@ -11,8 +11,8 @@ final class ScreenCatalogUITests: XCTestCase {
     func test07Person() { capture("person", expected: "提莫西·查拉梅") }
     func test08Detail() { capture("detail", expected: "人生切割术") }
     func test09Continue() { capture("continue", expected: "继续观看") }
-    func test10Add() { capture("add", expected: "添加影片") }
-    func test11FilmMenu() { capture("film-menu", expected: "影片选项") }
+    func test10Add() { capture("add", expected: "导入本机视频") }
+    func test11FilmMenu() { capture("film-menu", expected: "匹配封面") }
     func test12Library() { capture("library", expected: "网盘") }
     func test13LibraryEmpty() { capture("library-empty", expected: "网盘") }
     func test14Files() { capture("files", expected: "影视收藏") }
@@ -108,12 +108,15 @@ final class ScreenCatalogUITests: XCTestCase {
         if screen == "home-more" {
             XCTAssertTrue(app.staticTexts["home.shelf.movies"].firstMatch.waitForExistence(timeout: 5))
         }
+        if screen == "add" {
+            let emptyAdd = app.buttons["添加影片"].firstMatch
+            XCTAssertTrue(emptyAdd.waitForExistence(timeout: 10))
+            emptyAdd.tap()
+        }
         if screen == "film-menu" {
-            // 轮播卡片长按 →「更多选项」打开影片选项面板
+            // 轮播卡片长按直接显示合并后的菜单
             app.buttons["home.heroPlay"].firstMatch.press(forDuration: 1.2)
-            let more = app.buttons["更多选项"].firstMatch
-            XCTAssertTrue(more.waitForExistence(timeout: 5))
-            more.tap()
+            XCTAssertTrue(app.buttons["匹配封面"].firstMatch.waitForExistence(timeout: 5))
         }
         if screen == "files-menu" {
             // 目录页右上角的「更多」菜单：点开后截图
