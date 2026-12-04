@@ -256,10 +256,13 @@ struct PlaybackControlsView: View {
     /// 竖屏右上角「…」点开的定时关闭菜单
     @State private var showSleepMenu = false
     @State private var boosting = false
-    /// 长按上滑锁定倍速后，松手仍维持倍速（单击画面或点按顶部胶囊恢复原速）
-    @State private var boostLocked = false
-    /// 长按中手指已上滑过阈值、松手将锁定倍速的预告状态
-    @State private var boostLockPrimed = false
+    /// 长按上滑锁定 / 长按下滑取消锁定倍速状态机（锁定期间画面不显示悬浮条）
+    @State private var boostTracker = PlaybackBoostLockTracker()
+    private var boostLocked: Bool { boostTracker.isLocked }
+    private var boostLockPrimed: Bool { boostTracker.isLockPrimed }
+    /// 仅在未锁定的临时长按期间显示顶部胶囊；锁定后画面完全无遮挡。
+    private var showsBoostPill: Bool { boosting && !boostLocked && adjustment == nil }
+    private var displayedRate: Float { boostLocked ? playback.effectiveRate : playback.rate }
     @State private var dragging = false
     @State private var dragTime = 0.0
     /// 拖进度条开始时的播放位置，用来算「+ 00:20」
@@ -429,7 +432,7 @@ struct PlaybackControlsView: View {
                 .frame(width: layoutSize.width, height: layoutSize.height)
                 .opacity(closeFade ? 0 : 1)
                 .scaleEffect(closeFade ? 0.96 : 1)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: boosting)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsBoostPill)
                 // onChange 不管初始值：窗口没能转成横屏（系统拒绝）时，状态栏和系统手势也要按真实方向来
                 .onAppear { isLandscapeWindow = landscape }
                 .onChange(of: landscape) { isLandscape in
@@ -492,8 +495,7 @@ struct PlaybackControlsView: View {
             scrubberHaptics.reset()
             PlayerHaptics.cooldown()
             boosting = false
-            boostLocked = false
-            boostLockPrimed = false
+            boostTracker.reset()
             playback.setBoost(false)
             castManager.stopCasting(resumeLocal: false)
             castManager.discovery.stopScan()
@@ -566,7 +568,7 @@ struct PlaybackControlsView: View {
     /// 左边关闭和片名，右边画面比例、字幕音轨、更多设置；按钮都是液态玻璃
     private func topBar(landscape: Bool, insets: EdgeInsets, width: CGFloat) -> some View {
         let hudWidth = topHUDWidth(landscape: landscape, insets: insets, width: width)
-        let boostShowing = boosting && adjustment == nil
+        let boostShowing = showsBoostPill
         let leadingWidth = (width - hudWidth) / 2 - max(insets.leading, 28) - 12
         return HStack(alignment: .center, spacing: 0) {
             HStack(spacing: 12) {
@@ -736,11 +738,11 @@ struct PlaybackControlsView: View {
                         .playerAnchor(.popover(.quality))
                     Button { togglePopover(.speed) } label: {
                         controlIcon(AppIcon.speed.name, label: "播放速度", size: 20)
-                            .foregroundStyle(abs(playback.rate - 1) > 0.01 ? Theme.gold : Color.white)
+                            .foregroundStyle(abs(displayedRate - 1) > 0.01 ? Theme.gold : Color.white)
                     }
                     .buttonStyle(.plain)
                     .background { popoverLens(.speed) }
-                    .accessibilityValue("\(String(format: "%g", playback.rate))×")
+                    .accessibilityValue("\(String(format: "%g", displayedRate))×")
                     .accessibilityIdentifier("playback.speed")
                     .playerAnchor(.popover(.speed))
                     if let danmaku {
@@ -1004,7 +1006,9 @@ struct PlaybackControlsView: View {
                     .font(.scaled(13, weight: .semibold))
                     .foregroundStyle(.white.opacity(Theme.Opacity.strong))
                 Spacer(minLength: 0)
-                Text("长按画面临时加速，优先保持音画同步")
+                Text(gestureSettings.longPressExtra == .swipeUpToLock
+                     ? "长按加速，上滑锁定，再次长按下滑取消"
+                     : "长按画面临时加速，优先保持音画同步")
                     .font(.scaled(12))
                     .foregroundStyle(.white.opacity(Theme.Opacity.strong))
             }
@@ -1015,6 +1019,7 @@ struct PlaybackControlsView: View {
             HStack(spacing: 0) {
                 ForEach(Array(Self.speedOptions.enumerated()), id: \.offset) { offset, rate in
                     Button {
+                        if boostLocked { cancelLockedBoost(silent: true) }
                         playback.setRate(rate)
                         closePopover(after: 0.12)
                     } label: {
@@ -1721,7 +1726,7 @@ struct PlaybackControlsView: View {
                     longPressEnabled: gestureSettings.longPressBoostEnabled,
                     canBeginLongPress: canBeginLongPressGesture,
                     longPressDuration: 0.30,
-                    allowSimultaneousPanWithLongPress: gestureSettings.longPressExtra == .slideToSeek,
+                    allowSimultaneousPanWithLongPress: !boostLocked && gestureSettings.longPressExtra == .slideToSeek,
                     pinchEnabled: gestureSettings.pinchAction != .off,
                     onTap: handleSingleTap,
                     onDoubleTapAt: handleDoubleTap,
@@ -1764,13 +1769,13 @@ struct PlaybackControlsView: View {
                     .scaleEffect(landscape ? 1 : 0.8)
                     .zIndex(4)
 
-                if boosting && adjustment == nil {
+                if showsBoostPill {
                     boostPill
                         .frame(maxWidth: boostWidth)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .padding(.top, hudInsets.top + (!landscape && controlsVisible && !locked ? 56 : Self.hudTopInset))
                         .transition(.opacity)
-                        .allowsHitTesting(boostLocked)
+                        .allowsHitTesting(false)
                         .zIndex(5)
                 }
             }
@@ -2089,8 +2094,8 @@ struct PlaybackControlsView: View {
     private var quickRow: some View {
         HStack(spacing: 6) {
             quickCell(.quality, selectedQuality.isEmpty ? "原画" : selectedQuality, "清晰度", icon: .playback, id: "playback.quality")
-            quickCell(.speed, "\(String(format: "%g", playback.rate))×", "倍速", icon: .speed, id: "playback.speed",
-                      on: abs(playback.rate - 1) > 0.01)
+            quickCell(.speed, "\(String(format: "%g", displayedRate))×", "倍速", icon: .speed, id: "playback.speed",
+                      on: abs(displayedRate - 1) > 0.01)
             quickCell(.tracks, "字幕", "字幕", icon: .subtitle, id: "playback.tracks",
                       on: playback.selectedSubtitle != nil,
                       spokenValue: playback.selectedSubtitle == nil ? "关闭" : "已开启")
@@ -2250,15 +2255,18 @@ struct PlaybackControlsView: View {
     private func speedMenu(width: CGFloat, maxHeight: CGFloat) -> some View {
         quickMenuBody("倍速", width: width, maxHeight: maxHeight) {
             ForEach(Self.speedOptions, id: \.self) { rate in
-                menuRow("\(String(format: "%g", rate))×", selected: abs(playback.rate - rate) < 0.001,
+                menuRow("\(String(format: "%g", rate))×", selected: !boostLocked && abs(playback.rate - rate) < 0.001,
                         id: "playback.speed.\(String(format: "%g", rate))") {
+                    if boostLocked { cancelLockedBoost(silent: true) }
                     playback.setRate(rate)
                     closeQuickMenu(after: 0.12)
                 } content: {
-                    menuTitle("\(String(format: "%g", rate))×", selected: abs(playback.rate - rate) < 0.001)
+                    menuTitle("\(String(format: "%g", rate))×", selected: !boostLocked && abs(playback.rate - rate) < 0.001)
                 }
             }
-            menuNote("长按画面可以临时加速。")
+            menuNote(gestureSettings.longPressExtra == .swipeUpToLock
+                     ? "长按画面加速，上滑锁定，再次长按下滑取消。"
+                     : "长按画面可以临时加速。")
         }
     }
 
@@ -3171,20 +3179,15 @@ struct PlaybackControlsView: View {
         .accessibilityIdentifier("playback.cacheStatus")
     }
 
-    /// 长按快进：顶部的玻璃胶囊，和亮度、音量提示在同一个位置；支持上滑锁定倍速与点击解除
+    /// 长按快进：顶部的玻璃胶囊，仅在未锁定的临时长按期间显示；锁定倍速后隐藏，避免遮挡视频画面。
     private var boostPill: some View {
         let rateText = String(format: "%g", playback.effectiveRate)
-        let showSwipeHint = !boostLocked && !boostLockPrimed && gestureSettings.longPressExtra == .swipeUpToLock
-        let content = HStack(spacing: 8) {
-            Image(appIconNamed: (boostLocked || boostLockPrimed ? AppIcon.lock : AppIcon.skip).name)
+        let showSwipeHint = !boostLockPrimed && gestureSettings.longPressExtra == .swipeUpToLock
+        return HStack(spacing: 8) {
+            Image(appIconNamed: (boostLockPrimed ? AppIcon.lock : AppIcon.skip).name)
                 .font(.scaled(13, weight: .bold))
-                .foregroundStyle(boostLocked || boostLockPrimed ? Theme.HUD.playerAccent : Theme.gold)
-            if boostLocked {
-                Text("已锁定 \(rateText)× · 点按恢复")
-                    .font(.scaled(13, weight: .bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            } else if boostLockPrimed {
+                .foregroundStyle(boostLockPrimed ? Theme.HUD.playerAccent : Theme.gold)
+            if boostLockPrimed {
                 Text("松手锁定 \(rateText)× 倍速")
                     .font(.scaled(13, weight: .bold))
                     .lineLimit(1)
@@ -3206,19 +3209,6 @@ struct PlaybackControlsView: View {
         .padding(.horizontal, 16)
         .frame(height: 36)
         .glassCapsule()
-
-        return Group {
-            if boostLocked {
-                Button {
-                    cancelLockedBoost()
-                } label: {
-                    content
-                }
-                .buttonStyle(.plain)
-            } else {
-                content
-            }
-        }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("playback.boostHUD")
     }
@@ -3541,10 +3531,6 @@ struct PlaybackControlsView: View {
     }
 
     private func handleSingleTap() {
-        if boostLocked {
-            cancelLockedBoost()
-            return
-        }
         toggleControls()
     }
 
@@ -3629,59 +3615,68 @@ struct PlaybackControlsView: View {
 
     private func setBoost(_ enabled: Bool) {
         if enabled {
-            // 已处于上滑锁定倍速时，再次长按直接解除锁定恢复原速
-            if boostLocked {
-                cancelLockedBoost()
-                return
-            }
             if locked && gestureSettings.lockDisablesAllGestures { return }
             guard gestureSettings.longPressBoostEnabled,
-                  !showList, quickMenu == nil, popover == nil, panKind == nil, playback.playing else { return }
-            hideControlsForGesture()
-            boostLockPrimed = false
-            boosting = true
-            playback.setBoost(true, rate: gestureSettings.longPressBoostRate.rate)
-            lastAdjustment = "长按 \(String(format: "%g", playback.effectiveRate))×"
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        } else if boosting {
-            // 上滑锁定倍速已生效时，松手保持倍速继续播放
-            if boostLocked { return }
-            boostLockPrimed = false
-            boosting = false
-            playback.setBoost(false)
+                  !showList, quickMenu == nil, popover == nil, panKind == nil,
+                  playback.playing || boostLocked else { return }
+            if boostTracker.beginHold() {
+                hideControlsForGesture()
+                boosting = true
+                playback.setBoost(true, rate: gestureSettings.longPressBoostRate.rate)
+                lastAdjustment = "长按 \(String(format: "%g", playback.effectiveRate))×"
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                // 已锁定倍速：保持画面无遮挡并等待手指下滑取消锁定
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        } else {
+            if boostLocked {
+                boostTracker.cancelHold()
+                return
+            }
+            boostTracker.cancelHold()
+            if boosting {
+                boosting = false
+                playback.setBoost(false)
+            }
         }
     }
 
-    /// 长按期间的手指移动：支持「上滑锁定倍速」
+    /// 长按期间的手指移动：未锁定时上滑预告锁定、松手锁定；已锁定时下滑立即取消锁定恢复原速。
     private func handleLongPressDrag(_ state: UIGestureRecognizer.State, origin: CGPoint, translation: CGPoint, size: CGSize) {
-        guard gestureSettings.longPressExtra == .swipeUpToLock, boosting, !boostLocked else { return }
+        guard boosting || boostLocked else { return }
+        let allowsSwipeToLock = gestureSettings.longPressExtra == .swipeUpToLock
         switch state {
         case .changed:
-            if translation.y <= -48 {
-                if !boostLockPrimed {
-                    boostLockPrimed = true
-                    Haptics.select()
-                }
-            } else if translation.y > -34, boostLockPrimed {
-                boostLockPrimed = false
+            switch boostTracker.updateDrag(
+                translationY: translation.y,
+                surfaceHeight: size.height,
+                allowsSwipeToLock: allowsSwipeToLock
+            ) {
+            case .primedLock:
+                Haptics.select()
+            case .unlocked:
+                boosting = false
+                playback.setBoost(false)
+                lastAdjustment = "取消锁定倍速"
+                Haptics.tap()
+            case .none, .unprimedLock, .locked:
+                break
             }
         case .ended:
-            if boostLockPrimed {
-                boostLocked = true
-                boostLockPrimed = false
+            if boostTracker.endHold(allowsSwipeToLock: allowsSwipeToLock) == .locked {
                 Haptics.success()
                 lastAdjustment = "锁定倍速 \(String(format: "%g", playback.effectiveRate))×"
             }
         case .cancelled, .failed:
-            boostLockPrimed = false
+            boostTracker.cancelHold()
         default:
             break
         }
     }
 
     private func cancelLockedBoost(silent: Bool = false) {
-        boostLocked = false
-        boostLockPrimed = false
+        boostTracker.reset()
         if boosting {
             boosting = false
             playback.setBoost(false)

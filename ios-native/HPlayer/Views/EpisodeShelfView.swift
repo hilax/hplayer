@@ -84,9 +84,24 @@ enum EpisodeShelfLayout {
             Array(indices[start..<min(start + columns, indices.count)])
         }
     }
+
+    /// 计算与五列展开网格完全一致的单集按钮宽度，确保收起横排与展开网格之间尺寸和横坐标零跳变。
+    static func tileWidth(forContainerWidth containerWidth: CGFloat) -> CGFloat {
+        guard containerWidth.isFinite, containerWidth > 0 else { return stripTileMinWidth }
+        let totalSpacing = CGFloat(columns - 1) * gridSpacing
+        return max(1, (containerWidth - totalSpacing) / CGFloat(columns))
+    }
 }
 
-// MARK: - 选集高度测量 Preference
+// MARK: - 选集尺寸测量 Preference
+
+private struct EpisodeShelfWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
 
 private struct EpisodeStripHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -128,10 +143,16 @@ struct UnifiedEpisodeShelf<TopAccessory: View, ExpandedFooter: View, TileMenu: V
     @ViewBuilder var tileMenu: (EpisodeShelfItem) -> TileMenu
 
     @State private var rangeIndex = 0
+    @State private var measuredWidth: CGFloat = 0
     @State private var measuredStripHeight: CGFloat = EpisodeShelfLayout.tileHeight + EpisodeShelfLayout.verticalInset * 2
     @State private var measuredExpandedHeight: CGFloat? = nil
     @Namespace private var rangeNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var stripTileWidth: CGFloat? {
+        guard measuredWidth > 0 else { return nil }
+        return EpisodeShelfLayout.tileWidth(forContainerWidth: measuredWidth)
+    }
 
     private static var expandAnimation: Animation {
         .spring(response: 0.36, dampingFraction: 0.86)
@@ -246,11 +267,13 @@ struct UnifiedEpisodeShelf<TopAccessory: View, ExpandedFooter: View, TileMenu: V
                     }
                     expandToggleButton
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
         }
     }
 
-    /// 轻量单键正序 / 倒序切换胶囊：与右侧「收起 ⌃」等高同款（白底细边、无厚重色块抢焦点），
+    /// 轻量单键正序 / 倒序切换胶囊：与右侧「收起 ⌃」等宽等高同款（白底细边、无厚重色块抢焦点），
     /// 一键在正序 / 倒序之间切换，窄屏和大字体下也绝不拥挤。
     private var orderToggleButton: some View {
         Button {
@@ -262,13 +285,19 @@ struct UnifiedEpisodeShelf<TopAccessory: View, ExpandedFooter: View, TileMenu: V
             HStack(spacing: Theme.Space.xs) {
                 Image(icon: isDescending ? .sortDescending : .sortAscending)
                     .font(.scaled(11, weight: .semibold))
-                Text(isDescending ? "倒序" : "正序")
-                    .font(Theme.Typo.caption.weight(.semibold))
-                    .contentTransition(.opacity)
+                    .frame(width: 12, height: 12)
+                ZStack {
+                    Text("正序").hidden()
+                    Text("倒序").hidden()
+                    Text(isDescending ? "倒序" : "正序")
+                        .contentTransition(.opacity)
+                }
+                .font(Theme.Typo.caption.weight(.semibold))
             }
             .foregroundStyle(isDescending ? Theme.textPrimary : Theme.textSecondary)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, Theme.Space.md)
             .frame(height: 30)
+            .fixedSize(horizontal: true, vertical: false)
             .background(isDescending ? Theme.surfaceHigh : Theme.surface, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(isDescending ? Theme.rule : Theme.hairline, lineWidth: Theme.Stroke.hairline)
@@ -295,16 +324,22 @@ struct UnifiedEpisodeShelf<TopAccessory: View, ExpandedFooter: View, TileMenu: V
             }
         } label: {
             HStack(spacing: Theme.Space.xs) {
-                Text(isExpanded ? "收起" : "全部")
-                    .font(Theme.Typo.caption.weight(.semibold))
-                    .contentTransition(.opacity)
+                ZStack {
+                    Text("全部").hidden()
+                    Text("收起").hidden()
+                    Text(isExpanded ? "收起" : "全部")
+                        .contentTransition(.opacity)
+                }
+                .font(Theme.Typo.caption.weight(.semibold))
                 Image(icon: .expand)
-                    .font(.scaled(10, weight: .semibold))
+                    .font(.scaled(11, weight: .semibold))
+                    .frame(width: 12, height: 12)
                     .rotationEffect(.degrees(isExpanded ? 180 : 0))
             }
             .foregroundStyle(isExpanded ? Theme.textPrimary : Theme.textSecondary)
             .padding(.horizontal, Theme.Space.md)
             .frame(height: 30)
+            .fixedSize(horizontal: true, vertical: false)
             .background(isExpanded ? Theme.surfaceHigh : Theme.surface, in: Capsule())
             .overlay {
                 Capsule().strokeBorder(isExpanded ? Theme.rule : Theme.hairline, lineWidth: Theme.Stroke.hairline)
@@ -313,7 +348,6 @@ struct UnifiedEpisodeShelf<TopAccessory: View, ExpandedFooter: View, TileMenu: V
             .hoverEffect(.highlight)
         }
         .buttonStyle(.pressable(scale: 0.94))
-        .animation(reduceMotion ? nil : Motion.snappy, value: isExpanded)
         .accessibilityLabel(isExpanded ? "收起选集" : "展开全部选集")
         .accessibilityIdentifier(identifiers.toggle)
         .accessibilityAddTraits(isExpanded ? .isSelected : [])
@@ -327,34 +361,33 @@ struct UnifiedEpisodeShelf<TopAccessory: View, ExpandedFooter: View, TileMenu: V
                 expandedContent
                     .fixedSize(horizontal: false, vertical: true)
                     .background { heightSensor(EpisodeExpandedHeightKey.self) }
-                    .transition(
-                        reduceMotion
-                            ? .identity
-                            : .asymmetric(
-                                insertion: .opacity.combined(with: .offset(y: -8)),
-                                removal: .opacity.combined(with: .offset(y: -4))
-                            )
-                    )
+                    .transition(reduceMotion ? .identity : .opacity)
             } else {
                 stripContent
                     .fixedSize(horizontal: false, vertical: true)
                     .background { heightSensor(EpisodeStripHeightKey.self) }
-                    .transition(
-                        reduceMotion
-                            ? .identity
-                            : .asymmetric(
-                                insertion: .opacity.combined(with: .offset(y: 4)),
-                                removal: .opacity.combined(with: .offset(y: -4))
-                            )
-                    )
+                    .transition(reduceMotion ? .identity : .opacity)
             }
         }
         .frame(maxWidth: .infinity)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: EpisodeShelfWidthKey.self, value: proxy.size.width)
+            }
+        }
         .frame(height: targetCurtainHeight, alignment: .top)
         // 横向裁切边界扩到整屏宽，让横滑条和分段胶囊自然通栏滑动；纵向严格按目标高度裁切，绝不压住下方内容
         .padding(.horizontal, Theme.contentInset)
         .clipped()
         .padding(.horizontal, -Theme.contentInset)
+        .onPreferenceChange(EpisodeShelfWidthKey.self) { width in
+            guard width > 0, abs(measuredWidth - width) > 0.5 else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                measuredWidth = width
+            }
+        }
         .onPreferenceChange(EpisodeStripHeightKey.self) { height in
             guard height > 0, abs(measuredStripHeight - height) > 0.5 else { return }
             measuredStripHeight = height
@@ -552,7 +585,8 @@ struct UnifiedEpisodeShelf<TopAccessory: View, ExpandedFooter: View, TileMenu: V
             item: item,
             isCurrent: item.id == currentID,
             showsNowPlaying: showsNowPlayingOnCurrent,
-            fillWidth: fillWidth
+            fillWidth: fillWidth,
+            fixedWidth: fillWidth ? nil : stripTileWidth
         ) {
             onSelect(item)
         }
@@ -699,6 +733,7 @@ struct UnifiedEpisodeTile: View {
     let isCurrent: Bool
     var showsNowPlaying: Bool = false
     var fillWidth: Bool = false
+    var fixedWidth: CGFloat? = nil
     let onTap: () -> Void
 
     private var progress: Double { item.progress ?? 0 }
@@ -737,8 +772,14 @@ struct UnifiedEpisodeTile: View {
                         .accessibilityHidden(true)
                 }
             }
-            .frame(minWidth: fillWidth ? nil : EpisodeShelfLayout.stripTileMinWidth, minHeight: EpisodeShelfLayout.tileHeight, maxHeight: EpisodeShelfLayout.tileHeight)
-            .frame(maxWidth: fillWidth ? .infinity : nil)
+            .frame(
+                width: fillWidth ? nil : fixedWidth,
+                height: EpisodeShelfLayout.tileHeight
+            )
+            .frame(
+                minWidth: (!fillWidth && fixedWidth == nil) ? EpisodeShelfLayout.stripTileMinWidth : nil,
+                maxWidth: fillWidth ? .infinity : nil
+            )
             .overlay(alignment: .bottom) {
                 if progress > 0.02 && !finished && !(isCurrent && showsNowPlaying) {
                     GeometryReader { proxy in

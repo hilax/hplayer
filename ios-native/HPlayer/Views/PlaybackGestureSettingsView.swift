@@ -72,7 +72,7 @@ struct PlaybackGestureSettingsView: View {
     // MARK: - 分组 2：长按倍速
 
     private var longPressSection: some View {
-        SettingsSection(title: "长按倍速", footnote: "4K 与常规视频均按所选倍率加速；仅在持续出现音画偏差时自动降速保持同步。") {
+        SettingsSection(title: "长按倍速", footnote: longPressFootnote) {
             SettingRow(icon: .speed, title: "长按临时倍速") {
                 Toggle("长按临时倍速", isOn: $store.settings.longPressBoostEnabled)
                     .labelsHidden()
@@ -99,6 +99,17 @@ struct PlaybackGestureSettingsView: View {
                     )
                 }
             }
+        }
+    }
+
+    private var longPressFootnote: String {
+        switch settings.longPressExtra {
+        case .swipeUpToLock:
+            return "长按加速时上滑并松手锁定倍速（锁定后无显示条遮挡画面），再次长按下滑即可取消锁定。4K 与常规视频均按所选倍率加速。"
+        case .slideToSeek:
+            return "长按后直接滑动可转为进度拖动或亮度音量调节。4K 与常规视频均按所选倍率加速；仅在持续出现音画偏差时自动降速保持同步。"
+        case .holdOnly:
+            return "仅按住时临时加速，松手恢复原速。4K 与常规视频均按所选倍率加速；仅在持续出现音画偏差时自动降速保持同步。"
         }
     }
 

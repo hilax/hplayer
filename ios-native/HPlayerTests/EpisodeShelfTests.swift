@@ -48,4 +48,16 @@ final class EpisodeShelfTests: XCTestCase {
         XCTAssertEqual(EpisodeShelfLayout.rows(from: Array(0..<5)), [[0, 1, 2, 3, 4]])
         XCTAssertEqual(EpisodeShelfLayout.rows(from: Array(0..<12)), [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11]])
     }
+
+    func testStripTileWidthMatchesFiveColumnExpandedGridWidth() {
+        XCTAssertEqual(EpisodeShelfLayout.tileWidth(forContainerWidth: 0), EpisodeShelfLayout.stripTileMinWidth)
+        XCTAssertEqual(EpisodeShelfLayout.tileWidth(forContainerWidth: -20), EpisodeShelfLayout.stripTileMinWidth)
+
+        for containerWidth: CGFloat in [343, 361, 398, 408] {
+            let width = EpisodeShelfLayout.tileWidth(forContainerWidth: containerWidth)
+            let reconstructed = width * CGFloat(EpisodeShelfLayout.columns)
+                + EpisodeShelfLayout.gridSpacing * CGFloat(EpisodeShelfLayout.columns - 1)
+            XCTAssertEqual(reconstructed, containerWidth, accuracy: 0.001)
+        }
+    }
 }

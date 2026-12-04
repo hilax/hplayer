@@ -36,7 +36,7 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         store.settings.doubleTapAction = .playPause
         store.settings.doubleTapStep = .s15
         store.settings.longPressBoostRate = .r25
-        store.settings.longPressExtra = .swipeUpToLock
+        store.settings.longPressExtra = .slideToSeek
         store.settings.seekSensitivity = .fast
         store.settings.leftVerticalAction = .volume
         store.settings.rightVerticalAction = .brightness
@@ -115,6 +115,63 @@ final class PlaybackGesturePrefsTests: XCTestCase {
 
         let loaded = PlaybackGesturePrefs.load(from: defaults)
         XCTAssertEqual(loaded, .default)
+    }
+
+    func testBoostLockTrackerSwipeUpLocksAndSwipeDownUnlocks() {
+        var tracker = PlaybackBoostLockTracker()
+        XCTAssertEqual(PlaybackGestureSettings.default.longPressExtra, .swipeUpToLock)
+
+        // 自适应阈值：竖屏小窗（221pt）约 35.36pt，横屏（393pt）封顶 48pt
+        XCTAssertEqual(PlaybackBoostLockTracker.verticalThreshold(forSurfaceHeight: 221), 221 * 0.16, accuracy: 0.01)
+        XCTAssertEqual(PlaybackBoostLockTracker.verticalThreshold(forSurfaceHeight: 393), 48, accuracy: 0.01)
+        XCTAssertEqual(PlaybackBoostLockTracker.verticalThreshold(forSurfaceHeight: 120), 28, accuracy: 0.01)
+        XCTAssertEqual(PlaybackBoostLockTracker.verticalThreshold(forSurfaceHeight: 0), 48, accuracy: 0.01)
+
+        // 1. 未锁定时长按：上滑预告 -> 微抖动滞后保持 -> 滑回取消 -> 再上滑松手锁定
+        XCTAssertTrue(tracker.beginHold())
+        XCTAssertEqual(tracker.updateDrag(translationY: -30, surfaceHeight: 221, allowsSwipeToLock: true), .none)
+        XCTAssertEqual(tracker.updateDrag(translationY: -36, surfaceHeight: 221, allowsSwipeToLock: true), .primedLock)
+        XCTAssertTrue(tracker.isLockPrimed)
+        XCTAssertEqual(tracker.updateDrag(translationY: -30, surfaceHeight: 221, allowsSwipeToLock: true), .none)
+        XCTAssertTrue(tracker.isLockPrimed, "Hysteresis should keep lock primed on tiny reverse jitter")
+        XCTAssertEqual(tracker.updateDrag(translationY: -20, surfaceHeight: 221, allowsSwipeToLock: true), .unprimedLock)
+        XCTAssertFalse(tracker.isLockPrimed)
+        XCTAssertEqual(tracker.updateDrag(translationY: -40, surfaceHeight: 221, allowsSwipeToLock: true), .primedLock)
+        XCTAssertEqual(tracker.endHold(allowsSwipeToLock: true), .locked)
+        XCTAssertTrue(tracker.isLocked)
+        XCTAssertFalse(tracker.isLockPrimed)
+
+        // 2. 已锁定时再次长按但不下滑（或上滑）-> 保持锁定
+        XCTAssertFalse(tracker.beginHold())
+        XCTAssertEqual(tracker.updateDrag(translationY: -60, surfaceHeight: 393, allowsSwipeToLock: true), .none)
+        XCTAssertEqual(tracker.updateDrag(translationY: 30, surfaceHeight: 393, allowsSwipeToLock: true), .none)
+        XCTAssertEqual(tracker.endHold(allowsSwipeToLock: true), .none)
+        XCTAssertTrue(tracker.isLocked)
+
+        // 3. 系统取消长按 -> 仍保持锁定
+        XCTAssertFalse(tracker.beginHold())
+        tracker.cancelHold()
+        XCTAssertTrue(tracker.isLocked)
+
+        // 4. 已锁定时长按下滑超过阈值 -> 立即解锁，且同一次按住内再上滑不会误重锁
+        XCTAssertFalse(tracker.beginHold())
+        XCTAssertEqual(tracker.updateDrag(translationY: 48, surfaceHeight: 393, allowsSwipeToLock: true), .unlocked)
+        XCTAssertFalse(tracker.isLocked)
+        XCTAssertEqual(tracker.updateDrag(translationY: -80, surfaceHeight: 393, allowsSwipeToLock: true), .none)
+        XCTAssertEqual(tracker.endHold(allowsSwipeToLock: true), .none)
+        XCTAssertFalse(tracker.isLocked)
+
+        // 5. 关闭上滑锁定偏好时上滑不会锁定，但若曾锁定仍允许下滑解锁或 reset
+        XCTAssertTrue(tracker.beginHold())
+        XCTAssertEqual(tracker.updateDrag(translationY: -80, surfaceHeight: 393, allowsSwipeToLock: false), .none)
+        XCTAssertEqual(tracker.endHold(allowsSwipeToLock: false), .none)
+        XCTAssertFalse(tracker.isLocked)
+
+        XCTAssertTrue(tracker.beginHold())
+        _ = tracker.updateDrag(translationY: -60, surfaceHeight: 393, allowsSwipeToLock: true)
+        XCTAssertEqual(tracker.endHold(allowsSwipeToLock: true), .locked)
+        tracker.reset()
+        XCTAssertFalse(tracker.isLocked)
     }
 
     func testSeekHapticTrackerSpatialHysteresisVelocityMajorOriginAndBoundaries() {

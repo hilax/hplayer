@@ -78,7 +78,7 @@ enum PlaybackBoostRateOption: String, CaseIterable, Identifiable {
 enum PlaybackLongPressExtra: String, CaseIterable, Identifiable {
     /// 长按后直接滑动，平滑转为快进快退或调亮度音量
     case slideToSeek
-    /// 长按中手指上滑锁住倍速，松手后继续保持倍速
+    /// 长按中手指上滑锁住倍速（锁定后无悬浮条遮挡画面），再次长按下滑取消锁定
     case swipeUpToLock
     /// 仅按住时加速，不响应伴随滑动
     case holdOnly
@@ -88,9 +88,116 @@ enum PlaybackLongPressExtra: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .slideToSeek: return "滑动转进度拖动"
-        case .swipeUpToLock: return "上滑锁定倍速"
+        case .swipeUpToLock: return "上滑锁定 / 下滑取消"
         case .holdOnly: return "仅按住生效"
         }
+    }
+}
+
+/// 长按倍速的上滑锁定 / 下滑取消锁定状态机（纯值类型，便于单元测试）。
+/// - 未锁定时：长按中上滑超过阈值进入待锁定态，松手锁定倍速；滑回滞后区间或下滑则取消待锁定。
+/// - 已锁定时：保持画面无遮挡持续加速；再次长按不立刻解除，手指下滑超过阈值后立即恢复原速。
+struct PlaybackBoostLockTracker: Equatable {
+    enum DragOutcome: Equatable {
+        case none
+        case primedLock
+        case unprimedLock
+        case locked
+        case unlocked
+    }
+
+    private(set) var isLocked = false
+    private(set) var isLockPrimed = false
+    private(set) var isHoldingUnlock = false
+    private(set) var didUnlockInCurrentHold = false
+
+    static let maxVerticalThreshold: CGFloat = 48
+    static let minVerticalThreshold: CGFloat = 28
+    static let heightFraction: CGFloat = 0.16
+    static let releaseHysteresisRatio: CGFloat = 0.70
+
+    /// 竖屏小窗（约 221pt 高）与横屏全屏自适应纵向触发位移。
+    static func verticalThreshold(forSurfaceHeight height: CGFloat) -> CGFloat {
+        guard height.isFinite, height > 0 else { return maxVerticalThreshold }
+        return min(maxVerticalThreshold, max(minVerticalThreshold, height * heightFraction))
+    }
+
+    /// 开始一次长按：未锁定时返回 true 表示启动临时加速；已锁定时返回 false 表示保持锁速并监测下滑取消。
+    mutating func beginHold() -> Bool {
+        didUnlockInCurrentHold = false
+        isLockPrimed = false
+        if isLocked {
+            isHoldingUnlock = true
+            return false
+        }
+        isHoldingUnlock = false
+        return true
+    }
+
+    /// 处理长按期间的纵向位移（上滑为负，下滑为正）。
+    mutating func updateDrag(
+        translationY: CGFloat,
+        surfaceHeight: CGFloat,
+        allowsSwipeToLock: Bool
+    ) -> DragOutcome {
+        let threshold = Self.verticalThreshold(forSurfaceHeight: surfaceHeight)
+        if isLocked {
+            guard isHoldingUnlock, !didUnlockInCurrentHold else { return .none }
+            if translationY >= threshold {
+                isLocked = false
+                isLockPrimed = false
+                isHoldingUnlock = false
+                didUnlockInCurrentHold = true
+                return .unlocked
+            }
+            return .none
+        }
+
+        guard allowsSwipeToLock, !didUnlockInCurrentHold else { return .none }
+        let releaseThreshold = threshold * Self.releaseHysteresisRatio
+        if translationY <= -threshold {
+            if !isLockPrimed {
+                isLockPrimed = true
+                return .primedLock
+            }
+        } else if translationY > -releaseThreshold, isLockPrimed {
+            isLockPrimed = false
+            return .unprimedLock
+        }
+        return .none
+    }
+
+    /// 手指正常抬起结束长按。
+    mutating func endHold(allowsSwipeToLock: Bool) -> DragOutcome {
+        defer {
+            isHoldingUnlock = false
+            didUnlockInCurrentHold = false
+        }
+        if isLocked {
+            return .none
+        }
+        if allowsSwipeToLock, isLockPrimed, !didUnlockInCurrentHold {
+            isLocked = true
+            isLockPrimed = false
+            return .locked
+        }
+        isLockPrimed = false
+        return .none
+    }
+
+    /// 手势被系统取消/中断：清理临时按住态，已锁定时保持锁定。
+    mutating func cancelHold() {
+        isLockPrimed = false
+        isHoldingUnlock = false
+        didUnlockInCurrentHold = false
+    }
+
+    /// 外部主动解除锁定（暂停、切集、手动改倍速、锁屏禁用手势、关闭播放器等）。
+    mutating func reset() {
+        isLocked = false
+        isLockPrimed = false
+        isHoldingUnlock = false
+        didUnlockInCurrentHold = false
     }
 }
 
@@ -210,7 +317,7 @@ struct PlaybackGestureSettings: Equatable {
         doubleTapStep: .s10,
         longPressBoostEnabled: true,
         longPressBoostRate: .r30,
-        longPressExtra: .slideToSeek,
+        longPressExtra: .swipeUpToLock,
         horizontalSeekEnabled: true,
         seekSensitivity: .standard,
         pullDownToCancelSeek: true,
