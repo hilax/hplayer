@@ -374,7 +374,7 @@ struct PlaybackSettingsView: View {
                 SettingsMenuPicker(label: "边播边存", selection: $readahead, options: ReadaheadLevel.allCases,
                                    title: \.title, identifier: "mine.playback.readahead")
             }
-            SettingRow(icon: .readahead, title: "缓存上限") {
+            SettingRow(icon: .cacheLimit, title: "缓存上限") {
                 SettingsMenuPicker(label: "缓存上限", selection: $cacheStorageMode, options: CacheStorageMode.allCases,
                                    title: \.title, identifier: "mine.playback.cacheStorage")
             }

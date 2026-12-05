@@ -111,6 +111,11 @@ struct PlaybackBoostLockTracker: Equatable {
     private(set) var isHoldingUnlock = false
     private(set) var didUnlockInCurrentHold = false
 
+    /// 是否显示顶部倍速胶囊：临时长按期间显示；锁定后松手观看隐藏（无遮挡）；锁定中再次长按时显示「快进中 · 下滑取消」。
+    func showsHUD(boosting: Bool) -> Bool {
+        boosting && (!isLocked || isHoldingUnlock)
+    }
+
     static let maxVerticalThreshold: CGFloat = 48
     static let minVerticalThreshold: CGFloat = 28
     static let heightFraction: CGFloat = 0.16

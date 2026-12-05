@@ -129,6 +129,7 @@ final class PlaybackGesturePrefsTests: XCTestCase {
 
         // 1. 未锁定时长按：上滑预告 -> 微抖动滞后保持 -> 滑回取消 -> 再上滑松手锁定
         XCTAssertTrue(tracker.beginHold())
+        XCTAssertTrue(tracker.showsHUD(boosting: true))
         XCTAssertEqual(tracker.updateDrag(translationY: -30, surfaceHeight: 221, allowsSwipeToLock: true), .none)
         XCTAssertEqual(tracker.updateDrag(translationY: -36, surfaceHeight: 221, allowsSwipeToLock: true), .primedLock)
         XCTAssertTrue(tracker.isLockPrimed)
@@ -140,23 +141,33 @@ final class PlaybackGesturePrefsTests: XCTestCase {
         XCTAssertEqual(tracker.endHold(allowsSwipeToLock: true), .locked)
         XCTAssertTrue(tracker.isLocked)
         XCTAssertFalse(tracker.isLockPrimed)
+        XCTAssertFalse(tracker.showsHUD(boosting: true), "Hands-off locked playback must hide the boost HUD")
 
-        // 2. 已锁定时再次长按但不下滑（或上滑）-> 保持锁定
+        // 2. 已锁定时再次长按期间显示「快进中 · 下滑取消」，不下滑直接松手则保持锁定并重新隐藏
         XCTAssertFalse(tracker.beginHold())
+        XCTAssertTrue(tracker.isHoldingUnlock)
+        XCTAssertTrue(tracker.showsHUD(boosting: true), "Holding again while locked should show the swipe-down hint")
         XCTAssertEqual(tracker.updateDrag(translationY: -60, surfaceHeight: 393, allowsSwipeToLock: true), .none)
         XCTAssertEqual(tracker.updateDrag(translationY: 30, surfaceHeight: 393, allowsSwipeToLock: true), .none)
         XCTAssertEqual(tracker.endHold(allowsSwipeToLock: true), .none)
         XCTAssertTrue(tracker.isLocked)
+        XCTAssertFalse(tracker.isHoldingUnlock)
+        XCTAssertFalse(tracker.showsHUD(boosting: true))
 
-        // 3. 系统取消长按 -> 仍保持锁定
+        // 3. 系统取消长按 -> 仍保持锁定且隐藏提示
         XCTAssertFalse(tracker.beginHold())
+        XCTAssertTrue(tracker.showsHUD(boosting: true))
         tracker.cancelHold()
         XCTAssertTrue(tracker.isLocked)
+        XCTAssertFalse(tracker.showsHUD(boosting: true))
 
-        // 4. 已锁定时长按下滑超过阈值 -> 立即解锁，且同一次按住内再上滑不会误重锁
+        // 4. 已锁定时长按下滑超过阈值 -> 立即解锁并隐藏提示，且同一次按住内再上滑不会误重锁
         XCTAssertFalse(tracker.beginHold())
+        XCTAssertTrue(tracker.showsHUD(boosting: true))
         XCTAssertEqual(tracker.updateDrag(translationY: 48, surfaceHeight: 393, allowsSwipeToLock: true), .unlocked)
         XCTAssertFalse(tracker.isLocked)
+        XCTAssertFalse(tracker.isHoldingUnlock)
+        XCTAssertFalse(tracker.showsHUD(boosting: false))
         XCTAssertEqual(tracker.updateDrag(translationY: -80, surfaceHeight: 393, allowsSwipeToLock: true), .none)
         XCTAssertEqual(tracker.endHold(allowsSwipeToLock: true), .none)
         XCTAssertFalse(tracker.isLocked)

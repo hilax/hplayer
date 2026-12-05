@@ -57,7 +57,7 @@ enum AppIcon: String, CaseIterable {
     // MARK: 「我的」「网盘」列表
     case transfers, danmaku, metadataSources, appIconStyle, license, version, allFiles
     /// 「我的」里的播放设置
-    case autoPlayNext, pictureInPicture, pictureInPictureExit, readahead, danmakuStyle
+    case autoPlayNext, pictureInPicture, pictureInPictureExit, readahead, cacheLimit, danmakuStyle
     /// 「我的」里的 HPlayer 账号：消息、任务、签到、金币、点赞、发送
     case bell, checkIn, coin, likeFill, send, textStyle, mail, phone, eye
 
@@ -222,6 +222,7 @@ enum AppIcon: String, CaseIterable {
         case .pictureInPicture: return "小窗播放"
         case .pictureInPictureExit: return "退出小窗"
         case .readahead: return "边播边存"
+        case .cacheLimit: return "缓存上限"
         case .danmakuStyle: return "弹幕样式"
         case .bell: return "消息"
         case .checkIn: return "签到"

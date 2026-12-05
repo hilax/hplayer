@@ -260,8 +260,9 @@ struct PlaybackControlsView: View {
     @State private var boostTracker = PlaybackBoostLockTracker()
     private var boostLocked: Bool { boostTracker.isLocked }
     private var boostLockPrimed: Bool { boostTracker.isLockPrimed }
-    /// 仅在未锁定的临时长按期间显示顶部胶囊；锁定后画面完全无遮挡。
-    private var showsBoostPill: Bool { boosting && !boostLocked && adjustment == nil }
+    private var boostUnlockHolding: Bool { boostTracker.isHoldingUnlock }
+    /// 临时长按期间、或锁定倍速后再次长按屏幕期间显示顶部胶囊；锁定松手观看时隐藏，画面无遮挡。
+    private var showsBoostPill: Bool { boostTracker.showsHUD(boosting: boosting) && adjustment == nil }
     private var displayedRate: Float { boostLocked ? playback.effectiveRate : playback.rate }
     @State private var dragging = false
     @State private var dragTime = 0.0
@@ -3179,15 +3180,26 @@ struct PlaybackControlsView: View {
         .accessibilityIdentifier("playback.cacheStatus")
     }
 
-    /// 长按快进：顶部的玻璃胶囊，仅在未锁定的临时长按期间显示；锁定倍速后隐藏，避免遮挡视频画面。
+    /// 长按快进：顶部的玻璃胶囊。未锁定长按时提示「上滑锁定 / 松手锁定」；锁定后松手隐藏，再次长按时提示「快进中 · 下滑取消」。
     private var boostPill: some View {
         let rateText = String(format: "%g", playback.effectiveRate)
-        let showSwipeHint = !boostLockPrimed && gestureSettings.longPressExtra == .swipeUpToLock
+        let showingUnlockHint = boostLocked && boostUnlockHolding
+        let showSwipeUpHint = !showingUnlockHint && !boostLockPrimed && gestureSettings.longPressExtra == .swipeUpToLock
+        let useLockGlyph = showingUnlockHint || boostLockPrimed
         return HStack(spacing: 8) {
-            Image(appIconNamed: (boostLockPrimed ? AppIcon.lock : AppIcon.skip).name)
+            Image(appIconNamed: (useLockGlyph ? AppIcon.lock : AppIcon.skip).name)
                 .font(.scaled(13, weight: .bold))
-                .foregroundStyle(boostLockPrimed ? Theme.HUD.playerAccent : Theme.gold)
-            if boostLockPrimed {
+                .foregroundStyle(useLockGlyph ? Theme.HUD.playerAccent : Theme.gold)
+            if showingUnlockHint {
+                Text("\(rateText)× 快进中")
+                    .font(.scaled(13, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text("下滑取消")
+                    .font(.scaled(11, weight: .medium))
+                    .foregroundStyle(Theme.textSecondaryOnArtwork)
+                    .lineLimit(1)
+            } else if boostLockPrimed {
                 Text("松手锁定 \(rateText)× 倍速")
                     .font(.scaled(13, weight: .bold))
                     .lineLimit(1)
@@ -3197,7 +3209,7 @@ struct PlaybackControlsView: View {
                     .font(.scaled(13, weight: .bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                if showSwipeHint {
+                if showSwipeUpHint {
                     Text("上滑锁定")
                         .font(.scaled(11, weight: .medium))
                         .foregroundStyle(Theme.textSecondaryOnArtwork)
@@ -3626,7 +3638,8 @@ struct PlaybackControlsView: View {
                 lastAdjustment = "长按 \(String(format: "%g", playback.effectiveRate))×"
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             } else {
-                // 已锁定倍速：保持画面无遮挡并等待手指下滑取消锁定
+                // 已锁定倍速：再次长按期间显示「快进中 · 下滑取消」，等待手指下滑取消锁定
+                hideControlsForGesture()
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         } else {
