@@ -81,6 +81,27 @@ enum AVCatalogCode {
         return codes
     }
 
+    /// Prestige（蚊香社）及其子厂牌在 DMM / FANZA 实体碟片区（mono/movie/adult）使用 `118` 前缀，
+    /// 且番号数字保持 3 位起不补 5 位零（如 ABF-406 → 118abf406）。
+    static let prestigeLabels: Set<String> = [
+        "abf", "abw", "abp", "abs", "bgn", "chn", "dic", "docp", "dtt", "edd",
+        "esk", "gnab", "gyan", "kbi", "kpb", "lxv", "mbm", "mgt", "ppt", "pxh",
+        "sga", "tem", "tre", "yrh",
+    ]
+
+    /// 已知使用固定数字前缀的实体碟片 content_id（用于 r18.dev 未回填 dvd_id 或 DMM 封面探测）。
+    static func monoContentIDs(for code: String) -> [String] {
+        guard let normalized = extract(code), normalized == code.uppercased() else { return [] }
+        let parts = normalized.lowercased().split(separator: "-")
+        guard parts.count == 2 else { return [] }
+        let label = String(parts[0])
+        let digits = String(parts[1])
+        if prestigeLabels.contains(label) {
+            return ["118\(label)\(digits)"]
+        }
+        return []
+    }
+
     /// 来源的 content_id 必须完整地表示同一个番号，不能只匹配其中一部分。
     /// 很多厂商的 content_id 带数字或 h_ 前缀（1start00656、h_1234abc00123、118abp00123），先去掉再核对。
     static func contentID(_ text: String) -> String? {
@@ -150,18 +171,47 @@ actor R18DevClient {
     func lookup(_ code: String) async -> MediaMetadata? {
         switch await fetchRecord(for: code, needsPerformers: false) {
         case .record(let record):
-            if let metadata = record.metadata {
+            if var metadata = record.metadata {
+                if let upgraded = await upgradeDMMThumbnailIfAvailable(metadata.posterURL) {
+                    metadata.posterURL = upgraded
+                }
                 MatchDiagnostics.shared.record("r18.dev \(code) 已匹配（content_id \(record.contentID)，演员 \(record.performers.map { "\($0.count) 位" } ?? "未取")）")
                 return metadata
             }
             MatchDiagnostics.shared.record("r18.dev \(code) 返回了内容但不能用（没有 https 封面）")
             return nil
         case .notFound:
-            MatchDiagnostics.shared.record("r18.dev \(code) 两种写法都没有结果")
+            MatchDiagnostics.shared.record("r18.dev \(code) 未找到匹配记录")
             return nil
         case .unavailable:
             return nil
         }
+    }
+
+    /// r18.dev 部分实体碟片条目（如 Prestige 近期 ABF）的 jacket_full_url 只给了小竖图 `...ps.jpg`，
+    /// 但 DMM 同目录下通常已有高清横版大图 `...pl.jpg`。HEAD 探测确认存在（且未 302 到占位图）后再升级。
+    private func upgradeDMMThumbnailIfAvailable(_ rawURL: String) async -> String? {
+        guard let candidate = Self.upgradedDMMCoverURL(from: rawURL) else { return nil }
+        var request = URLRequest(url: candidate)
+        request.httpMethod = "HEAD"
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 5
+        guard let (_, response) = try? await session.data(for: request, delegate: DMMClient.noRedirectDelegate),
+              let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+        let cid = candidate.deletingLastPathComponent().lastPathComponent
+        guard http.url?.absoluteString.contains(cid) != false else { return nil }
+        let type = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? "image/jpeg"
+        return type.hasPrefix("image/") ? candidate.absoluteString : nil
+    }
+
+    nonisolated static func upgradedDMMCoverURL(from rawURL: String) -> URL? {
+        guard let url = URL(string: rawURL),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "pics.dmm.co.jp",
+              url.lastPathComponent.lowercased().hasSuffix("ps.jpg") else { return nil }
+        let file = url.lastPathComponent
+        let largeFile = String(file.dropLast(6)) + "pl.jpg"
+        return url.deletingLastPathComponent().appendingPathComponent(largeFile)
     }
 
     /// 查演员名。已经知道 content_id（匹配时记下的）就直接取详情，只要一次请求。
@@ -236,6 +286,23 @@ actor R18DevClient {
                     break
                 }
                 return .record(record)
+            case .notFound:
+                sawNotFound = true
+            case .failed:
+                return .unavailable
+            }
+        }
+        // 新片或实体碟片条目（如 Prestige 近期 ABF）在 r18.dev 可能尚未回填 dvd_id（为 null），
+        // dvd_id= 会返回 404，但按 content_id 直接查 combined= 已有完整资料与演员。
+        for cid in AVCatalogCode.monoContentIDs(for: code) {
+            guard !Task.isCancelled else { return .unavailable }
+            switch await detail(contentID: cid) {
+            case .data(let detailData):
+                guard let parsed = Self.parse(detailData, requestedCode: code) else {
+                    MatchDiagnostics.shared.record("r18.dev \(code) combined=\(cid) 编号对不上。\(MatchDiagnostics.keys(of: detailData))")
+                    continue
+                }
+                return .record(Record(contentID: parsed.contentID, metadata: parsed.metadata, performers: parsed.performers))
             case .notFound:
                 sawNotFound = true
             case .failed:

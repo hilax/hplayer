@@ -286,8 +286,9 @@ final class MagnetAggregator: @unchecked Sendable {
             do { return .success(try await self.javbus.searchAll(keyword: keyword, page: 1)) }
             catch { return .failure(error) }
         }
+        let normalizedKeyword = PerformerName.remoteSearchKeyword(for: keyword)
         let sbTask = Task<Result<[MagnetSearchItem], Error>, Never> {
-            do { return .success(try await self.sukebei.search(keyword: keyword)) }
+            do { return .success(try await self.sukebei.search(keyword: normalizedKeyword)) }
             catch { return .failure(error) }
         }
 

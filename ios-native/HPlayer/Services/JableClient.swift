@@ -122,7 +122,8 @@ final class JableClient: NSObject, ObservableObject {
     func search(query: String, page: Int = 1) async throws -> [JableVideoCard] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
+        let resolved = PerformerName.remoteSearchKeyword(for: trimmed)
+        let encoded = resolved.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? resolved
         let path: String
         if page <= 1 {
             path = "search/\(encoded)/"

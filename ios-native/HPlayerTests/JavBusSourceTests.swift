@@ -576,6 +576,41 @@ final class JavBusSourceTests: XCTestCase {
         let other = try XCTUnwrap(URL(string: "https://images.example/a.jpg"))
         XCTAssertTrue(JavBusSource.imageHeaders(for: other).isEmpty)
     }
+
+    func testSearchResolvesKnownChineseActressAliasToJapaneseName() async throws {
+        RoutedURLProtocol.install { request in
+            let path = request.url?.path.removingPercentEncoding ?? ""
+            if path == "/searchstar/八掛うみ" {
+                let html = #"<a class="avatar-box" href="https://www.javbus.com/star/y12"><img src="/pics/actress/y12.jpg" title="八掛うみ"><span>八掛うみ</span></a>"#
+                return .init(status: 200, body: Data(html.utf8))
+            }
+            if path == "/search/八掛うみ" {
+                return .init(status: 200, body: Data(Self.movieListHTML.utf8))
+            }
+            return .init(status: 404)
+        }
+        let source = makeSource()
+        let result = try await source.searchAll(keyword: "八卦海")
+        XCTAssertEqual(result.stars.map(\.name), ["八掛うみ"])
+        XCTAssertEqual(result.movies.count, 1)
+        let paths = Set(RoutedURLProtocol.requests().compactMap { $0.url?.path.removingPercentEncoding })
+        XCTAssertEqual(paths, ["/search/八掛うみ", "/searchstar/八掛うみ"])
+    }
+
+    func testSearchActressesFallsBackToTraditionalChineseWhenSimplifiedIsEmpty() async throws {
+        RoutedURLProtocol.install { request in
+            let path = request.url?.path.removingPercentEncoding ?? ""
+            if path == "/searchstar/希島愛理" {
+                let html = #"<a class="avatar-box" href="https://www.javbus.com/star/k9"><img src="/pics/actress/k9.jpg" title="希島愛理"><span>希島愛理</span></a>"#
+                return .init(status: 200, body: Data(html.utf8))
+            }
+            return .init(status: 404)
+        }
+        let stars = try await makeSource().searchActresses(name: "希岛爱理")
+        XCTAssertEqual(stars.map(\.name), ["希島愛理"])
+        let paths = RoutedURLProtocol.requests().compactMap { $0.url?.path.removingPercentEncoding }
+        XCTAssertEqual(paths, ["/searchstar/希岛爱理", "/searchstar/希島愛理"])
+    }
 }
 
 /// 假网络回调跑在别的线程上，计数要加锁。

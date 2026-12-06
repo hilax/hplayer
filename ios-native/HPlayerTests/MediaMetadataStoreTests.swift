@@ -654,6 +654,49 @@ final class MediaMetadataStoreTests: XCTestCase {
         XCTFail("Metadata queue should have completed")
     }
 
+    func testLegacyCacheMigrationClearsStalePrestigeMissesOnly() async throws {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let priorAdult = UserDefaults.standard.object(forKey: AdultMetadataSettings.enabledKey)
+        UserDefaults.standard.set(true, forKey: AdultMetadataSettings.enabledKey)
+        defer {
+            if let priorAdult { UserDefaults.standard.set(priorAdult, forKey: AdultMetadataSettings.enabledKey) }
+            else { UserDefaults.standard.removeObject(forKey: AdultMetadataSettings.enabledKey) }
+        }
+        struct LegacyCache: Encodable {
+            let hash: [String: MediaMetadata]
+            let title: [String: MediaMetadata]
+            let missed: [String: Date]
+            let performerMissing: [String: Date]
+        }
+        let now = Date()
+        let abfExisting = makeR18Match("ABF-395")
+        let otherExisting = makeR18Match("ZZZ-999")
+        let legacy = LegacyCache(
+            hash: [:],
+            title: ["av:ABF-395": abfExisting, "av:ZZZ-999": otherExisting],
+            missed: ["av:ABF-406": now, "av:ZZZ-888": now],
+            performerMissing: ["ABF-395": now, "ZZZ-999": now]
+        )
+        defaults.set(try JSONEncoder().encode(legacy), forKey: "hplayer.mediaMetadata.v3")
+
+        var lookedUp: [String] = []
+        let store = MediaMetadataStore(defaults: defaults, lookup: { parsed in
+            if let code = parsed.catalogCode { lookedUp.append(code) }
+            return nil
+        })
+        let fAbfMiss = cloud(name: "ABF-406.mp4", pickCode: "abf406")
+        let fOtherMiss = cloud(name: "ZZZ-888.mp4", pickCode: "zzz888")
+        let fAbfPerf = cloud(name: "ABF-395.mp4", pickCode: "abf395")
+        let fOtherPerf = cloud(name: "ZZZ-999.mp4", pickCode: "zzz999")
+        store.hydrate(files: [fAbfMiss, fOtherMiss, fAbfPerf, fOtherPerf])
+        XCTAssertEqual(store.performerCandidates(now: now).map(\.code), ["ABF-395"])
+
+        store.sync(files: [fAbfMiss, fOtherMiss])
+        try await waitForScan(store)
+        XCTAssertEqual(lookedUp, ["ABF-406"])
+    }
+
     private func makeDefaults() -> (UserDefaults, String) {
         let suite = "HPlayer.MetadataTests.\(UUID().uuidString)"
         return (UserDefaults(suiteName: suite)!, suite)

@@ -300,6 +300,50 @@ final class R18PerformerLookupTests: XCTestCase {
         let off = await disabled.performers(for: "ABC-123")
         XCTAssertEqual(off, .unavailable)
     }
+
+    func testPrestigeCodeFallsBackToCombinedWhenDvdIDIsMissingAndUpgradesPoster() async throws {
+        let abf406: [String: Any] = [
+            "content_id": "118abf406",
+            "dvd_id": NSNull(),
+            "title_ja": "月刊ハメ撮り 本能剥き出し3本番 八掛うみ",
+            "release_date": "2026-12-18",
+            "jacket_full_url": "https://pics.dmm.co.jp/mono/movie/adult/118abf406/118abf406ps.jpg",
+            "actresses": [["name_kanji": "八掛うみ", "name_romaji": "Umi Yatsugake"]],
+        ]
+        RoutedURLProtocol.install { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("dvd_id=") { return .init(status: 404) }
+            if url.hasSuffix("combined=118abf406/json") { return .json(abf406) }
+            if request.httpMethod == "HEAD", url.hasSuffix("/mono/movie/adult/118abf406/118abf406pl.jpg") {
+                return .init(status: 200, headers: ["Content-Type": "image/jpeg"])
+            }
+            return .init(status: 404)
+        }
+        let client = R18DevClient(session: RoutedURLProtocol.session(), minimumInterval: 0)
+        let found = await client.lookup("ABF-406")
+        let match = try XCTUnwrap(found)
+        XCTAssertEqual(match.imdbID, "r18dev:ABF-406")
+        XCTAssertEqual(match.contentID, "118abf406")
+        XCTAssertEqual(match.year, "2026")
+        XCTAssertEqual(match.performers, ["八掛うみ"])
+        XCTAssertEqual(match.posterURL, "https://pics.dmm.co.jp/mono/movie/adult/118abf406/118abf406pl.jpg")
+        XCTAssertTrue(match.isWideJacket)
+
+        // 单独补查演员（没有 contentID）也能走 combined=118abf406 命中
+        let performers = await client.performers(for: "ABF-406")
+        XCTAssertEqual(performers, .found(["八掛うみ"]))
+
+        // 当 pl.jpg 尚未上架（非 200）时保留 ps.jpg，且 isWideJacket 为 false（不按横版裁切）
+        RoutedURLProtocol.install { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.hasSuffix("combined=118abf406/json") { return .json(abf406) }
+            return .init(status: 404)
+        }
+        let thumbFound = await client.lookup("ABF-406")
+        let thumbMatch = try XCTUnwrap(thumbFound)
+        XCTAssertEqual(thumbMatch.posterURL, "https://pics.dmm.co.jp/mono/movie/adult/118abf406/118abf406ps.jpg")
+        XCTAssertFalse(thumbMatch.isWideJacket)
+    }
 }
 
 final class PerformerNameTests: XCTestCase {
@@ -313,6 +357,45 @@ final class PerformerNameTests: XCTestCase {
 
     func testUniqueKeepsOrderAndTidiesSpacing() {
         XCTAssertEqual(PerformerName.unique(["Tsukasa  Aoi", " 葵 ", "tsukasa aoi", "", "葵"]), ["Tsukasa Aoi", "葵"])
+    }
+
+    func testAliasesSimplifiedTraditionalShinjitaiAndIterationMark() {
+        // 八掛うみ / 八挂海 / 八卦海 / 罗马字归为同一人
+        let expected = PerformerName.key("八掛うみ")
+        for variant in ["八挂海", "八卦海", "八掛海", "Umi Yatsugake", "yatsugake umi"] {
+            XCTAssertEqual(PerformerName.key(variant), expected, variant)
+            XCTAssertEqual(PerformerName.canonicalName(for: variant), "八掛うみ", variant)
+            XCTAssertEqual(PerformerName.remoteSearchKeyword(for: variant), "八掛うみ", variant)
+            XCTAssertTrue(PerformerName.matches("八掛うみ", query: variant), variant)
+            XCTAssertTrue(PerformerName.matches("ABF-406 · 月刊ハメ撮り 八掛うみ", query: variant), variant)
+        }
+        XCTAssertTrue(PerformerName.matches("[ABF-406] 八卦海.mp4", query: "八掛うみ"))
+        XCTAssertTrue(PerformerName.matches("八掛うみ", query: "八挂"))
+        XCTAssertFalse(PerformerName.matches("八掛うみ", query: "八卦"), "不应对通用词「八卦」做误匹配")
+
+        // 简繁 / 日文新字体 / 「々」迭代符归一化
+        XCTAssertEqual(PerformerName.basicKey("野々浦暖"), "野野浦暖")
+        XCTAssertEqual(PerformerName.key("野野浦暖"), PerformerName.key("野々浦暖"))
+        XCTAssertTrue(PerformerName.matches("三上悠亜", query: "三上悠亚"))
+        XCTAssertTrue(PerformerName.matches("桜空もも", query: "樱空"))
+        XCTAssertTrue(PerformerName.matches("七嶋舞", query: "七岛舞"))
+        XCTAssertTrue(PerformerName.prefersDisplay("八掛うみ", over: "Umi Yatsugake"))
+        XCTAssertFalse(PerformerName.prefersDisplay("Umi Yatsugake", over: "八掛うみ"))
+        XCTAssertEqual(PerformerName.traditionalFallback(for: "希岛爱理"), "希島愛理")
+        XCTAssertNil(PerformerName.traditionalFallback(for: "SSIS-888"))
+
+        // 确认别名表内没有跨艺名冲突
+        var seen: [String: String] = [:]
+        for entry in PerformerName.canonicalEntries {
+            for raw in [entry.canonical] + entry.aliases {
+                let k = PerformerName.basicKey(raw)
+                if let prev = seen[k] {
+                    XCTAssertEqual(prev, entry.canonical, "alias collision on \(raw) (\(k))")
+                } else {
+                    seen[k] = entry.canonical
+                }
+            }
+        }
     }
 }
 
@@ -403,6 +486,53 @@ final class DMMSourceTests: XCTestCase {
         XCTAssertTrue(match.posterURL.contains("1start00656"))
         XCTAssertNil(DMMClient.decodeAPI(data, requestedCode: "START-700"))
         XCTAssertNil(DMMClient.decodeAPI(Data("{\"result\":{\"status\":401}}".utf8), requestedCode: "START-656"))
+    }
+
+    func testPrestigeCoverURLsAndMonoDVDAPIFallback() async throws {
+        let urls = try XCTUnwrap(DMMClient.coverURLs(for: "ABF-406")).map(\.absoluteString)
+        XCTAssertEqual(urls.first, "https://pics.dmm.co.jp/mono/movie/adult/118abf406/118abf406pl.jpg")
+        XCTAssertEqual(urls.count, 5)
+
+        // Prestige 优先查 mono/dvd，且能匹配 118abf406
+        RoutedURLProtocol.install { request in
+            let query = request.url?.query ?? ""
+            if query.contains("service=mono"), query.contains("floor=dvd") {
+                return .json(["result": ["status": 200, "items": [[
+                    "content_id": "118abf406",
+                    "product_id": "118abf406",
+                    "title": "月刊ハメ撮り 八掛うみ",
+                    "date": "2026-12-18 00:00:00",
+                    "imageURL": ["large": "https://pics.dmm.co.jp/mono/movie/adult/118abf406/118abf406pl.jpg"],
+                    "iteminfo": ["actress": [["id": 1064982, "name": "八掛うみ"]]],
+                ]]]])
+            }
+            return .json(["result": ["status": 200, "items": [Any]()]])
+        }
+        let client = DMMClient(session: RoutedURLProtocol.session(), credentials: { ("api123", "aff-990") })
+        let found = await client.lookup("ABF-406")
+        let match = try XCTUnwrap(found)
+        XCTAssertEqual(match.imdbID, "dmm:ABF-406")
+        XCTAssertEqual(match.performers, ["八掛うみ"])
+        XCTAssertTrue(match.posterURL.hasSuffix("/mono/movie/adult/118abf406/118abf406pl.jpg"))
+        XCTAssertEqual(RoutedURLProtocol.requests().count, 1)
+
+        // 非 Prestige 番号在 digital/videoa 为空时回退查 mono/dvd
+        RoutedURLProtocol.install { request in
+            let query = request.url?.query ?? ""
+            if query.contains("service=mono") {
+                return .json(["result": ["status": 200, "items": [[
+                    "content_id": "mon00001",
+                    "product_id": "mon00001",
+                    "title": "Mono Only",
+                    "imageURL": ["large": "https://pics.dmm.co.jp/mono/movie/adult/mon00001/mon00001pl.jpg"],
+                ]]]])
+            }
+            return .json(["result": ["status": 200, "items": [Any]()]])
+        }
+        let fallbackFound = await client.lookup("MON-001")
+        let fallbackMatch = try XCTUnwrap(fallbackFound)
+        XCTAssertEqual(fallbackMatch.imdbID, "dmm:MON-001")
+        XCTAssertEqual(RoutedURLProtocol.requests().count, 2)
     }
 }
 

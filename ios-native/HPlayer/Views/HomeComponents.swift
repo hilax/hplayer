@@ -123,7 +123,13 @@ struct HomeSnapshot {
             for raw in metadata.performers ?? [] {
                 let key = PerformerName.key(raw)
                 guard !key.isEmpty, seenInWork.insert(key).inserted else { continue }
-                byPerformer[key, default: (PerformerName.display(raw), [])].items.append(item)
+                let shown = PerformerName.display(raw)
+                var entry = byPerformer[key] ?? (shown, [])
+                if PerformerName.prefersDisplay(shown, over: entry.name) {
+                    entry.name = shown
+                }
+                entry.items.append(item)
+                byPerformer[key] = entry
             }
         }
         performers = byPerformer.filter { $0.value.items.count >= 2 }

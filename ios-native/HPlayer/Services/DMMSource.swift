@@ -57,25 +57,41 @@ actor DMMClient {
     // MARK: 官方 Web API
 
     func lookupAPI(_ code: String, credentials: Credentials) async -> MediaMetadata? {
-        guard let request = Self.apiRequest(code: code, credentials: credentials),
-              let data = await fetch(request, interval: 1, label: "DMM 接口 \(code)") else { return nil }
-        if let found = Self.decodeAPI(data, requestedCode: code) {
-            MatchDiagnostics.shared.record("DMM 接口 \(code) 已匹配")
-            return found
+        // Prestige 等厂牌在 FANZA 仅上架实体碟片区（mono/dvd），优先查对应分区，未命中再查另一分区。
+        let isMonoFirst = !AVCatalogCode.monoContentIDs(for: code).isEmpty
+        let floors: [(service: String, floor: String)] = isMonoFirst
+            ? [("mono", "dvd"), ("digital", "videoa")]
+            : [("digital", "videoa"), ("mono", "dvd")]
+        for target in floors {
+            guard !Task.isCancelled else { return nil }
+            guard let request = Self.apiRequest(code: code, credentials: credentials, service: target.service, floor: target.floor),
+                  let data = await fetch(request, interval: 1, label: "DMM 接口 \(code) (\(target.service))") else {
+                // 网络错误/鉴权失败等直接返回，避免无谓重复请求。
+                return nil
+            }
+            if let found = Self.decodeAPI(data, requestedCode: code) {
+                MatchDiagnostics.shared.record("DMM 接口 \(code) 已匹配（\(target.service)/\(target.floor)）")
+                return found
+            }
+            MatchDiagnostics.shared.record("DMM 接口 \(code)（\(target.service)/\(target.floor)）没有同番号的结果。\(MatchDiagnostics.keys(of: data))")
         }
-        MatchDiagnostics.shared.record("DMM 接口 \(code) 没有同番号的结果。\(MatchDiagnostics.keys(of: data))")
         return nil
     }
 
-    nonisolated static func apiRequest(code: String, credentials: Credentials) -> URLRequest? {
+    nonisolated static func apiRequest(
+        code: String,
+        credentials: Credentials,
+        service: String = "digital",
+        floor: String = "videoa"
+    ) -> URLRequest? {
         guard let normalized = AVCatalogCode.extract(code), normalized == code.uppercased(),
               var components = URLComponents(string: "https://api.dmm.com/affiliate/v3/ItemList") else { return nil }
         components.queryItems = [
             URLQueryItem(name: "api_id", value: credentials.apiID),
             URLQueryItem(name: "affiliate_id", value: credentials.affiliateID),
             URLQueryItem(name: "site", value: "FANZA"),
-            URLQueryItem(name: "service", value: "digital"),
-            URLQueryItem(name: "floor", value: "videoa"),
+            URLQueryItem(name: "service", value: service),
+            URLQueryItem(name: "floor", value: floor),
             URLQueryItem(name: "keyword", value: normalized),
             URLQueryItem(name: "hits", value: "10"),
             URLQueryItem(name: "output", value: "json"),
@@ -110,7 +126,7 @@ actor DMMClient {
 
     // MARK: 封面图片服务
 
-    private static let noRedirectDelegate = NoRedirectDelegate()
+    static let noRedirectDelegate = NoRedirectDelegate()
 
     func lookupCover(_ code: String) async -> MediaMetadata? {
         guard let urls = Self.coverURLs(for: code) else { return nil }
@@ -146,7 +162,8 @@ actor DMMClient {
         return found[index]
     }
 
-    /// START-656 → start00656、1start00656，分别在数字影片和碟片两个目录下找。
+    /// START-656 → start00656、1start00656，分别在数字影片和碟片两个目录下找；
+    /// Prestige 等已知实体碟片厂牌（ABF-406 → 118abf406）优先探测 `mono/movie/adult/118...`。
     nonisolated static func coverURLs(for code: String) -> [URL]? {
         guard let normalized = AVCatalogCode.extract(code), normalized == code.uppercased() else { return nil }
         let parts = normalized.lowercased().split(separator: "-")
@@ -154,6 +171,11 @@ actor DMMClient {
         let label = String(parts[0])
         let padded = String(repeating: "0", count: max(0, 5 - String(number).count)) + String(number)
         var urls: [URL] = []
+        for cid in AVCatalogCode.monoContentIDs(for: normalized) {
+            if let url = URL(string: "https://pics.dmm.co.jp/mono/movie/adult/\(cid)/\(cid)pl.jpg") {
+                urls.append(url)
+            }
+        }
         for directory in ["digital/video", "mono/movie/adult"] {
             for cid in ["\(label)\(padded)", "1\(label)\(padded)"] {
                 if let url = URL(string: "https://pics.dmm.co.jp/\(directory)/\(cid)/\(cid)pl.jpg") { urls.append(url) }
@@ -271,11 +293,16 @@ actor DMMClient {
 }
 
 extension MediaMetadata {
-    /// R18.dev 和 DMM 的封面是横版的整张包装（正面在右半边），海报位置要靠右裁切。
-    var isWideJacket: Bool { sourceKind == .r18dev || sourceKind == .dmm }
+    /// R18.dev 和 DMM 的 `pl.jpg` 是横版的整张包装（正面在右半边），海报位置要靠右裁切；
+    /// 若来源只返回小竖图 `ps.jpg`，本身已是正面竖版封面，居中显示即可。
+    var isWideJacket: Bool {
+        guard sourceKind == .r18dev || sourceKind == .dmm else { return false }
+        let path = URL(string: posterURL)?.path.lowercased() ?? posterURL.lowercased()
+        return !path.hasSuffix("ps.jpg")
+    }
 }
 
-private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

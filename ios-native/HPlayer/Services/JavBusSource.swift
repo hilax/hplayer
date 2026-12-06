@@ -358,7 +358,16 @@ final class JavBusSource: MagnetSearchSource, @unchecked Sendable {
         let trimmed = Self.trim(keyword)
         guard !trimmed.isEmpty else { return [] }
 
-        let encoded = Self.encodePathSegment(trimmed)
+        let primary = PerformerName.remoteSearchKeyword(for: trimmed)
+        let items = try await searchRaw(keyword: primary, page: page)
+        if items.isEmpty, primary == trimmed, let fallback = PerformerName.traditionalFallback(for: trimmed) {
+            return try await searchRaw(keyword: fallback, page: page)
+        }
+        return items
+    }
+
+    private func searchRaw(keyword: String, page: Int) async throws -> [MagnetSearchItem] {
+        let encoded = Self.encodePathSegment(keyword)
         let path = page > 1 ? "search/\(encoded)/\(page)" : "search/\(encoded)"
         guard let url = makeURL(path: path) else {
             throw JavBusError.invalidURL
@@ -443,7 +452,16 @@ final class JavBusSource: MagnetSearchSource, @unchecked Sendable {
         let trimmed = Self.trim(name)
         guard !trimmed.isEmpty else { return [] }
 
-        let encoded = Self.encodePathSegment(trimmed)
+        let primary = PerformerName.remoteSearchKeyword(for: trimmed)
+        let stars = try await searchActressesRaw(name: primary)
+        if stars.isEmpty, primary == trimmed, let fallback = PerformerName.traditionalFallback(for: trimmed) {
+            return try await searchActressesRaw(name: fallback)
+        }
+        return stars
+    }
+
+    private func searchActressesRaw(name: String) async throws -> [MagnetStarItem] {
+        let encoded = Self.encodePathSegment(name)
         guard let url = makeURL(path: "searchstar/\(encoded)") else {
             throw JavBusError.invalidURL
         }

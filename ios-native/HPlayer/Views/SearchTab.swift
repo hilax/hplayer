@@ -416,14 +416,17 @@ struct SearchView: View {
         let text = query
         guard !text.isEmpty else { return LibraryHits(movies: [], series: [], performers: []) }
         func hit(_ value: String) -> Bool { value.localizedCaseInsensitiveContains(text) }
+        func hitPerformer(_ value: String) -> Bool { PerformerName.matches(value, query: text) }
         let series = library.series.filter { group in
             hit(group.title) || group.episodes.contains { hit($0.media.name) }
         }
-        // 演员名也能搜到影片：只有一部影片的演员不会有合集，但仍然能从这里找到她的片子。
+        // 演员名也能搜到影片（支持简繁/新字体与常见中文别名，如「八卦海」→「八掛うみ」）：
+        // 只有一部影片的演员不会有合集，但仍然能从这里找到她的片子。
         let movies = library.items.filter { item in
-            !item.isSeries && (hit(item.title) || hit(item.media.name) || (item.metadata?.performers ?? []).contains(where: hit))
+            !item.isSeries && (hitPerformer(item.title) || hitPerformer(item.media.name)
+                || (item.metadata?.performers ?? []).contains(where: hitPerformer))
         }
-        let performers = library.performers.filter { hit($0.name) }
+        let performers = library.performers.filter { hitPerformer($0.name) }
         return LibraryHits(movies: movies, series: series, performers: performers)
     }
 

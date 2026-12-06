@@ -140,7 +140,8 @@ final class MissAVClient: NSObject, ObservableObject {
     func search(query: String, page: Int = 1) async throws -> [MissAVVideoCard] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? trimmed
+        let resolved = PerformerName.remoteSearchKeyword(for: trimmed)
+        let encoded = resolved.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? resolved
         let urlString: String
         if page <= 1 {
             urlString = "\(Self.baseURL)/search/\(encoded)"

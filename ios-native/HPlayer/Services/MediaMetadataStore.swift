@@ -6,7 +6,7 @@ struct MediaMetadata: Codable, Identifiable, Hashable {
     let type: String
     let title: String
     let year: String
-    let posterURL: String
+    var posterURL: String
     let backgroundURL: String
     let logoURL: String
     let overview: String
@@ -722,6 +722,8 @@ final class MediaMetadataStore: ObservableObject {
         return value
     }
 
+    private static let currentCatalogRuleVersion = 2
+
     private func load() {
         if let data = defaults.data(forKey: storageKey),
            let payload = try? JSONDecoder().decode(CachePayload.self, from: data) {
@@ -731,6 +733,21 @@ final class MediaMetadataStore: ObservableObject {
             missed = payload.missed ?? [:]
             performerMissing = payload.performerMissing ?? [:]
             localFingerprints = payload.localFingerprints ?? [:]
+            if (payload.catalogRuleVersion ?? 1) < Self.currentCatalogRuleVersion {
+                // 补齐 Prestige 118 实体编号规则后，自动释放旧版本误记的未命中/缺演员缓存，不必等 12 小时或 30 天。
+                let oldMissed = missed.count
+                let oldPerformerMissing = performerMissing.count
+                missed = missed.filter { key, _ in
+                    guard key.hasPrefix("av:") else { return true }
+                    return AVCatalogCode.monoContentIDs(for: String(key.dropFirst(3))).isEmpty
+                }
+                performerMissing = performerMissing.filter { code, _ in
+                    AVCatalogCode.monoContentIDs(for: code).isEmpty
+                }
+                if missed.count != oldMissed || performerMissing.count != oldPerformerMissing {
+                    save()
+                }
+            }
             discardPosterlessAutomaticMatches()
             return
         }
@@ -782,7 +799,8 @@ final class MediaMetadataStore: ObservableObject {
         saveTask = nil
         guard cacheDirty else { return }
         let payload = CachePayload(hash: hashCache, title: titleCache, ignored: ignored, missed: missed,
-                                   localFingerprints: localFingerprints, performerMissing: performerMissing)
+                                   localFingerprints: localFingerprints, performerMissing: performerMissing,
+                                   catalogRuleVersion: Self.currentCatalogRuleVersion)
         cacheDirty = false
         let defaults = defaults
         let key = storageKey
@@ -800,6 +818,7 @@ final class MediaMetadataStore: ObservableObject {
         var missed: [String: Date]? = nil
         var localFingerprints: [String: String]? = nil
         var performerMissing: [String: Date]? = nil
+        var catalogRuleVersion: Int? = nil
     }
 }
 
