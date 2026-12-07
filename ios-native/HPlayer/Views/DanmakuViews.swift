@@ -195,7 +195,7 @@ struct DanmakuSettingsPanel: View {
                     Text("弹幕设置")
                         .font(.scaled(18, weight: .bold))
                         .foregroundStyle(Theme.textPrimary)
-                    Text(store.loadedCount > 0 ? "本集已加载 \(store.loadedCount) 条弹幕" : "弹幕按播放进度分段加载")
+                    Text(store.statusSummary)
                         .font(.scaled(12))
                         .foregroundStyle(Theme.textTertiary)
                 }
@@ -377,14 +377,19 @@ enum PlayerInfoTab: String, CaseIterable, Identifiable {
 
 struct PlayerInfoTabBar: View {
     @Binding var selection: PlayerInfoTab
+    var showsComments = true
     var danmaku: DanmakuStore?
     var onComposeDanmaku: () -> Void = {}
     var onDanmakuSettings: () -> Void = {}
     @Namespace private var underline
 
+    private var visibleTabs: [PlayerInfoTab] {
+        showsComments ? PlayerInfoTab.allCases : [.intro]
+    }
+
     var body: some View {
         HStack(spacing: 22) {
-            ForEach(PlayerInfoTab.allCases) { tab in
+            ForEach(visibleTabs) { tab in
                 Button {
                     guard selection != tab else { return }
                     Haptics.select()
@@ -431,25 +436,27 @@ private struct DanmakuTabControls: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Button(action: onCompose) {
-                HStack(spacing: 6) {
-                    Image(icon: .danmaku)
-                        .font(.scaled(13, weight: Theme.iconWeight))
-                    Text("发条弹幕")
-                        .font(.scaled(13))
-                        .lineLimit(1)
+            if store.canSend {
+                Button(action: onCompose) {
+                    HStack(spacing: 6) {
+                        Image(icon: .danmaku)
+                            .font(.scaled(13, weight: Theme.iconWeight))
+                        Text("发条弹幕")
+                            .font(.scaled(13))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Theme.textTertiary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .background(Theme.surface, in: Capsule())
+                    .overlay { Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5) }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .foregroundStyle(Theme.textTertiary)
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .background(Theme.surface, in: Capsule())
-                .overlay { Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5) }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                .buttonStyle(.pressable(scale: 0.96))
+                .accessibilityLabel("发弹幕")
+                .accessibilityIdentifier("player.danmaku.compose")
             }
-            .buttonStyle(.pressable(scale: 0.96))
-            .accessibilityLabel("发弹幕")
-            .accessibilityIdentifier("player.danmaku.compose")
             Button {
                 Haptics.tap()
                 store.enabled.toggle()

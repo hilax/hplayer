@@ -54,10 +54,13 @@ actor JuzhiClient {
     private var domainTask: Task<String, Never>?
     private var detailCache: [Int: (detail: JuzhiVideoDetail, fetchedAt: Date)] = [:]
     private var inFlightDetails: [Int: Task<JuzhiVideoDetail, Error>] = [:]
+    private var danmuConfig: (config: JuzhiDanmuConfig, fetchedAt: Date)?
+    private var danmuConfigTask: Task<JuzhiDanmuConfig, Never>?
 
     private let domainTTL: TimeInterval = 30 * 60
     private let detailTTL: TimeInterval = 5 * 60
     private let detailCacheLimit = 40
+    private let danmuConfigTTL: TimeInterval = 30 * 60
 
     init(session: URLSession? = nil,
          baseURL: String = JuzhiClient.defaultBaseURL,
@@ -187,6 +190,116 @@ actor JuzhiClient {
         }
     }
 
+    /// 后台预取影片详情（用于点击卡片推进动画期间提前发起请求，自动与详情页 `fetchDetail` 合并去重）。
+    func prefetchDetail(id: Int) {
+        guard id > 0 else { return }
+        if let cached = detailCache[id], Date().timeIntervalSince(cached.fetchedAt) < detailTTL { return }
+        guard inFlightDetails[id] == nil else { return }
+        Task { _ = try? await self.fetchDetail(id: id) }
+    }
+
+    /// 获取当前橘汁客户端弹幕配置（`GET /api/v2/config/getConfigList.do?brief=true` 中的 `app.config.danmu`）。
+    func fetchDanmuConfig(forceRefresh: Bool = false) async -> JuzhiDanmuConfig {
+        if !forceRefresh,
+           let cached = danmuConfig,
+           Date().timeIntervalSince(cached.fetchedAt) < danmuConfigTTL {
+            return cached.config
+        }
+        if let existing = danmuConfigTask {
+            return await existing.value
+        }
+        let task = Task<JuzhiDanmuConfig, Never> {
+            let host = await self.currentBaseURL()
+            guard let url = URL(string: host + "/api/v2/config/getConfigList.do?brief=true") else {
+                return .fallback
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 8
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            if let (data, resp) = try? await self.session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               let parsed = Self.parseDanmuConfigResponse(data) {
+                return parsed
+            }
+            return .fallback
+        }
+        danmuConfigTask = task
+        let resolved = await task.value
+        danmuConfigTask = nil
+        danmuConfig = (resolved, Date())
+        return resolved
+    }
+
+    /// 拉取橘汁单集弹幕：并行获取三方官源弹幕（对齐 APK `o0000ooO` 匹配 `mgtv/qq/qiyi/youku/bilibili` 同集链接）
+    /// 与橘汁本地弹幕（`POST /api/danmu/getMovieDanmuList.do`），合并去重并按时间排序。
+    func fetchDanmaku(for ref: JuzhiEpisodeRef) async -> [AnimeDanmaku] {
+        async let configTask = fetchDanmuConfig()
+        async let detailTask = try? fetchDetail(id: ref.dramaId)
+        let config = await configTask
+        let detail = await detailTask
+
+        let candidatePaths = Self.danmuCandidatePaths(ref: ref, detail: detail, playGroup: config.playGroup)
+        let movieKey = Self.danmuMovieKey(ref: ref, detail: detail)
+
+        async let thirdPartyTask: [AnimeDanmaku] = {
+            guard !config.serverFetch, !config.url.isEmpty, !candidatePaths.isEmpty else { return [] }
+            for path in candidatePaths {
+                guard !Task.isCancelled else { return [] }
+                let batch = await self.fetchThirdPartyDanmaku(videoPath: path, config: config)
+                if !batch.isEmpty { return batch }
+            }
+            return []
+        }()
+
+        async let localTask: [AnimeDanmaku] = self.fetchLocalDanmaku(movieId: ref.dramaId, movieKey: movieKey)
+
+        let thirdParty = await thirdPartyTask
+        let local = await localTask
+        return Self.mergeDanmaku(thirdParty: thirdParty, local: local)
+    }
+
+    private func fetchThirdPartyDanmaku(videoPath: String, config: JuzhiDanmuConfig) async -> [AnimeDanmaku] {
+        guard let url = Self.buildThirdPartyDanmuURL(base: config.url, videoPath: videoPath) else { return [] }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return []
+        }
+        return Self.parseThirdPartyDanmaku(data, config: config)
+    }
+
+    private func fetchLocalDanmaku(movieId: Int, movieKey: String) async -> [AnimeDanmaku] {
+        guard movieId > 0, !movieKey.isEmpty else { return [] }
+        let host = await currentBaseURL()
+        guard var components = URLComponents(string: host + "/api/danmu/getMovieDanmuList.do") else { return [] }
+        components.queryItems = [
+            URLQueryItem(name: "movieId", value: "\(movieId)"),
+            URLQueryItem(name: "movieKey", value: movieKey),
+            URLQueryItem(name: "danmuStart", value: "0"),
+            URLQueryItem(name: "danmuEnd", value: "600000"),
+        ]
+        guard let url = components.url else { return [] }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json;charset=UTF-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return []
+        }
+        return Self.parseLocalDanmaku(data)
+    }
+
     /// 相关推荐（`POST /api/proto/v5/drama/recommend`）。
     func fetchRecommend(id: Int, page: Int = 1, pageSize: Int = 12) async throws -> [JuzhiVideoCard] {
         let payload = try await sendProtoWithRetry(path: "/api/proto/v5/drama/recommend", pairs: [
@@ -259,6 +372,7 @@ actor JuzhiClient {
         secondLevelPublicKey = nil
         domainResolvedAt = nil
         detailCache.removeAll()
+        danmuConfig = nil
     }
 
     private func currentBaseURL(forceRefresh: Bool = false) async -> String {
@@ -869,6 +983,209 @@ actor JuzhiClient {
         }
         return JuzhiResolvedStream(url: url, headers: headers, direct: direct,
                                    routeName: routeName.isEmpty ? source : routeName, source: source)
+    }
+
+    // MARK: - 弹幕解析与辅助（便于单元测试）
+
+    static func parseDanmuConfigResponse(_ raw: Data) -> JuzhiDanmuConfig? {
+        guard let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let list = obj["data"] as? [[String: Any]],
+              let entry = list.first(where: { ($0["keyName"] as? String) == "app.config.danmu" }),
+              let rawValue = entry["keyValue"] as? String,
+              let valueData = rawValue.data(using: .utf8),
+              let cfg = try? JSONSerialization.jsonObject(with: valueData) as? [String: Any] else {
+            return nil
+        }
+        let url = (cfg["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !url.isEmpty else { return nil }
+        let fieldName = (cfg["fieldName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "danmuku"
+        let playGroup = (cfg["playGroup"] as? [String])?.filter { !$0.isEmpty } ?? JuzhiDanmuConfig.fallback.playGroup
+        return JuzhiDanmuConfig(
+            url: url,
+            fieldName: fieldName,
+            playGroup: playGroup,
+            timeIndex: intValue(cfg["timeIndex"]) ?? 0,
+            colorIndex: intValue(cfg["colorIndex"]) ?? 2,
+            positionIndex: intValue(cfg["positionIndex"]) ?? 1,
+            contentIndex: intValue(cfg["contentIndex"]) ?? 4,
+            serverFetch: (cfg["serverFetch"] as? Bool) ?? false
+        )
+    }
+
+    /// 复刻 APK `PlayerDetailFragment.o0000ooO`：从同剧所有属于 `playGroup` 的官源线路收集对应集数的链接。
+    static func danmuCandidatePaths(ref: JuzhiEpisodeRef, detail: JuzhiVideoDetail?, playGroup: [String]) -> [String] {
+        let allowed = Set(playGroup.map { $0.lowercased() })
+        var result: [String] = []
+
+        func isOfficialURL(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+        }
+
+        if let detail {
+            for route in detail.routes where allowed.contains(route.source.lowercased()) {
+                if let exact = route.episodes.first(where: { !$0.path.isEmpty && $0.path == ref.path }),
+                   isOfficialURL(exact.path) {
+                    if !result.contains(exact.path) { result.insert(exact.path, at: 0) }
+                    continue
+                }
+                if let sameEp = route.episodes.first(where: { $0.episode == ref.episode && isOfficialURL($0.path) })
+                    ?? (ref.episode <= 1 ? route.episodes.first(where: { isOfficialURL($0.path) }) : nil) {
+                    if !result.contains(sameEp.path) { result.append(sameEp.path) }
+                }
+            }
+        }
+
+        if allowed.contains(ref.source.lowercased()), isOfficialURL(ref.path), !result.contains(ref.path) {
+            result.insert(ref.path, at: 0)
+        }
+        return result
+    }
+
+    static func danmuMovieKey(ref: JuzhiEpisodeRef, detail: JuzhiVideoDetail?) -> String {
+        if let detail {
+            for route in detail.routes {
+                if let ep = route.episodes.first(where: { $0.episode == ref.episode }) {
+                    let raw = ep.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !raw.isEmpty { return raw }
+                }
+            }
+        }
+        if ref.episode > 0 { return "\(ref.episode)" }
+        return ref.episodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func buildThirdPartyDanmuURL(base: String, videoPath: String) -> URL? {
+        let trimmedPath = videoPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { return nil }
+        // 若原链接自身带有 query 参数（& / #），避免污染外层 ?key=...&url= 参数
+        let safePath: String
+        if trimmedPath.contains("&") || trimmedPath.contains("#") {
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.remove(charactersIn: "&+#")
+            safePath = trimmedPath.addingPercentEncoding(withAllowedCharacters: allowed) ?? trimmedPath
+        } else {
+            safePath = trimmedPath
+        }
+        return URL(string: base + safePath)
+    }
+
+    static func parseThirdPartyDanmaku(_ raw: Data, config: JuzhiDanmuConfig = .fallback) -> [AnimeDanmaku] {
+        guard let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let rows = (obj[config.fieldName] as? [[Any]]) ?? (obj["danmuku"] as? [[Any]]) else {
+            return []
+        }
+        var result: [AnimeDanmaku] = []
+        result.reserveCapacity(rows.count)
+        let needed = max(config.timeIndex, config.colorIndex, config.contentIndex)
+        for (idx, row) in rows.enumerated() {
+            guard row.count > needed else { continue }
+            guard let rawText = row[config.contentIndex] as? String else { continue }
+            let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !isPromoDanmaku(text) else { continue }
+            guard let seconds = doubleValue(row[config.timeIndex]), seconds.isFinite, seconds >= 0 else { continue }
+            let color = parseDanmakuColor(row[config.colorIndex] as? String)
+            result.append(AnimeDanmaku(id: "jz3-\(idx)-\(Int((seconds * 10).rounded()))", time: seconds, text: text, color: color))
+        }
+        return result
+    }
+
+    static func parseLocalDanmaku(_ raw: Data) -> [AnimeDanmaku] {
+        guard let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let rows = obj["data"] as? [[String: Any]] else {
+            return []
+        }
+        var result: [AnimeDanmaku] = []
+        result.reserveCapacity(rows.count)
+        for (idx, row) in rows.enumerated() {
+            guard let rawText = row["danmuContent"] as? String else { continue }
+            let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !isPromoDanmaku(text) else { continue }
+            guard let seconds = doubleValue(row["danmuTime"]), seconds.isFinite, seconds >= 0 else { continue }
+            let idVal = intValue(row["id"]) ?? idx
+            var colorHex: String?
+            if let attrs = row["danmuAttrs"] as? String,
+               let attrData = attrs.data(using: .utf8),
+               let attrObj = try? JSONSerialization.jsonObject(with: attrData) as? [String: Any] {
+                colorHex = attrObj["c"] as? String
+            }
+            let color = parseDanmakuColor(colorHex)
+            result.append(AnimeDanmaku(id: "jzl-\(idVal)", time: seconds, text: text, color: color))
+        }
+        return result
+    }
+
+    static func mergeDanmaku(thirdParty: [AnimeDanmaku], local: [AnimeDanmaku]) -> [AnimeDanmaku] {
+        var combined: [AnimeDanmaku] = []
+        combined.reserveCapacity(thirdParty.count + local.count)
+        var seen = Set<String>()
+        // 本地弹幕优先保留，再合并三方官方弹幕（同秒同文本去重）
+        for item in local {
+            let dedup = "\(Int(item.time.rounded()))|\(item.text)"
+            if seen.insert(dedup).inserted { combined.append(item) }
+        }
+        for item in thirdParty {
+            let dedup = "\(Int(item.time.rounded()))|\(item.text)"
+            if seen.insert(dedup).inserted { combined.append(item) }
+        }
+        combined.sort { ($0.time, $0.id) < ($1.time, $1.id) }
+        return combined
+    }
+
+    /// 解析 `#RRGGBB` / `#AARRGGBB` / `rgb(r,g,b)` / 整数颜色为 ARGB；过暗颜色（视频画面上难看清）自动回退默认白色。
+    static func parseDanmakuColor(_ raw: String?) -> UInt32? {
+        guard let raw else { return nil }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !s.isEmpty else { return nil }
+
+        let rgb: UInt32
+        if s.hasPrefix("#") {
+            let hex = String(s.dropFirst())
+            guard let parsed = UInt32(hex, radix: 16) else { return nil }
+            if hex.count == 6 {
+                rgb = parsed
+            } else if hex.count == 8 {
+                rgb = parsed & 0x00FFFFFF
+            } else {
+                return nil
+            }
+        } else if s.hasPrefix("rgb("), s.hasSuffix(")") {
+            let parts = s.dropFirst(4).dropLast().split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard parts.count == 3 else { return nil }
+            let r = UInt32(min(max(parts[0], 0), 255))
+            let g = UInt32(min(max(parts[1], 0), 255))
+            let b = UInt32(min(max(parts[2], 0), 255))
+            rgb = (r << 16) | (g << 8) | b
+        } else if let decimal = UInt32(s) {
+            rgb = decimal & 0x00FFFFFF
+        } else {
+            return nil
+        }
+
+        let r = Double((rgb >> 16) & 0xFF)
+        let g = Double((rgb >> 8) & 0xFF)
+        let b = Double(rgb & 0xFF)
+        // 亮度低于 48 的深黑/深蓝文字在视频画面上难以辨识，统一回退白色
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        guard luminance >= 48 else { return nil }
+        return 0xFF000000 | rgb
+    }
+
+    private static func isPromoDanmaku(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("juzhi666")
+            || lower.contains("唯一官网")
+            || lower.contains("app官网")
+            || lower.contains("认准橘汁")
+            || lower.contains("橘汁祝您")
+    }
+
+    private static func doubleValue(_ raw: Any?) -> Double? {
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        if let s = raw as? String { return Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
     }
 
     // MARK: - 内部解析辅助

@@ -748,7 +748,7 @@ struct PlaybackControlsView: View {
                     .playerAnchor(.popover(.speed))
                     if let danmaku {
                         PlayerDanmakuButton(store: danmaku)
-                        if landscape {
+                        if landscape && danmaku.canSend {
                             DanmakuInputPill(compact: Self.narrowLandscape, action: composeDanmaku)
                         }
                     }
@@ -2020,16 +2020,17 @@ struct PlaybackControlsView: View {
         }
     }
 
-    /// 在线动漫多一行「简介 | 评论」和弹幕开关；其它来源保持原来的信息页。
+    /// 在线动漫多一行「简介 | 评论」和弹幕开关；橘汁等支持弹幕的来源展示「简介」+ 弹幕开关与设置；其它来源保持原样。
     @ViewBuilder
     private func infoPage(bottomInset: CGFloat) -> some View {
-        if let commentsVid {
+        if commentsVid != nil || danmaku != nil {
             VStack(spacing: 0) {
-                PlayerInfoTabBar(selection: $infoTab, danmaku: danmaku, onComposeDanmaku: composeDanmaku) {
+                PlayerInfoTabBar(selection: $infoTab, showsComments: commentsVid != nil,
+                                 danmaku: danmaku, onComposeDanmaku: composeDanmaku) {
                     closeQuickMenu()
                     withAnimation(reduceMotion ? nil : Motion.smooth) { showDanmakuSettings = true }
                 }
-                if infoTab == .comments {
+                if let commentsVid, infoTab == .comments {
                     AnimeCommentsView(vid: commentsVid, bottomInset: bottomInset, inPlayer: true)
                         .transition(.opacity)
                 } else {

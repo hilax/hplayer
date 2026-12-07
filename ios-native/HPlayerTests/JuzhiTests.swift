@@ -514,4 +514,185 @@ final class JuzhiTests: XCTestCase {
         _ = try await client.fetchDetail(id: 786071)
         XCTAssertEqual(detailCalls, 3, "resetSession 应清空详情缓存")
     }
+
+    // MARK: - 橘汁弹幕解析、候选官源匹配与合并
+
+    func testDanmuConfigParsingCandidatePathsAndParsing() throws {
+        let configPayload: [String: Any] = [
+            "code": 200,
+            "data": [
+                [
+                    "keyName": "app.config.danmu",
+                    "keyValue": #"{"url":"http://114.66.60.166:8098/?key=D8okDMzhgv&url=","fieldName":"danmuku","playGroup":["mgtv","qq","qiyi","youku","bilibili"],"timeIndex":"0","colorIndex":"2","positionIndex":"1","contentIndex":"4","serverFetch":false}"#,
+                ],
+            ],
+        ]
+        let configData = try JSONSerialization.data(withJSONObject: configPayload)
+        let cfg = try XCTUnwrap(JuzhiClient.parseDanmuConfigResponse(configData))
+        XCTAssertEqual(cfg.url, "http://114.66.60.166:8098/?key=D8okDMzhgv&url=")
+        XCTAssertEqual(cfg.playGroup, ["mgtv", "qq", "qiyi", "youku", "bilibili"])
+        XCTAssertEqual(cfg.timeIndex, 0)
+        XCTAssertEqual(cfg.colorIndex, 2)
+        XCTAssertEqual(cfg.contentIndex, 4)
+        XCTAssertFalse(cfg.serverFetch)
+
+        // 当前播放自建蓝光 pylg 线路时，仍应匹配同集 qq/qiyi 官源链接用于拉取弹幕
+        let detail = JuzhiVideoDetail(
+            id: 786071, name: "多喜一家人", coverUrl: "", remark: "", area: "内地", year: 2026,
+            stars: 8.4, starsCount: 0, director: "", actor: "", brief: "", intro: "", tag: "",
+            isEnd: false, isVip: false, cateType1: 21, cateType2: 0, vodPubdate: "",
+            routes: [
+                JuzhiPlayRoute(source: "pylg", sourceName: "自建蓝光", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 2, season: 1, title: "2", titleOld: "", source: "pylg", sourceCn: "自建蓝光", path: "pylg-token-2", isVip: false),
+                ]),
+                JuzhiPlayRoute(source: "qq", sourceName: "腾讯", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 1, season: 1, title: "1", titleOld: "", source: "qq", sourceCn: "腾讯", path: "https://v.qq.com/x/cover/ep1.html", isVip: false),
+                    JuzhiEpisode(dramaId: 786071, episode: 2, season: 1, title: "2", titleOld: "", source: "qq", sourceCn: "腾讯", path: "https://v.qq.com/x/cover/ep2.html", isVip: false),
+                ]),
+                JuzhiPlayRoute(source: "qiyi", sourceName: "爱奇艺", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 2, season: 1, title: "2", titleOld: "", source: "qiyi", sourceCn: "爱奇艺", path: "https://www.iqiyi.com/v_ep2.html", isVip: false),
+                ]),
+            ]
+        )
+        let ref = JuzhiEpisodeRef(
+            dramaId: 786071, dramaName: "多喜一家人", source: "pylg", sourceCn: "自建蓝光",
+            episode: 2, episodeName: "第2集", path: "pylg-token-2"
+        )
+        let paths = JuzhiClient.danmuCandidatePaths(ref: ref, detail: detail, playGroup: cfg.playGroup)
+        XCTAssertEqual(paths, ["https://v.qq.com/x/cover/ep2.html", "https://www.iqiyi.com/v_ep2.html"])
+        XCTAssertEqual(JuzhiClient.danmuMovieKey(ref: ref, detail: detail), "2")
+
+        // 三方弹幕解析：过滤广告文案、解析亮色、过暗颜色回退 nil（白色）
+        let thirdJSON: [String: Any] = [
+            "code": 23,
+            "danmuku": [
+                [3, "top", "#4ADADA", "", "认准橘汁唯一官网:juzhi666.app"],
+                [12.5, "right", "#0f1623", "", "太好看了"],
+                [20, "right", "#ffbbaa", "", "前方高能"],
+            ],
+        ]
+        let thirdItems = JuzhiClient.parseThirdPartyDanmaku(try JSONSerialization.data(withJSONObject: thirdJSON), config: cfg)
+        XCTAssertEqual(thirdItems.count, 2)
+        XCTAssertEqual(thirdItems[0].text, "太好看了")
+        XCTAssertEqual(thirdItems[0].time, 12.5, accuracy: 0.01)
+        XCTAssertNil(thirdItems[0].color, "过暗弹幕颜色应自动回退白色")
+        XCTAssertEqual(thirdItems[1].text, "前方高能")
+        XCTAssertEqual(thirdItems[1].color, 0xFFFFBBAA)
+
+        // 本地弹幕解析与合并去重
+        let localJSON: [String: Any] = [
+            "code": 200,
+            "data": [
+                ["id": 101, "danmuContent": "前方高能", "danmuTime": 20, "danmuAttrs": ##"{"l":9,"c":"#46c27d"}"##],
+                ["id": 102, "danmuContent": "本地吐槽", "danmuTime": 5, "danmuAttrs": ##"{"1":"6","c":"#aaffd4"}"##],
+            ],
+        ]
+        let localItems = JuzhiClient.parseLocalDanmaku(try JSONSerialization.data(withJSONObject: localJSON))
+        XCTAssertEqual(localItems.count, 2)
+        XCTAssertEqual(localItems[0].color, 0xFF46C27D)
+
+        let merged = JuzhiClient.mergeDanmaku(thirdParty: thirdItems, local: localItems)
+        XCTAssertEqual(merged.map(\.text), ["本地吐槽", "太好看了", "前方高能"])
+        XCTAssertEqual(merged.last?.color, 0xFF46C27D, "同秒同文本去重应保留本地弹幕")
+    }
+
+    func testClientFetchDanmakuFallbackAndDetailPreviewCard() async throws {
+        let pub = JuzhiCrypto.firstLevelPublicKey
+        let step = pub.count / 4
+        let i1 = pub.index(pub.startIndex, offsetBy: step)
+        let i2 = pub.index(i1, offsetBy: step)
+        let i3 = pub.index(i2, offsetBy: step)
+
+        func apiResult(code: Int64, data: Data) -> Data {
+            var w = JuzhiProtoWriter()
+            w.writeInt64(field: 1, value: code)
+            w.writeBytes(field: 3, value: data)
+            return w.data
+        }
+
+        RoutedURLProtocol.install { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            let path = req.url?.path ?? ""
+            if path == "/api/v5/find/app/zone" {
+                var rsa = JuzhiProtoWriter()
+                rsa.writeString(field: 1, value: "FAKE")
+                rsa.writeString(field: 2, value: String(pub[..<i1]))
+                rsa.writeString(field: 3, value: String(pub[i1..<i2]))
+                rsa.writeString(field: 4, value: String(pub[i2..<i3]))
+                rsa.writeString(field: 5, value: String(pub[i3...]))
+                return RoutedURLProtocol.Reply(body: apiResult(code: 200, data: rsa.data))
+            }
+            if path == "/api/v2/config/getConfigList.do" {
+                return .json([
+                    "code": 200,
+                    "data": [[
+                        "keyName": "app.config.danmu",
+                        "keyValue": #"{"url":"http://danmu.local/?url=","fieldName":"danmuku","playGroup":["qq","qiyi"],"timeIndex":"0","colorIndex":"2","positionIndex":"1","contentIndex":"4","serverFetch":false}"#,
+                    ]],
+                ])
+            }
+            if path == "/api/proto/v5/drama/getDetail" {
+                var ep1 = JuzhiProtoWriter()
+                ep1.writeString(field: 2, value: "1")
+                ep1.writeString(field: 4, value: "https://v.qq.com/empty.html")
+                ep1.writeString(field: 9, value: "qq")
+                ep1.writeString(field: 10, value: "腾讯")
+                ep1.writeInt64(field: 13, value: 1)
+
+                var ep2 = JuzhiProtoWriter()
+                ep2.writeString(field: 2, value: "1")
+                ep2.writeString(field: 4, value: "https://www.iqiyi.com/hit.html")
+                ep2.writeString(field: 9, value: "qiyi")
+                ep2.writeString(field: 10, value: "爱奇艺")
+                ep2.writeInt64(field: 13, value: 1)
+
+                var d = JuzhiProtoWriter()
+                d.writeInt64(field: 4, value: 786071)
+                d.writeString(field: 9, value: "多喜一家人")
+                d.writeBytes(field: 29, value: ep1.data)
+                d.writeBytes(field: 29, value: ep2.data)
+                return RoutedURLProtocol.Reply(body: apiResult(code: 200, data: d.data))
+            }
+            if urlStr.contains("danmu.local") {
+                if urlStr.contains("empty.html") {
+                    return .json(["code": 23, "danmuku": []])
+                }
+                return .json(["code": 23, "danmuku": [[8.0, "right", "#ffffff", "", "爱奇艺命中弹幕"]]])
+            }
+            if path == "/api/danmu/getMovieDanmuList.do" {
+                return .json(["code": 200, "data": [["id": 1, "danmuContent": "本地弹幕", "danmuTime": 3, "danmuAttrs": ##"{"c":"#ffbbaa"}"##]]])
+            }
+            return RoutedURLProtocol.Reply(status: 404)
+        }
+
+        let client = JuzhiClient(
+            session: RoutedURLProtocol.session(),
+            baseURL: "http://mock-juzhi.local",
+            bootstrapURLs: [],
+            deviceId: "0123456789abcdef"
+        )
+        let ref = JuzhiEpisodeRef(
+            dramaId: 786071, dramaName: "多喜一家人", source: "pylg", sourceCn: "自建蓝光",
+            episode: 1, episodeName: "第1集", path: "pylg-raw"
+        )
+        let list = await client.fetchDanmaku(for: ref)
+        XCTAssertEqual(list.map(\.text), ["本地弹幕", "爱奇艺命中弹幕"], "首个官源弹幕为空时应自动回退尝试下一个官源并合并本地弹幕")
+
+        // 详情路由应完整透传卡片元数据以便首帧渲染
+        let card = JuzhiVideoCard(
+            id: 786071, name: "多喜一家人", coverUrl: "https://img.example/1.jpg",
+            remark: "更新至29集", area: "内地", year: 2026, stars: 8.4,
+            clazz: "家庭,剧情", actor: "主演A", director: "导演B", brief: "<p>温馨喜剧</p>"
+        )
+        let route = JuzhiDetailRoute(card: card)
+        XCTAssertEqual(route.previewCard?.formattedStars, "8.4")
+        XCTAssertEqual(route.previewCard?.tags, ["家庭", "剧情"])
+        XCTAssertEqual(route.previewCard?.cleanBrief, "温馨喜剧")
+
+        // DanmakuStore 接入橘汁后应为只读模式（不显示发弹幕按钮）
+        let store = DanmakuStore()
+        store.enabled = false
+        store.configure(ref)
+        XCTAssertFalse(store.canSend)
+    }
 }

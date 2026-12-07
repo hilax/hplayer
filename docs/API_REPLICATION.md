@@ -203,6 +203,8 @@ const parsed = await post(base + '/api/proto/v5/videoUsableUrl', secureWrap({dra
 | 详情 | `POST /api/proto/v5/drama/getDetail` | `id` | HTTP 200，`DramaDetailBean`（含多线路 `videos`） |
 | 相关推荐 | `POST /api/proto/v5/drama/recommend` | `id`、`page`、`pagesize` | HTTP 200 |
 | 播放解析 | `POST /api/proto/v5/videoUsableUrl` | `vodPlayFrom={source}&playUrl={URLEncode(path)}` | HTTP 200，返回 `ParsePlayUrlBean` |
+| 本地视频弹幕 | `POST /api/danmu/getMovieDanmuList.do` | `movieId`、`movieKey`、`danmuStart=0`、`danmuEnd=600000` | HTTP 200，返回橘汁用户弹幕（`danmuContent`/`danmuTime`/`danmuAttrs`） |
+| 三方官源弹幕 | `GET {app.config.danmu.url}{officialPath}` | `app.config.danmu` 下发网关与 `playGroup`（`mgtv/qq/qiyi/youku/bilibili`） | HTTP 200，同集官源链接返回数千至两万余条官方 `danmuku` |
 
 > 注：旧路径 `/api/v3/drama/getCategory` 与 `/api/v3/drama/list` 在线上已下线（HTTP 200 / `code=400 No static resource`），需统一走 `/api/proto/v5/*` 与 `/api/ex/v3/*`。
 

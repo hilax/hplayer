@@ -228,6 +228,20 @@ struct JuzhiVideoCard: Identifiable, Hashable, Codable, Sendable {
         JuzhiFilterOptions.splitCSV(clazz)
     }
 
+    var cleanBrief: String {
+        JuzhiText.stripHTML(brief)
+    }
+
+    var cleanDirector: String {
+        let s = director.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s == "未知" ? "" : s
+    }
+
+    var cleanActor: String {
+        let s = actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s == "未知" ? "" : s
+    }
+
     var subtitleText: String {
         var parts: [String] = []
         if year > 0 { parts.append("\(year)") }
@@ -402,6 +416,29 @@ struct JuzhiResolvedStream: Hashable, Sendable {
 }
 
 // MARK: - 播放器与历史记录引用
+
+/// 橘汁客户端动态弹幕配置（来自 `GET /api/v2/config/getConfigList.do?brief=true` 的 `app.config.danmu`）
+struct JuzhiDanmuConfig: Equatable, Sendable {
+    let url: String
+    let fieldName: String
+    let playGroup: [String]
+    let timeIndex: Int
+    let colorIndex: Int
+    let positionIndex: Int
+    let contentIndex: Int
+    let serverFetch: Bool
+
+    static let fallback = JuzhiDanmuConfig(
+        url: "http://114.66.60.166:8098/?key=D8okDMzhgv&url=",
+        fieldName: "danmuku",
+        playGroup: ["mgtv", "qq", "qiyi", "youku", "bilibili"],
+        timeIndex: 0,
+        colorIndex: 2,
+        positionIndex: 1,
+        contentIndex: 4,
+        serverFetch: false
+    )
+}
 
 /// 橘汁单集播放引用：存入 `PlaybackSource` 与 `RecentStore`，播放时现取新鲜地址。
 struct JuzhiEpisodeRef: Codable, Hashable, Sendable {

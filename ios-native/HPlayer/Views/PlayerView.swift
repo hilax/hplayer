@@ -42,7 +42,7 @@ struct PlayerView: View {
             qualities: qualityChoices,
             selectedQuality: selectedQuality,
             qualityStatus: directQualityStatus,
-            danmaku: animeRef == nil ? nil : danmaku,
+            danmaku: hasDanmaku ? danmaku : nil,
             commentsVid: animeRef?.animeId,
             onSelect: { id in
                 guard let selected = playlist.first(where: { $0.id == id }), selected != current else { return }
@@ -62,16 +62,22 @@ struct PlayerView: View {
             onClose: { if let dismissPlayerWindow { dismissPlayerWindow() } else { dismiss() } }
         )
         .task(id: current.id) {
-            // 不等转屏：要播放地址是网络请求，不占主线程，和转屏同时进行；
+            // 不等转屏：要播放地址与弹幕都是网络请求，不占主线程，和转屏同时进行；
             // load 里只有真正打开视频那一步才等转屏结束。
-            danmaku.configure(animeRef)
+            if let animeRef {
+                danmaku.configure(animeRef)
+            } else if let juzhiRef {
+                danmaku.configure(juzhiRef)
+            } else {
+                danmaku.configure(nil as AnimeEpisodeRef?)
+            }
             // 暂停、换集、退出时截下的画面，存成这一集在「继续观看」里的封面（UI 测试不记）
             playback.resumeFrameKey = tracksHistory ? PlaybackFrameStore.key(for: current) : nil
             await load(current)
         }
         .onChange(of: playback.currentTime) { time in
             saveProgress(force: false)
-            if animeRef != nil { danmaku.update(time: time) }
+            if hasDanmaku { danmaku.update(time: time) }
         }
         .onChange(of: playback.hasPlayed) { started in
             if started, !loading, selectedQuality == "原画", directQualitiesFetchedAt == nil {
@@ -98,6 +104,15 @@ struct PlayerView: View {
     private var animeRef: AnimeEpisodeRef? {
         if case .anime(let ref) = current { return ref }
         return nil
+    }
+
+    private var juzhiRef: JuzhiEpisodeRef? {
+        if case .juzhi(let ref) = current { return ref }
+        return nil
+    }
+
+    private var hasDanmaku: Bool {
+        animeRef != nil || juzhiRef != nil
     }
 
     /// UI 测试不写播放记录，免得下次启动从中间开始

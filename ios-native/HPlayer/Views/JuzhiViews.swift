@@ -9,19 +9,22 @@ struct JuzhiDetailRoute: Hashable {
     var fallbackCoverUrl: String = ""
     var remark: String = ""
     var subtitle: String = ""
+    var previewCard: JuzhiVideoCard? = nil
 
     init(dramaId: Int,
          title: String = "",
          coverUrl: String = "",
          fallbackCoverUrl: String = "",
          remark: String = "",
-         subtitle: String = "") {
+         subtitle: String = "",
+         previewCard: JuzhiVideoCard? = nil) {
         self.dramaId = dramaId
         self.title = title
         self.coverUrl = coverUrl
         self.fallbackCoverUrl = fallbackCoverUrl
         self.remark = remark
         self.subtitle = subtitle
+        self.previewCard = previewCard
     }
 
     init(card: JuzhiVideoCard) {
@@ -31,7 +34,8 @@ struct JuzhiDetailRoute: Hashable {
             coverUrl: card.coverUrl,
             fallbackCoverUrl: card.fallbackCoverUrl,
             remark: card.remark.trimmingCharacters(in: .whitespacesAndNewlines),
-            subtitle: card.subtitleText
+            subtitle: card.subtitleText,
+            previewCard: card
         )
     }
 
@@ -111,6 +115,75 @@ private final class JuzhiDetailCache {
     }
 }
 
+/// 列表页首屏与筛选项内存缓存：再次进入短剧/电影/排行列表时零等待首帧直接展示，避免重复等待网络。
+@MainActor
+private final class JuzhiBrowseCache {
+    static let shared = JuzhiBrowseCache()
+
+    struct PageKey: Hashable {
+        let isRank: Bool
+        let typeId: Int?
+        let sort: JuzhiSortOption
+        let rankId: Int?
+    }
+
+    private var pages: [PageKey: (items: [JuzhiVideoCard], storedAt: Date)] = [:]
+    private var filters: [Int: (options: JuzhiFilterOptions, storedAt: Date)] = [:]
+    private var rankTabsEntry: (tabs: [JuzhiRankTab], storedAt: Date)?
+
+    private let pageTTL: TimeInterval = 5 * 60
+    private let metaTTL: TimeInterval = 15 * 60
+    private let pageLimit = 30
+
+    private init() {}
+
+    func items(for key: PageKey) -> [JuzhiVideoCard]? {
+        guard let entry = pages[key], Date().timeIntervalSince(entry.storedAt) < pageTTL else {
+            pages.removeValue(forKey: key)
+            return nil
+        }
+        return entry.items
+    }
+
+    func store(items: [JuzhiVideoCard], for key: PageKey) {
+        pages[key] = (items, Date())
+        if pages.count > pageLimit,
+           let oldest = pages.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+            pages.removeValue(forKey: oldest)
+        }
+    }
+
+    func filters(for typeId: Int) -> JuzhiFilterOptions? {
+        guard let entry = filters[typeId], Date().timeIntervalSince(entry.storedAt) < metaTTL else {
+            filters.removeValue(forKey: typeId)
+            return nil
+        }
+        return entry.options
+    }
+
+    func store(filters options: JuzhiFilterOptions, for typeId: Int) {
+        filters[typeId] = (options, Date())
+    }
+
+    func rankTabs() -> [JuzhiRankTab]? {
+        guard let entry = rankTabsEntry, Date().timeIntervalSince(entry.storedAt) < metaTTL else {
+            rankTabsEntry = nil
+            return nil
+        }
+        return entry.tabs
+    }
+
+    func store(rankTabs: [JuzhiRankTab]) {
+        rankTabsEntry = (rankTabs, Date())
+    }
+
+    func clear() {
+        pages.removeAll()
+        filters.removeAll()
+        rankTabsEntry = nil
+    }
+}
+
 struct JuzhiBrowseRoute: Hashable {
     var typeId: Int?
     var title: String
@@ -186,6 +259,7 @@ final class JuzhiHomeStore: ObservableObject {
         extraShelves = [:]
         failedExtra = []
         JuzhiDetailCache.shared.clear()
+        JuzhiBrowseCache.shared.clear()
         await JuzhiClient.shared.resetSession()
         await fetchHome(preserveExisting: hasContent)
     }
@@ -580,7 +654,8 @@ private final class JuzhiBrowseModel: ObservableObject {
     @Published var selectedRankId: Int?
 
     @Published private(set) var items: [JuzhiVideoCard] = []
-    @Published private(set) var isLoading = false
+    @Published private(set) var isLoading = true
+    @Published private(set) var hasLoadedOnce = false
     @Published private(set) var isLoadingMore = false
     @Published private(set) var hasMore = true
     @Published private(set) var errorMessage: String?
@@ -588,26 +663,78 @@ private final class JuzhiBrowseModel: ObservableObject {
     private var page = 0
     private let pageSize = 21
     private var generation = 0
-    private var filterCache: [Int: JuzhiFilterOptions] = [:]
+    private var startedInitialLoad = false
+    private var seededFromShelf = false
 
     init(route: JuzhiBrowseRoute) {
         self.isRank = route.isRank
         self.selectedTypeId = route.typeId
         self.sort = route.sort
+
+        if route.isRank {
+            if let cachedTabs = JuzhiBrowseCache.shared.rankTabs(), !cachedTabs.isEmpty {
+                self.rankTabs = cachedTabs
+                self.selectedRankId = cachedTabs.first?.id
+                let key = JuzhiBrowseCache.PageKey(isRank: true, typeId: nil, sort: route.sort, rankId: cachedTabs.first?.id)
+                if let cachedItems = JuzhiBrowseCache.shared.items(for: key), !cachedItems.isEmpty {
+                    self.items = cachedItems
+                    self.page = 1
+                    self.hasMore = cachedItems.count >= pageSize
+                    self.hasLoadedOnce = true
+                    self.isLoading = false
+                }
+            }
+        } else {
+            if let typeId = route.typeId, let cachedFilters = JuzhiBrowseCache.shared.filters(for: typeId) {
+                self.filterOptions = cachedFilters
+            }
+            let key = JuzhiBrowseCache.PageKey(isRank: false, typeId: route.typeId, sort: route.sort, rankId: nil)
+            if let cachedItems = JuzhiBrowseCache.shared.items(for: key), !cachedItems.isEmpty {
+                self.items = cachedItems
+                self.page = 1
+                self.hasMore = cachedItems.count >= pageSize
+                self.hasLoadedOnce = true
+                self.isLoading = false
+            } else if route.sort == .defaultOrder,
+                      let typeId = route.typeId,
+                      let shelfItems = JuzhiHomeStore.shared.extraShelves[typeId],
+                      !shelfItems.isEmpty {
+                // 首页额外货架（如短剧/漫剧）本身来自同一 category 首屏接口，先秒出这 12 部再静默补满完整首屏
+                self.items = shelfItems
+                self.seededFromShelf = true
+                self.isLoading = true
+            }
+        }
     }
 
     var hasActiveFilters: Bool {
         !selectedClass.isEmpty || !selectedArea.isEmpty || !selectedYear.isEmpty || !selectedLanguage.isEmpty
     }
 
+    private var currentCacheKey: JuzhiBrowseCache.PageKey? {
+        guard !hasActiveFilters else { return nil }
+        return JuzhiBrowseCache.PageKey(isRank: isRank, typeId: selectedTypeId, sort: sort, rankId: selectedRankId)
+    }
+
     func loadInitialIfNeeded() async {
-        guard items.isEmpty && !isLoading else { return }
+        guard !startedInitialLoad else { return }
+        startedInitialLoad = true
+
         if isRank {
-            await loadRankTabsIfNeeded()
-        } else {
-            await loadFiltersForCurrentType()
+            if !hasLoadedOnce {
+                await reload(preservingItems: !items.isEmpty)
+            }
+            return
         }
-        await reload()
+
+        // 筛选项与影片列表并行拉取，不再阻塞第一页卡片显示
+        if filterOptions.isEmpty, selectedTypeId != nil {
+            Task { await self.loadFiltersForCurrentType() }
+        }
+        if !hasLoadedOnce || seededFromShelf {
+            seededFromShelf = false
+            await reload(preservingItems: !items.isEmpty)
+        }
     }
 
     func selectCategory(_ typeId: Int?) {
@@ -617,22 +744,27 @@ private final class JuzhiBrowseModel: ObservableObject {
         selectedArea = ""
         selectedYear = ""
         selectedLanguage = ""
-        Task {
-            await loadFiltersForCurrentType()
-            await reload()
+        if let typeId, let cached = JuzhiBrowseCache.shared.filters(for: typeId) {
+            filterOptions = cached
+        } else {
+            filterOptions = JuzhiFilterOptions()
+            if typeId != nil {
+                Task { await self.loadFiltersForCurrentType() }
+            }
         }
+        applyCacheOrReload()
     }
 
     func selectSort(_ next: JuzhiSortOption) {
         guard sort != next else { return }
         sort = next
-        Task { await reload() }
+        applyCacheOrReload()
     }
 
     func selectRank(_ rankId: Int) {
         guard selectedRankId != rankId else { return }
         selectedRankId = rankId
-        Task { await reload() }
+        applyCacheOrReload()
     }
 
     func clearFilters() {
@@ -640,10 +772,31 @@ private final class JuzhiBrowseModel: ObservableObject {
         selectedArea = ""
         selectedYear = ""
         selectedLanguage = ""
-        Task { await reload() }
+        applyCacheOrReload()
     }
 
     func applyFilterChange() {
+        isLoading = true
+        errorMessage = nil
+        items = []
+        Task { await reload() }
+    }
+
+    private func applyCacheOrReload() {
+        if let key = currentCacheKey, let cached = JuzhiBrowseCache.shared.items(for: key), !cached.isEmpty {
+            generation += 1
+            items = cached
+            page = 1
+            hasMore = cached.count >= pageSize
+            hasLoadedOnce = true
+            isLoading = false
+            errorMessage = nil
+            return
+        }
+        // 同步先置 isLoading = true 并清空旧内容，避免 Task 尚未启动的空窗期闪现「没有找到相关影片」
+        items = []
+        errorMessage = nil
+        isLoading = true
         Task { await reload() }
     }
 
@@ -666,8 +819,13 @@ private final class JuzhiBrowseModel: ObservableObject {
             items = fresh
             page = 1
             hasMore = fresh.count >= pageSize
+            hasLoadedOnce = true
+            if let key = currentCacheKey, !fresh.isEmpty {
+                JuzhiBrowseCache.shared.store(items: fresh, for: key)
+            }
         } catch {
             guard generation == token else { return }
+            hasLoadedOnce = true
             if items.isEmpty { errorMessage = error.userMessage }
         }
     }
@@ -711,7 +869,13 @@ private final class JuzhiBrowseModel: ObservableObject {
 
     private func loadRankTabsIfNeeded() async {
         guard rankTabs.isEmpty else { return }
+        if let cached = JuzhiBrowseCache.shared.rankTabs(), !cached.isEmpty {
+            rankTabs = cached
+            if selectedRankId == nil { selectedRankId = cached.first?.id }
+            return
+        }
         if let tabs = try? await JuzhiClient.shared.fetchRankTabs(), !tabs.isEmpty {
+            JuzhiBrowseCache.shared.store(rankTabs: tabs)
             rankTabs = tabs
             if selectedRankId == nil { selectedRankId = tabs.first?.id }
         }
@@ -722,12 +886,12 @@ private final class JuzhiBrowseModel: ObservableObject {
             filterOptions = JuzhiFilterOptions()
             return
         }
-        if let cached = filterCache[typeId] {
+        if let cached = JuzhiBrowseCache.shared.filters(for: typeId) {
             filterOptions = cached
             return
         }
         if let fetched = try? await JuzhiClient.shared.fetchTypeExtend(typeId: typeId) {
-            filterCache[typeId] = fetched
+            JuzhiBrowseCache.shared.store(filters: fetched, for: typeId)
             if selectedTypeId == typeId {
                 filterOptions = fetched
             }
@@ -762,7 +926,7 @@ struct JuzhiBrowseView: View {
                         categoryHeader
                     }
 
-                    if model.items.isEmpty && model.isLoading {
+                    if model.items.isEmpty && (model.isLoading || !model.hasLoadedOnce) {
                         LazyVGrid(columns: gridColumns, spacing: 16) {
                             ForEach(0..<(columnsCount * 3), id: \.self) { _ in
                                 AnimePosterSkeleton(width: cardWidth)
@@ -770,6 +934,8 @@ struct JuzhiBrowseView: View {
                         }
                         .padding(.horizontal, Theme.contentInset)
                         .padding(.top, 8)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel("正在加载影片列表")
                     } else if model.items.isEmpty, let error = model.errorMessage {
                         EmptyStateView(
                             icon: AppIcon.alert.name,
@@ -819,7 +985,9 @@ struct JuzhiBrowseView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .task {
-            await homeStore.loadIfNeeded()
+            if route.typeId == nil && homeStore.categories.isEmpty {
+                Task { await homeStore.loadIfNeeded() }
+            }
             await model.loadInitialIfNeeded()
         }
     }
@@ -1028,6 +1196,12 @@ struct JuzhiDetailView: View {
             } else {
                 _activeEpisodeNumber = State(initialValue: active?.episodes.first?.episode)
             }
+        } else if !InterfacePreview.active {
+            // 在导航推入动画（约 350ms）开始瞬间即发起 getDetail，.task 挂载后直接复用同一次在途请求
+            let targetId = route.dramaId
+            Task(priority: .userInitiated) {
+                await JuzhiClient.shared.prefetchDetail(id: targetId)
+            }
         }
     }
 
@@ -1076,7 +1250,13 @@ struct JuzhiDetailView: View {
                             } else {
                                 previewHeaderView
                                 if isLoading {
-                                    detailLoadingSkeleton
+                                    detailLoadingPlayPlaceholder
+                                    if let card = route.previewCard {
+                                        synopsisBlock(synopsis: card.cleanBrief,
+                                                      director: card.cleanDirector,
+                                                      actor: card.cleanActor)
+                                    }
+                                    detailLoadingEpisodesPlaceholder
                                 } else {
                                     EmptyStateView(
                                         icon: AppIcon.alert.name,
@@ -1278,8 +1458,10 @@ struct JuzhiDetailView: View {
     }
 
     private var previewHeaderView: some View {
+        let card = route.previewCard
         let remark = route.remark.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finished = remark.contains("全") || remark.contains("完结")
+        let finished = card?.isFinished ?? (remark.contains("全") || remark.contains("完结"))
+        let tags = card?.tags ?? []
 
         return HStack(alignment: .bottom, spacing: Theme.Space.lg) {
             PosterArtwork(urlString: route.coverUrl, title: route.title, width: 106, fallbackURLString: route.fallbackCoverUrl)
@@ -1295,38 +1477,66 @@ struct JuzhiDetailView: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(2)
                     .minimumScaleFactor(0.85)
+                    .contextMenu {
+                        Button("复制片名", icon: AppIcon.copy.name) {
+                            UIPasteboard.general.string = route.title
+                        }
+                    }
 
-                if !route.subtitle.isEmpty {
+                if let card {
+                    metaLine(score: card.formattedStars, year: card.year, area: card.area)
+                } else if !route.subtitle.isEmpty {
                     Text(route.subtitle)
                         .font(Theme.Typo.meta.weight(.medium))
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
+                }
+
+                if !tags.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(tags.prefix(3), id: \.self) { tag in
+                            Text(tag)
+                                .font(Theme.Typo.badge)
+                                .foregroundStyle(Theme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .frame(height: 22)
+                                .background(Theme.surface, in: Capsule())
+                                .overlay {
+                                    Capsule().strokeBorder(Theme.hairline, lineWidth: Theme.Stroke.hairline)
+                                }
+                        }
+                    }
+                    .lineLimit(1)
                 }
             }
             .padding(.bottom, Theme.Space.xs)
         }
     }
 
-    private var detailLoadingSkeleton: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.lg) {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .tint(Theme.textSecondary)
-                Text("正在获取播放线路…")
-                    .font(Theme.Typo.meta.weight(.medium))
-                    .foregroundStyle(Theme.textSecondary)
-            }
+    private var detailLoadingPlayPlaceholder: some View {
+        Capsule()
+            .fill(Theme.surface)
             .frame(maxWidth: .infinity)
             .frame(height: 48)
-            .background(Theme.surface, in: Capsule())
+            .overlay {
+                ProgressView()
+                    .tint(Theme.textTertiary)
+            }
+            .accessibilityLabel("正在加载影片详情")
+            .accessibilityIdentifier("juzhi.detail.loading")
+    }
 
-            VStack(alignment: .leading, spacing: 8) {
-                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    .fill(Theme.surface)
-                    .frame(height: 12)
-                RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
-                    .fill(Theme.surface)
-                    .frame(width: 220, height: 12)
+    private var detailLoadingEpisodesPlaceholder: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            if route.previewCard?.cleanBrief.isEmpty ?? true {
+                VStack(alignment: .leading, spacing: 8) {
+                    RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
+                        .fill(Theme.surface)
+                        .frame(height: 12)
+                    RoundedRectangle(cornerRadius: Theme.Radius.badge, style: .continuous)
+                        .fill(Theme.surface)
+                        .frame(width: 220, height: 12)
+                }
             }
 
             HStack(spacing: 8) {
@@ -1337,8 +1547,7 @@ struct JuzhiDetailView: View {
                 }
             }
         }
-        .accessibilityLabel("正在加载影片详情")
-        .accessibilityIdentifier("juzhi.detail.loading")
+        .allowsHitTesting(false)
     }
 
     private func headerView(_ detail: JuzhiVideoDetail) -> some View {
@@ -1390,10 +1599,14 @@ struct JuzhiDetailView: View {
 
     @ViewBuilder
     private func metaLine(_ detail: JuzhiVideoDetail) -> some View {
-        let year = detail.year > 0 ? "\(detail.year)" : ""
-        let area = detail.area.trimmingCharacters(in: .whitespacesAndNewlines)
-        let textParts = [year, area == "未知" ? "" : area].filter { !$0.isEmpty }
-        let score = detail.formattedStars
+        metaLine(score: detail.formattedStars, year: detail.year, area: detail.area)
+    }
+
+    @ViewBuilder
+    private func metaLine(score: String?, year: Int, area: String) -> some View {
+        let yearText = year > 0 ? "\(year)" : ""
+        let cleanArea = area.trimmingCharacters(in: .whitespacesAndNewlines)
+        let textParts = [yearText, cleanArea == "未知" ? "" : cleanArea].filter { !$0.isEmpty }
 
         if score != nil || !textParts.isEmpty {
             HStack(spacing: 6) {
@@ -1467,9 +1680,13 @@ struct JuzhiDetailView: View {
 
     @ViewBuilder
     private func synopsisSection(_ detail: JuzhiVideoDetail) -> some View {
-        let synopsis = detail.cleanSynopsis
-        let director = detail.cleanDirector
-        let actor = detail.cleanActor
+        synopsisBlock(synopsis: detail.cleanSynopsis,
+                      director: detail.cleanDirector,
+                      actor: detail.cleanActor)
+    }
+
+    @ViewBuilder
+    private func synopsisBlock(synopsis: String, director: String, actor: String) -> some View {
         if !synopsis.isEmpty || !director.isEmpty || !actor.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 if !synopsis.isEmpty {
