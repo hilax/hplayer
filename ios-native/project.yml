@@ -85,8 +85,9 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSAppTransportSecurity:
+          # iOS 10+ 若同时声明 NSAllowsLocalNetworking 会静默忽略 NSAllowsArbitraryLoads；
+          # 仅保留 NSAllowsArbitraryLoads: true 即可同时放行局域网与第三方 HTTP 封面/流地址。
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
           NSExceptionDomains:
             120.240.157.64:
               NSExceptionAllowsInsecureHTTPLoads: true
@@ -100,6 +101,9 @@ targets:
               NSIncludesSubdomains: true
               NSExceptionAllowsInsecureHTTPLoads: true
             hzhcbkj.cn:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+            gexuanyi.top:
               NSIncludesSubdomains: true
               NSExceptionAllowsInsecureHTTPLoads: true
             adukwai.com:
@@ -242,8 +246,9 @@ targets:
       path: HPlayerTests/Info.plist
       properties:
         NSAppTransportSecurity:
+          # iOS 10+ 若同时声明 NSAllowsLocalNetworking 会静默忽略 NSAllowsArbitraryLoads；
+          # 仅保留 NSAllowsArbitraryLoads: true 即可同时放行局域网与第三方 HTTP 封面/流地址。
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
           NSExceptionDomains:
             120.240.157.64:
               NSExceptionAllowsInsecureHTTPLoads: true
@@ -257,6 +262,9 @@ targets:
               NSIncludesSubdomains: true
               NSExceptionAllowsInsecureHTTPLoads: true
             hzhcbkj.cn:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+            gexuanyi.top:
               NSIncludesSubdomains: true
               NSExceptionAllowsInsecureHTTPLoads: true
             adukwai.com:

@@ -359,10 +359,11 @@ struct PosterArtwork: View {
     var width: CGFloat = 105
     var caption = ""
     var alignment: Alignment = .center
+    var fallbackURLString = ""
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            ArtworkView(urlString: urlString, title: title)
+            ArtworkView(urlString: urlString, fallbackURLString: fallbackURLString, title: title)
                 .scaledToFill()
                 .frame(width: width, height: width * 1.5, alignment: alignment)
                 .clipped()

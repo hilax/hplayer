@@ -10,6 +10,8 @@ struct HomeSlide: Identifiable {
         case anime(AnimeBanner)
         /// 磁力页「最新上架」：JavBus 的大封面（约 800×538 的横版封套）
         case magnet(MagnetSearchItem)
+        /// 橘汁频道：首页推荐轮播（16:9 横图）
+        case juzhi(JuzhiBanner)
         /// Jable / MissAV 频道：热门列表前几部（16:9 预览图）
         case jable(JableVideoCard)
         case missav(MissAVVideoCard)
@@ -36,11 +38,18 @@ struct HomeSlide: Identifiable {
             return .init(key: banner.safePicURLString)
         case .magnet(let movie):
             return .init(key: Self.magnetCover(movie), fallback: movie.coverURL?.absoluteString ?? "")
+        case .juzhi(let banner):
+            return .init(key: banner.coverUrl, fallback: banner.fallbackCoverUrl)
         case .jable(let video):
             return .init(key: video.largeCoverURL, fallback: video.coverUrl)
         case .missav(let video):
             return .init(key: video.largeCoverURL, fallback: video.coverUrl)
         }
+    }
+
+    /// 橘汁频道的轮播：首页推荐横图
+    static func juzhi(_ banners: [JuzhiBanner], limit: Int = 8) -> [HomeSlide] {
+        banners.filter { !$0.coverUrl.isEmpty }.prefix(limit).map { HomeSlide(id: "juzhi|\($0.videoId)", content: .juzhi($0)) }
     }
 
     /// Jable 频道的轮播：热门列表前 limit 部
@@ -109,6 +118,8 @@ struct HomeSlideArtwork: View {
             case .magnet(let movie):
                 HomeSlideImage(urlString: HomeSlide.magnetCover(movie), fallback: movie.coverURL?.absoluteString ?? "",
                                title: movie.code)
+            case .juzhi(let banner):
+                HomeSlideImage(urlString: banner.coverUrl, fallback: banner.fallbackCoverUrl, title: banner.title)
             case .jable(let video):
                 HomeSlideImage(urlString: video.largeCoverURL, fallback: video.coverUrl, title: video.title)
             case .missav(let video):
@@ -128,7 +139,7 @@ struct HomeSlideArtwork: View {
         let text: String
         switch slide.content {
         case .library: text = "精选"
-        case .anime: text = "热播"
+        case .anime, .juzhi: text = "热播"
         case .magnet: text = "最新"
         case .jable, .missav: text = "热门"
         }
@@ -203,6 +214,9 @@ struct HomeSlideCaption: View {
                            subtitle: [magnetStarNames(movie) ?? "", movie.releaseDate ?? ""].filter { !$0.isEmpty }
                                .joined(separator: " · "))
                     .task(id: movie.id) { await resolveMagnetStars(movie) }
+            case .juzhi(let banner):
+                titleBlock(title: banner.title,
+                           subtitle: ["橘汁影视", banner.subtitle].filter { !$0.isEmpty }.joined(separator: " · "))
             case .jable(let video):
                 titleBlock(title: video.id.uppercased(), subtitle: video.title)
             case .missav(let video):

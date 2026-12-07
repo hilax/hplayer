@@ -193,7 +193,7 @@ struct HomeTab: View {
             .buttonStyle(.plain)
             .accessibilityLabel(banner.displayTitle)
             .accessibilityIdentifier("home.slide.anime.\(banner.vid ?? banner.id)")
-        case .magnet, .jable, .missav:
+        case .magnet, .juzhi, .jable, .missav:
             EmptyView()
         }
     }
@@ -789,7 +789,7 @@ private final class ContinueEntriesCache: ObservableObject {
                 match = nil
             }
             let parsed = MediaNameParser.parse(recent.title).title
-            let sourceLabel = recent.isAnime ? "在线动漫" : (recent.isCloud ? "115 网盘" : (recent.isLocalFile ? "本地视频" : "网络地址"))
+            let sourceLabel = recent.isAnime ? "在线动漫" : (recent.isJuzhi ? "橘汁影视" : (recent.isCloud ? "115 网盘" : (recent.isLocalFile ? "本地视频" : "网络地址")))
             var detail: [String] = [sourceLabel]
             if let episode = match?.episodeLabel { detail.append(episode) }
             if let position = recent.position {
@@ -800,10 +800,12 @@ private final class ContinueEntriesCache: ObservableObject {
             let artwork: String
             if let match {
                 artwork = match.backgroundURL.isEmpty ? match.posterURL : match.backgroundURL
+            } else if let cover = recent.juzhiRef?.coverUrl, !cover.isEmpty {
+                artwork = cover
             } else {
                 artwork = ""
             }
-            let tagLabel = recent.isAnime ? "动漫" : (recent.isCloud ? "115" : (recent.isLocalFile ? "本地" : "网络"))
+            let tagLabel = recent.isAnime ? "动漫" : (recent.isJuzhi ? "橘汁" : (recent.isCloud ? "115" : (recent.isLocalFile ? "本地" : "网络")))
             entries.append(ContinueEntry(
                 id: "recent|\(recent.id)",
                 target: .recent(recent),

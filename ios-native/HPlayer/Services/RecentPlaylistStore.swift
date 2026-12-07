@@ -17,6 +17,7 @@ final class RecentPlaylistStore {
         case direct(title: String, url: URL)
         case p115(title: String, pickCode: String)
         case anime(AnimeEpisodeRef)
+        case juzhi(JuzhiEpisodeRef)
         case jable(videoId: String, title: String, coverUrl: String)
         case missav(videoId: String, title: String, coverUrl: String)
 
@@ -25,6 +26,7 @@ final class RecentPlaylistStore {
             case .direct(let title, let url): self = .direct(title: title, url: url)
             case .p115(let title, let pickCode): self = .p115(title: title, pickCode: pickCode)
             case .anime(let ref): self = .anime(ref)
+            case .juzhi(let ref): self = .juzhi(ref)
             case .jable(let ref): self = .jable(videoId: ref.videoId, title: ref.title, coverUrl: ref.coverUrl)
             case .missav(let ref): self = .missav(videoId: ref.videoId, title: ref.title, coverUrl: ref.coverUrl)
             case .online: return nil
@@ -36,6 +38,7 @@ final class RecentPlaylistStore {
             case .direct(let title, let url): return .direct(title: title, url: url)
             case .p115(let title, let pickCode): return .p115(title: title, pickCode: pickCode)
             case .anime(let ref): return .anime(ref)
+            case .juzhi(let ref): return .juzhi(ref)
             case .jable(let videoId, let title, let coverUrl):
                 return .jable(JableVideoRef(videoId: videoId, title: title, coverUrl: coverUrl))
             case .missav(let videoId, let title, let coverUrl):

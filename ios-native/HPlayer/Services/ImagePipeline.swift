@@ -123,6 +123,14 @@ final class ImagePipeline: @unchecked Sendable {
                     "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
                 ]
             }
+            // 豆瓣图床对无 Referer / 非浏览器 UA 的请求返回 HTTP 418（对齐橘汁客户端拦截器）
+            if host == "doubanio.com" || host.hasSuffix(".doubanio.com") {
+                return [
+                    "Referer": "https://movie.douban.com/",
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+                    "Accept": "image/webp,image/apng,image/*,*/*;q=0.8"
+                ]
+            }
         }
         return JavBusSource.imageHeaders(for: url)
     }

@@ -119,6 +119,7 @@ struct PlayerView: View {
 
     private var loadingText: String {
         if case .anime = current { return "正在解析播放地址…" }
+        if case .juzhi = current { return "正在解析橘汁播放线路…" }
         if case .jable = current { return "正在解析 Jable 视频…" }
         if case .missav = current { return "正在解析 MissAV 视频…" }
         return "正在准备播放…"
@@ -143,7 +144,7 @@ struct PlayerView: View {
             } else {
                 return [PlaybackChoice(id: "online-default", title: "1080P 高清")]
             }
-        case .direct, .jable, .missav:
+        case .direct, .juzhi, .jable, .missav:
             return []
         }
     }
@@ -270,6 +271,15 @@ struct PlayerView: View {
                 animeQualities = resolved.qualities
                 animeHeaders = resolved.headers
                 selectedQuality = resolved.qualityTitle
+                await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                    playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
+                                  title: ref.episodeTitle, deferAutoPlay: hold)
+                }
+            case .juzhi(let ref):
+                ref.rememberAsLastWatched()
+                let resolved = try await JuzhiClient.shared.resolvePlayback(for: ref)
+                guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
+                selectedQuality = resolved.routeName
                 await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
                     playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
                                   title: ref.episodeTitle, deferAutoPlay: hold)

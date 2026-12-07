@@ -86,7 +86,7 @@ struct HomeView: View {
     private let searchInitiallyVisible: Bool
     /// 首页分类入口带过来的筛选；片库读取后会清空。
     @State private var catalogPreset: CatalogPreset?
-    /// 首页当前频道：推荐 / 动漫 / 片库 / Jable / MissAV。
+    /// 首页当前频道：推荐 / 动漫 / 片库 / 橘汁 / Jable / MissAV。
     @State private var channel: HomeChannel = .recommend
 
     /// init 会在上层页面每次刷新时被重新调用，这里不做任何读盘或联网，
@@ -242,7 +242,7 @@ struct HomeView: View {
     private func page(for section: HomeSection) -> some View {
         switch section {
         case .home:
-            // 推荐 / 动漫 / 片库 / Jable / MissAV：左右滑动切换，频道条和搜索框是固定头部（见 HomeChannelsView）
+            // 推荐 / 动漫 / 片库 / 橘汁 / Jable / MissAV：左右滑动切换，频道条和搜索框是固定头部（见 HomeChannelsView）
             HomeChannelsView(channel: $channel, catalogPreset: $catalogPreset,
                              onSearch: { openSearch() }, onBrowseLibrary: { selection = .cloud })
         case .magnet:
@@ -287,6 +287,12 @@ private struct HomeNavigationShell<Content: View>: View {
                 }
                 .navigationDestination(for: AnimeBrowseRoute.self) { route in
                     AnimeBrowseView(route: route)
+                }
+                .navigationDestination(for: JuzhiDetailRoute.self) { route in
+                    JuzhiDetailView(route: route).id(route.dramaId)
+                }
+                .navigationDestination(for: JuzhiBrowseRoute.self) { route in
+                    JuzhiBrowseView(route: route)
                 }
                 .navigationDestination(for: JableRoute.self) { route in
                     JableDetailView(route: route)

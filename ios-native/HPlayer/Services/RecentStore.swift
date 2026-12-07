@@ -74,6 +74,9 @@ final class RecentStore: ObservableObject {
             updated.animePlay = ref.play
             updated.animeRoute = ref.routeIndex
             updated.animePart = ref.part
+        case .juzhi(let ref):
+            updated.url = ref.recordURL
+            updated.pickCode = nil
         case .jable(let ref):
             updated.url = ref.recordURL
             updated.pickCode = nil
@@ -141,6 +144,9 @@ final class RecentStore: ObservableObject {
         if let pickCode = item.pickCode, !pickCode.isEmpty {
             return .p115(title: item.title, pickCode: pickCode)
         }
+        if let ref = item.juzhiRef {
+            return .juzhi(ref)
+        }
         if let ref = item.jableRef {
             return .jable(ref)
         }
@@ -192,6 +198,8 @@ final class RecentStore: ObservableObject {
             return "p115|\(pickCode)"
         case .anime(let ref):
             return ref.id
+        case .juzhi(let ref):
+            return ref.id
         case .jable(let ref):
             return "url|\(ref.recordURL)"
         case .missav(let ref):
@@ -203,6 +211,7 @@ final class RecentStore: ObservableObject {
 
     static func key(of item: RecentItem) -> String {
         if let ref = item.animeRef { return ref.id }
+        if let ref = item.juzhiRef { return ref.id }
         if let ref = item.jableRef { return "url|\(ref.recordURL)" }
         if let ref = item.missavRef { return "url|\(ref.recordURL)" }
         if let pickCode = item.pickCode, !pickCode.isEmpty { return "p115|\(pickCode)" }

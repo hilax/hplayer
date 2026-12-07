@@ -23,7 +23,7 @@ struct SearchTab: View {
 /// 搜索：「片库」在首页媒体库里按片名即时筛选，「115 网盘」按搜索键后请求网盘。
 struct SearchView: View {
     enum Scope: String, CaseIterable, Identifiable {
-        case all, library, anime, cloud
+        case all, library, juzhi, anime, cloud
 
         var id: String { rawValue }
 
@@ -31,6 +31,7 @@ struct SearchView: View {
             switch self {
             case .all: return "全部"
             case .library: return "片库"
+            case .juzhi: return "橘汁"
             case .anime: return "在线动漫"
             case .cloud: return "115 网盘"
             }
@@ -55,6 +56,7 @@ struct SearchView: View {
     @State private var scope: Scope = .all
     @StateObject private var cloudSearch = CloudSearchStore()
     @StateObject private var animeSearch = AnimeSearchStore()
+    @StateObject private var juzhiSearch = JuzhiSearchStore()
     @ObservedObject private var historyStore = SearchHistoryStore.shared
     @State private var searchTask: Task<Void, Never>?
     @State private var lastTrimmedQuery = ""
@@ -66,6 +68,7 @@ struct SearchView: View {
     private enum DetailRoute: Hashable {
         case performer(PerformerRoute)
         case anime(Int)
+        case juzhi(JuzhiDetailRoute)
         case series(String)
     }
 
@@ -84,6 +87,7 @@ struct SearchView: View {
         _lastTrimmedQuery = State(initialValue: trimmed)
         _cloudSearch = StateObject(wrappedValue: CloudSearchStore(initialQuery: trimmed, initialResults: initialResults))
         _animeSearch = StateObject(wrappedValue: AnimeSearchStore(initialQuery: trimmed))
+        _juzhiSearch = StateObject(wrappedValue: JuzhiSearchStore(initialQuery: trimmed))
     }
 
     private var query: String {
@@ -92,9 +96,11 @@ struct SearchView: View {
 
     private var cloudActive: Bool { scope == .all || scope == .cloud }
     private var animeActive: Bool { scope == .all || scope == .anime }
+    private var juzhiActive: Bool { scope == .all || scope == .juzhi }
     private var libraryActive: Bool { scope == .all || scope == .library }
     private var cloudHasSearched: Bool { appState.isAuthenticated && cloudSearch.searchedKeyword == query }
     private var animeHasSearched: Bool { animeSearch.searchedKeyword == query }
+    private var juzhiHasSearched: Bool { juzhiSearch.searchedKeyword == query }
 
     private struct FallbackSnapshotKey: Equatable {
         let sessionID: UUID
@@ -110,16 +116,19 @@ struct SearchView: View {
         let hasLibraryHits = libraryActive && hits.count > 0
         let hasCloudHits = cloudActive && cloudHasSearched && !results.isEmpty
         let hasAnimeHits = animeActive && animeHasSearched && !animeSearch.results.isEmpty
-        guard !hasLibraryHits && !hasCloudHits && !hasAnimeHits else { return false }
+        let hasJuzhiHits = juzhiActive && juzhiHasSearched && !juzhiSearch.results.isEmpty
+        guard !hasLibraryHits && !hasCloudHits && !hasAnimeHits && !hasJuzhiHits else { return false }
 
-        let anyLoading = (cloudActive && loading) || (animeActive && animeSearch.loading)
+        let anyLoading = (cloudActive && loading) || (animeActive && animeSearch.loading) || (juzhiActive && juzhiSearch.loading)
         let anyError = (cloudActive && appState.isAuthenticated && !error.isEmpty)
             || (animeActive && !animeSearch.error.isEmpty)
+            || (juzhiActive && !juzhiSearch.error.isEmpty)
         guard !anyLoading && !anyError else { return false }
 
         let cloudDone = !cloudActive || !appState.isAuthenticated || cloudHasSearched
         let animeDone = !animeActive || animeHasSearched
-        return cloudDone && animeDone
+        let juzhiDone = !juzhiActive || juzhiHasSearched
+        return cloudDone && animeDone && juzhiDone
     }
 
     var body: some View {
@@ -157,11 +166,14 @@ struct SearchView: View {
                 if libraryActive {
                     librarySection(hits, library: library)
                 }
-                if scope == .all && !cloudHasSearched && !animeHasSearched
-                    && !loading && !animeSearch.loading
-                    && error.isEmpty && animeSearch.error.isEmpty {
+                if scope == .all && !cloudHasSearched && !animeHasSearched && !juzhiHasSearched
+                    && !loading && !animeSearch.loading && !juzhiSearch.loading
+                    && error.isEmpty && animeSearch.error.isEmpty && juzhiSearch.error.isEmpty {
                     pendingRemoteSection
                 } else {
+                    if juzhiActive {
+                        juzhiSection
+                    }
                     if animeActive {
                         animeSection
                     }
@@ -201,6 +213,7 @@ struct SearchView: View {
                 searchTask?.cancel()
                 cloudSearch.invalidate()
                 animeSearch.invalidate()
+                juzhiSearch.invalidate()
             }
         }
         .designScreen(query.isEmpty ? "search" : totalEmpty ? "search-empty" : "search-results")
@@ -211,6 +224,7 @@ struct SearchView: View {
             searchTask?.cancel()
             cloudSearch.invalidate(clearResults: next.isEmpty)
             animeSearch.invalidate(clearResults: next.isEmpty)
+            juzhiSearch.invalidate(clearResults: next.isEmpty)
         }
         .onChange(of: scope) { value in
             guard value != .library, !query.isEmpty else { return }
@@ -220,6 +234,7 @@ struct SearchView: View {
             searchTask?.cancel()
             cloudSearch.invalidate(clearResults: true)
             animeSearch.invalidate(clearResults: false)
+            juzhiSearch.invalidate(clearResults: false)
         }
         .navigationDestination(isPresented: Binding(
             get: { detailRoute != nil },
@@ -240,6 +255,9 @@ struct SearchView: View {
             case .anime(let animeID):
                 AnimeDetailView(animeId: animeID)
                     .id(animeID)
+            case .juzhi(let route):
+                JuzhiDetailView(route: route)
+                    .id(route.dramaId)
             case .series(let seriesID):
                 SeriesDetailView(seriesID: seriesID)
             case nil:
@@ -310,17 +328,18 @@ struct SearchView: View {
     }
 
     private var scopePills: some View {
-        HStack(spacing: 6) {
-            ForEach(Scope.allCases) { item in
-                SelectionPill(title: item.title, selected: scope == item, namespace: scopeNamespace) {
-                    withAnimation(Motion.snappy) { scope = item }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Scope.allCases) { item in
+                    SelectionPill(title: item.title, selected: scope == item, namespace: scopeNamespace) {
+                        withAnimation(Motion.snappy) { scope = item }
+                    }
                 }
             }
-            Spacer(minLength: 0)
+            .padding(.horizontal, Theme.contentInset)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
         }
-        .padding(.horizontal, Theme.contentInset)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
     }
 
     // MARK: 空白与历史
@@ -392,8 +411,8 @@ struct SearchView: View {
     private var pendingRemoteSection: some View {
         promptRow(
             appState.isAuthenticated
-                ? "搜索在线动漫与 115 网盘中的「\(query)」"
-                : "搜索在线动漫中的「\(query)」",
+                ? "搜索橘汁、在线动漫与 115 网盘中的「\(query)」"
+                : "搜索橘汁与在线动漫中的「\(query)」",
             top: 10
         ) {
             startSearch(force: true)
@@ -554,6 +573,51 @@ struct SearchView: View {
         }
     }
 
+    // MARK: 橘汁影视
+
+    @ViewBuilder
+    private var juzhiSection: some View {
+        let shouldShowSection = scope == .juzhi || juzhiSearch.loading || !juzhiSearch.error.isEmpty || !juzhiSearch.results.isEmpty
+        if shouldShowSection {
+            sectionTitle(juzhiHasSearched && !juzhiSearch.results.isEmpty ? "橘汁影视 · \(juzhiSearch.results.count) 部" : "橘汁影视")
+
+            if juzhiSearch.loading {
+                loadingRow(tint: Theme.accent)
+            } else if !juzhiSearch.error.isEmpty {
+                errorRow(juzhiSearch.error) {
+                    startSearch(force: true, target: .juzhiOnly)
+                }
+            } else if !juzhiHasSearched {
+                promptRow("在橘汁影视中搜索「\(query)」") {
+                    startSearch(force: true, target: .juzhiOnly)
+                    keyboard.resignField()
+                }
+            } else if juzhiSearch.results.isEmpty {
+                hintRow(icon: AppIcon.search.name, text: "橘汁影视里没有找到相关内容。")
+            } else {
+                ForEach(Array(juzhiSearch.results.enumerated()), id: \.element.id) { index, item in
+                    Button {
+                        keyboard.resignField()
+                        detailRoute = .juzhi(JuzhiDetailRoute(card: item))
+                    } label: {
+                        LibraryResultRow(
+                            posterURL: item.coverUrl,
+                            title: item.name,
+                            meta: [item.year > 0 ? "\(item.year)" : "", item.area == "未知" ? "" : item.area, item.remark]
+                                .filter { !$0.isEmpty }.joined(separator: " · "),
+                            detail: ["橘汁影视", item.tags.prefix(2).joined(separator: " / ")]
+                                .filter { !$0.isEmpty }.joined(separator: " · "),
+                            showsPlay: false
+                        )
+                    }
+                    .buttonStyle(.pressable(scale: 0.98))
+                    .searchRow()
+                    .reveal(index, id: "juzhi-\(item.id)")
+                }
+            }
+        }
+    }
+
     // MARK: 在线动漫
 
     @ViewBuilder
@@ -666,7 +730,7 @@ struct SearchView: View {
     // MARK: 请求与历史
 
     private enum SearchTarget {
-        case all, cloudOnly, animeOnly
+        case all, cloudOnly, animeOnly, juzhiOnly
     }
 
     private func applyHistoryKeyword(_ item: String) {
@@ -692,13 +756,17 @@ struct SearchView: View {
         let needAnime = (target == .all || target == .animeOnly)
             && animeActive
             && (force || animeSearch.searchedKeyword != text)
+        let needJuzhi = (target == .all || target == .juzhiOnly)
+            && juzhiActive
+            && (force || juzhiSearch.searchedKeyword != text)
 
-        guard needCloud || needAnime else { return }
+        guard needCloud || needAnime || needJuzhi else { return }
 
         searchTask?.cancel()
         let direct = needCloud ? appState.directClient() : nil
         let cloudStore = cloudSearch
         let animeStore = animeSearch
+        let juzhiStore = juzhiSearch
 
         searchTask = Task { @MainActor in
             async let cloudJob: Void = {
@@ -711,7 +779,12 @@ struct SearchView: View {
                     await animeStore.search(text) { try await AnimeClient.shared.search(keyword: $0, limit: 20).items }
                 }
             }()
-            _ = await (cloudJob, animeJob)
+            async let juzhiJob: Void = {
+                if needJuzhi {
+                    await juzhiStore.search(text) { try await JuzhiClient.shared.search(keyword: $0, pageSize: 24) }
+                }
+            }()
+            _ = await (cloudJob, animeJob, juzhiJob)
         }
     }
 

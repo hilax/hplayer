@@ -66,6 +66,14 @@ final class AnimeSearchStore: SearchQueryStore<AnimeVideoItem> {
     }
 }
 
+/// 橘汁影视搜索结果存储，与 `CloudSearchStore` 共用防乱序与取消保护逻辑。
+@MainActor
+final class JuzhiSearchStore: SearchQueryStore<JuzhiVideoCard> {
+    func search(_ query: String, lookup: (String) async throws -> [JuzhiVideoCard]) async {
+        await runSearch(query, lookup: lookup)
+    }
+}
+
 /// 本地持久化最近搜索关键词：不区分大小写去重、置顶、最多保留 12 条。
 @MainActor
 final class SearchHistoryStore: ObservableObject {
