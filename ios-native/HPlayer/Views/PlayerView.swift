@@ -7,7 +7,7 @@ struct PlayerView: View {
     @StateObject private var playback = PlaybackController()
     @StateObject private var danmaku = DanmakuStore()
     @State private var current: PlaybackSource
-    private let playlist: [PlaybackSource]
+    @State private var playlist: [PlaybackSource]
     @State private var loading = true
     @State private var error = ""
     @State private var directQualities: [Direct115Stream] = []
@@ -20,14 +20,20 @@ struct PlayerView: View {
     /// 换画质只重开流，不改 current——改了 id 就变，选集会认不出当前集，还会再触发一次加载。
     @State private var animeQualities: [PlaybackQualityItem] = []
     @State private var animeHeaders: [String: String] = [:]
+    /// 橘汁当前影片的完整播放源信息：详情页进来时命中内存缓存，从继续观看进来时后台拉取，用于画质菜单直接切换播放源。
+    @State private var juzhiDetail: JuzhiVideoDetail?
+    @State private var juzhiDetailDramaId: Int?
+    @State private var juzhiDetailTask: Task<Void, Never>?
+    @State private var juzhiDetailError: String?
     @State private var selectedQuality = ""
+    @State private var selectedQualityID = ""
     @State private var visible = true
     @State private var requestID = UUID()
     @State private var lastSavedAt = Date.distantPast
 
     init(source: PlaybackSource, playlist: [PlaybackSource] = []) {
         _current = State(initialValue: source)
-        self.playlist = playlist.contains(source) ? playlist : [source]
+        _playlist = State(initialValue: playlist.contains(source) ? playlist : [source])
     }
 
     var body: some View {
@@ -41,7 +47,10 @@ struct PlayerView: View {
             selectedID: current.id,
             qualities: qualityChoices,
             selectedQuality: selectedQuality,
-            qualityStatus: directQualityStatus,
+            selectedQualityID: selectedQualityID,
+            qualityStatus: qualityListStatus,
+            qualityMenuTitle: juzhiRef == nil ? "画质" : "画质 · 播放源",
+            portraitQualityMenuTitle: juzhiRef == nil ? "清晰度" : "画质 · 播放源",
             danmaku: hasDanmaku ? danmaku : nil,
             commentsVid: animeRef?.animeId,
             onSelect: { id in
@@ -52,7 +61,12 @@ struct PlayerView: View {
                 requestID = UUID()
                 current = selected
             },
-            onOpenQuality: { loadDirectQualities() },
+            onOpenQuality: {
+                loadDirectQualities()
+                if let juzhiRef {
+                    loadJuzhiRoutes(for: juzhiRef, force: juzhiDetail == nil || juzhiDetailDramaId != juzhiRef.dramaId)
+                }
+            },
             onQuality: { id in requestQuality(id) },
             onRetry: {
                 let source = current
@@ -97,6 +111,8 @@ struct PlayerView: View {
             visible = false
             requestID = UUID()
             resetDirectQualities()
+            juzhiDetailTask?.cancel()
+            juzhiDetailTask = nil
             playback.stop()
         }
     }
@@ -159,16 +175,80 @@ struct PlayerView: View {
             } else {
                 return [PlaybackChoice(id: "online-default", title: "1080P 高清")]
             }
-        case .direct, .juzhi, .jable, .missav:
+        case .juzhi(let ref):
+            return Self.juzhiQualityChoices(
+                for: ref,
+                detail: juzhiDetail,
+                selectedQuality: selectedQuality,
+                selectedQualityID: selectedQualityID,
+                liveResolution: currentJuzhiResolutionDetail
+            )
+        case .direct, .jable, .missav:
             return []
         }
     }
 
-    private var directQualityStatus: String? {
-        guard case .p115 = current else { return nil }
-        if directQualityListTask != nil { return "正在获取转码画质…" }
-        if directQualityListError != nil { return "暂时无法获取转码画质" }
-        return nil
+    private var currentJuzhiResolutionDetail: String {
+        playback.videoBadges
+            .filter { $0.hasSuffix("K") || $0.hasSuffix("P") || $0 == "HDR" }
+            .joined(separator: " · ")
+    }
+
+    static func juzhiChoiceID(for route: JuzhiPlayRoute) -> String {
+        juzhiChoiceID(source: route.source, sourceName: route.sourceName)
+    }
+
+    static func juzhiChoiceID(source: String, sourceName: String) -> String {
+        "juzhi-\(sourceName)|\(source)"
+    }
+
+    /// 构造橘汁画质菜单中的播放源列表：保留线路顺序，过滤出包含当前集的可用播放源，并在当前源旁展示实时分辨率。
+    static func juzhiQualityChoices(
+        for ref: JuzhiEpisodeRef,
+        detail: JuzhiVideoDetail?,
+        selectedQuality: String,
+        selectedQualityID: String,
+        liveResolution: String = ""
+    ) -> [PlaybackChoice] {
+        if let detail, detail.id == ref.dramaId {
+            let matched = detail.routesMatching(episode: ref)
+            if !matched.isEmpty {
+                return matched.map { entry in
+                    let choiceID = juzhiChoiceID(for: entry.route)
+                    let isCurrent = !selectedQualityID.isEmpty
+                        ? choiceID == selectedQualityID
+                        : entry.route.sourceName == selectedQuality
+                    return PlaybackChoice(
+                        id: choiceID,
+                        title: entry.route.sourceName,
+                        detail: isCurrent ? liveResolution : ""
+                    )
+                }
+            }
+        }
+        let fallbackTitle = !selectedQuality.isEmpty
+            ? selectedQuality
+            : (ref.sourceCn.isEmpty ? ref.source : ref.sourceCn)
+        guard !fallbackTitle.isEmpty else { return [] }
+        let fallbackID = !selectedQualityID.isEmpty
+            ? selectedQualityID
+            : juzhiChoiceID(source: ref.source, sourceName: fallbackTitle)
+        return [PlaybackChoice(id: fallbackID, title: fallbackTitle, detail: liveResolution)]
+    }
+
+    private var qualityListStatus: String? {
+        switch current {
+        case .p115:
+            if directQualityListTask != nil { return "正在获取转码画质…" }
+            if directQualityListError != nil { return "暂时无法获取转码画质" }
+            return nil
+        case .juzhi(let ref):
+            if juzhiDetailTask != nil, juzhiDetail?.id != ref.dramaId { return "正在获取播放源…" }
+            if juzhiDetailError != nil, juzhiDetail?.id != ref.dramaId { return "暂时无法获取其他播放源" }
+            return nil
+        default:
+            return nil
+        }
     }
 
     private var directQualitiesAreFresh: Bool {
@@ -246,21 +326,77 @@ struct PlayerView: View {
         }
     }
 
+    private func loadJuzhiRoutes(for ref: JuzhiEpisodeRef, force: Bool) {
+        guard visible else { return }
+        if !force, juzhiDetailDramaId == ref.dramaId, juzhiDetail != nil { return }
+        if !force, juzhiDetailDramaId == ref.dramaId, juzhiDetailTask != nil { return }
+        juzhiDetailTask?.cancel()
+        juzhiDetailDramaId = ref.dramaId
+        juzhiDetailError = nil
+        let targetDramaId = ref.dramaId
+        juzhiDetailTask = Task { @MainActor in
+            let result: Result<JuzhiVideoDetail, Error>
+            do { result = .success(try await JuzhiClient.shared.fetchDetail(id: targetDramaId)) }
+            catch { result = .failure(error) }
+            guard visible, !Task.isCancelled, juzhiRef?.dramaId == targetDramaId else { return }
+            juzhiDetailTask = nil
+            switch result {
+            case .success(let detail):
+                juzhiDetail = detail
+                juzhiDetailError = nil
+                if let currentJuzhi = juzhiRef {
+                    syncActiveJuzhiRouteMetadata(using: detail, currentRef: currentJuzhi)
+                }
+            case .failure(let error):
+                juzhiDetailError = error.userMessage
+            }
+        }
+    }
+
+    /// 详情到达后，对齐当前在播线路的选中标识；若从旧记录进入仅有单集，顺便补全整条线路的选集列表。
+    private func syncActiveJuzhiRouteMetadata(using detail: JuzhiVideoDetail, currentRef: JuzhiEpisodeRef) {
+        let matchedRoute = detail.route(matchingSource: currentRef.source, sourceName: selectedQuality.isEmpty ? currentRef.sourceCn : selectedQuality)
+            ?? detail.route(matchingSource: "", sourceName: selectedQuality)
+        guard let route = matchedRoute else { return }
+        if selectedQuality.isEmpty || selectedQuality == route.source {
+            selectedQuality = route.sourceName
+        }
+        selectedQualityID = Self.juzhiChoiceID(for: route)
+        if playlist.count <= 1, let matchedEpisode = route.episode(matching: currentRef) {
+            let cover = detail.coverUrl.isEmpty ? currentRef.coverUrl : detail.coverUrl
+            let fullPlaylist = route.playbackSources(
+                dramaId: detail.id,
+                dramaName: detail.name.isEmpty ? currentRef.dramaName : detail.name,
+                coverUrl: cover
+            )
+            let alignedSource = PlaybackSource.juzhi(route.episodeRef(
+                for: matchedEpisode,
+                dramaId: detail.id,
+                dramaName: detail.name.isEmpty ? currentRef.dramaName : detail.name,
+                coverUrl: cover
+            ))
+            if fullPlaylist.contains(alignedSource) {
+                playlist = fullPlaylist
+            }
+        }
+    }
+
     private func load(_ source: PlaybackSource) async {
         guard visible, !Task.isCancelled, current == source else { return }
         let request = UUID()
         requestID = request
         let session = appState.sessionID
+        var activeSource = source
         resetDirectQualities()
-        loading = true; error = ""; animeQualities = []; animeHeaders = [:]; selectedQuality = ""
-        defer { if isCurrentRequest(request, source: source, session: session) { loading = false } }
+        loading = true; error = ""; animeQualities = []; animeHeaders = [:]; selectedQuality = ""; selectedQualityID = ""
+        defer { if isCurrentRequest(request, source: activeSource, session: session) { loading = false } }
         let resume = tracksHistory ? RecentStore.shared.position(for: source) : nil
         if tracksHistory { recordWhenPresented(source) }
         lastSavedAt = Date()
         do {
             switch source {
             case .direct(let title, let url):
-                guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
+                guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 #if DEBUG
                 let use115Headers = ProcessInfo.processInfo.environment["HPLAYER_UI_TEST_115_HEADERS"] == "1"
                 let testCookie = ProcessInfo.processInfo.environment["HPLAYER_UI_TEST_115_COOKIE"] ?? ""
@@ -268,50 +404,87 @@ struct PlayerView: View {
                 let use115Headers = false
                 let testCookie = ""
                 #endif
-                await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(url, direct115: use115Headers, directCookie: testCookie, startTime: resume,
                                   title: title, deferAutoPlay: hold)
                 }
             case .online(let title, let url, let headers, let qualities, let currentQuality):
                 selectedQuality = !currentQuality.isEmpty ? currentQuality : (qualities.first?.title ?? "1080P 高清")
-                guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
-                await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
+                await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(url, customHeaders: headers, startTime: resume, title: title, deferAutoPlay: hold)
                 }
             case .anime(let ref):
                 // 详情页记住最后看的一集：在播放器里切集、连播也算数
                 ref.rememberAsLastWatched()
                 let resolved = try await AnimePlaybackResolver.shared.resolve(episode: ref)
-                guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
+                guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 animeQualities = resolved.qualities
                 animeHeaders = resolved.headers
                 selectedQuality = resolved.qualityTitle
-                await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
                                   title: ref.episodeTitle, deferAutoPlay: hold)
                 }
             case .juzhi(let ref):
                 ref.rememberAsLastWatched()
+                let initialRouteName = ref.sourceCn.isEmpty ? ref.source : ref.sourceCn
+                selectedQuality = initialRouteName
+                selectedQualityID = Self.juzhiChoiceID(source: ref.source, sourceName: initialRouteName)
+                loadJuzhiRoutes(for: ref, force: false)
                 let resolved = try await JuzhiClient.shared.resolvePlayback(for: ref)
-                guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
+                guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 selectedQuality = resolved.routeName
-                await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                selectedQualityID = Self.juzhiChoiceID(source: resolved.source, sourceName: resolved.routeName)
+                // 若主线路不可播并自动回退到了其他可用线路，同步更新当前集与选集列表，确保后续切集和菜单状态一致。
+                if resolved.source != ref.source {
+                    JuzhiEpisodeRef.rememberRoute(dramaId: ref.dramaId, source: resolved.source, sourceName: resolved.routeName)
+                    let resolvedDetail: JuzhiVideoDetail?
+                    if let cached = juzhiDetail, cached.id == ref.dramaId {
+                        resolvedDetail = cached
+                    } else {
+                        resolvedDetail = try? await JuzhiClient.shared.fetchDetail(id: ref.dramaId)
+                        if let resolvedDetail, isCurrentRequest(request, source: activeSource, session: session) {
+                            juzhiDetail = resolvedDetail
+                            juzhiDetailDramaId = ref.dramaId
+                        }
+                    }
+                    guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
+                    if let resolvedDetail,
+                       let fallbackRoute = resolvedDetail.route(matchingSource: resolved.source, sourceName: resolved.routeName),
+                       let fallbackEpisode = fallbackRoute.episode(matching: ref) {
+                        let cover = resolvedDetail.coverUrl.isEmpty ? ref.coverUrl : resolvedDetail.coverUrl
+                        let dramaName = resolvedDetail.name.isEmpty ? ref.dramaName : resolvedDetail.name
+                        let updatedRef = fallbackRoute.episodeRef(for: fallbackEpisode, dramaId: resolvedDetail.id, dramaName: dramaName, coverUrl: cover)
+                        let updatedSource = PlaybackSource.juzhi(updatedRef)
+                        let updatedPlaylist = fallbackRoute.playbackSources(dramaId: resolvedDetail.id, dramaName: dramaName, coverUrl: cover)
+                        activeSource = updatedSource
+                        current = updatedSource
+                        if updatedPlaylist.contains(updatedSource) {
+                            playlist = updatedPlaylist
+                        }
+                        selectedQuality = fallbackRoute.sourceName
+                        selectedQualityID = Self.juzhiChoiceID(for: fallbackRoute)
+                        if tracksHistory { recordWhenPresented(updatedSource) }
+                    }
+                }
+                await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
-                                  title: ref.episodeTitle, deferAutoPlay: hold)
+                                  title: activeSource.title, deferAutoPlay: hold)
                 }
             case .jable(let ref):
                 ref.rememberAsLastWatched()
                 let jablePlayback = try await JableClient.shared.resolvePlayback(videoId: ref.videoId)
-                guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
-                await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
+                await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(jablePlayback.url, customHeaders: jablePlayback.headers, startTime: resume,
                                   title: ref.title, subtitleIdentifier: ref.videoId, isAdultVideo: true, deferAutoPlay: hold)
                 }
             case .missav(let ref):
                 ref.rememberAsLastWatched()
                 let missavPlayback = try await MissAVClient.shared.resolvePlayback(videoId: ref.videoId)
-                guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
-                await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
+                await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(missavPlayback.url, customHeaders: missavPlayback.headers, startTime: resume,
                                   title: ref.title, subtitleIdentifier: ref.videoId, isAdultVideo: true, deferAutoPlay: hold)
                 }
@@ -321,7 +494,7 @@ struct PlayerView: View {
                 do {
                     let resolved = try await client.originalStream(pickCode: pickCode)
                     PlayerWindowController.shared.note("拿到原画地址")
-                    guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
+                    guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                     let streamID = "p115:\(pickCode)"
                     let refresher = Self.originalRefresher(client, pickCode: pickCode)
                     let streamRefresher = Self.originalStreamRefresher(client, pickCode: pickCode)
@@ -334,7 +507,7 @@ struct PlayerView: View {
                         renew: refresher,
                         renewStream: streamRefresher
                     )
-                    await openAndReleaseWhenRevealed(request, source: source, session: session) { hold in
+                    await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                         playback.open(resolved.url, direct115: true, directCookie: resolved.cookie,
                                       customHeaders: resolved.headers, startTime: resume,
                                       refreshURL: refresher, refreshStream: streamRefresher,
@@ -343,13 +516,13 @@ struct PlayerView: View {
                     }
                     // 转码列表由首次播放事件延迟 4 秒或用户主动打开画质菜单触发。
                 } catch {
-                    guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return }
+                    guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                     loadDirectQualities()
                     throw APIError.server("原画无法打开：\(error.userMessage)。请重试或手动选择其他画质")
                 }
             }
         } catch {
-            if isCurrentRequest(request, source: source, session: session), !Task.isCancelled {
+            if isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled {
                 self.error = error.userMessage
             }
         }
@@ -433,6 +606,97 @@ struct PlayerView: View {
 
     private func switchQuality(_ id: String, source: PlaybackSource) async -> UUID? {
         guard visible, !Task.isCancelled, current == source else { return nil }
+
+        // 橘汁播放源切换：在画质菜单中直接选择其他播放源，解析后原地保留播放进度无缝切换，并同步更新选集队列与记忆线路。
+        // JuzhiEpisodeRef.id 只含 dramaId 与 episode，更新 current 的 source/path 不会触发 .task(id: current.id) 重复加载。
+        if case .juzhi(let ref) = source {
+            guard let detail = juzhiDetail, detail.id == ref.dramaId else { return nil }
+            let matched = detail.routesMatching(episode: ref)
+            guard let target = matched.first(where: { Self.juzhiChoiceID(for: $0.route) == id }) else { return nil }
+            let targetChoiceID = Self.juzhiChoiceID(for: target.route)
+            if targetChoiceID == selectedQualityID, !loading, error.isEmpty, playback.error.isEmpty, playback.canRetryInPlace {
+                return nil
+            }
+
+            let request = UUID()
+            requestID = request
+            let session = appState.sessionID
+            let preservePosition = playback.canRetryInPlace
+            let savedPosition = preservePosition || !tracksHistory ? nil : RecentStore.shared.position(for: source)
+            let previousQuality = selectedQuality
+            let previousQualityID = selectedQualityID
+            var activeSource = source
+
+            loading = true
+            error = ""
+            defer {
+                if isCurrentRequest(request, source: activeSource, session: session) {
+                    loading = false
+                }
+            }
+
+            do {
+                let resolved = try await JuzhiClient.shared.resolveStream(
+                    source: target.episode.source,
+                    sourceName: target.route.sourceName,
+                    path: target.episode.path
+                )
+                guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return nil }
+
+                let cover = detail.coverUrl.isEmpty ? ref.coverUrl : detail.coverUrl
+                let dramaName = detail.name.isEmpty ? ref.dramaName : detail.name
+                let updatedRef = target.route.episodeRef(
+                    for: target.episode,
+                    dramaId: detail.id,
+                    dramaName: dramaName,
+                    coverUrl: cover
+                )
+                let updatedSource = PlaybackSource.juzhi(updatedRef)
+                let updatedPlaylist = target.route.playbackSources(
+                    dramaId: detail.id,
+                    dramaName: dramaName,
+                    coverUrl: cover
+                )
+
+                activeSource = updatedSource
+                current = updatedSource
+                if updatedPlaylist.contains(updatedSource) {
+                    playlist = updatedPlaylist
+                }
+                selectedQuality = target.route.sourceName
+                selectedQualityID = targetChoiceID
+
+                updatedRef.rememberAsLastWatched()
+                if tracksHistory {
+                    RecentStore.shared.record(updatedSource)
+                    RecentPlaylistStore.shared.remember(
+                        playlist,
+                        current: updatedSource,
+                        keep: Set(RecentStore.shared.items.map(RecentStore.key(of:)))
+                    )
+                }
+
+                playback.open(
+                    resolved.url,
+                    customHeaders: resolved.headers,
+                    preservingPosition: preservePosition,
+                    startTime: savedPosition,
+                    title: updatedRef.episodeTitle
+                )
+                return request
+            } catch {
+                if isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled {
+                    selectedQuality = previousQuality
+                    selectedQualityID = previousQualityID
+                    if playback.canRetryInPlace && playback.error.isEmpty {
+                        playback.notice = "切换「\(target.route.sourceName)」失败：\(error.userMessage)"
+                    } else {
+                        self.error = error.userMessage
+                    }
+                }
+                return nil
+            }
+        }
 
         // 动漫画质切换：档位是这一集解析出来的，直接换地址重开，不用再解析一次。
         // current 不动，所以不会触发 .task(id:) 再加载一遍。

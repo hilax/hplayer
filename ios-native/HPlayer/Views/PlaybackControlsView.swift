@@ -12,6 +12,8 @@ struct PlaybackListItem: Identifiable, Hashable {
 struct PlaybackChoice: Identifiable, Hashable {
     let id: String
     let title: String
+    /// 可选右侧副标题：nil 时沿用 115 的「原画/转码」规则；空串表示不显示副标题。
+    var detail: String? = nil
 }
 
 /// 手势调节时显示的提示内容
@@ -225,7 +227,10 @@ struct PlaybackControlsView: View {
     var selectedID = ""
     var qualities: [PlaybackChoice] = []
     var selectedQuality = ""
+    var selectedQualityID = ""
     var qualityStatus: String?
+    var qualityMenuTitle = "画质"
+    var portraitQualityMenuTitle = "清晰度"
     /// 边下边播时的网络状态，例如「12 个节点 · 1.2 MB/s」
     var networkStatus = ""
     /// 边下边播时节点的总下载速度（字节 / 秒）：横屏右上角的网速用它；nil 时用内核报告的下载速度
@@ -957,12 +962,12 @@ struct PlaybackControlsView: View {
 
     private func qualityPopover(maxHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            popoverHeader("画质")
+            popoverHeader(qualityMenuTitle)
             if qualities.isEmpty {
                 popoverRow(title: "原画", detail: originalQualityDetail, selected: true) { closePopover() }
                 popoverNote("这个视频只有原画，没有别的清晰度可选。")
             } else {
-                HuggingScroll(maxHeight: maxHeight - 40) {
+                HuggingScroll(maxHeight: max(88, maxHeight - 40)) {
                     VStack(spacing: 0) {
                         ForEach(qualities) { quality in
                             popoverRow(title: quality.title, detail: qualityDetail(quality),
@@ -980,7 +985,10 @@ struct PlaybackControlsView: View {
     }
 
     private func isSelectedQuality(_ quality: PlaybackChoice) -> Bool {
-        quality.title == selectedQuality || (selectedQuality.isEmpty && quality.id == qualities.first?.id)
+        if !selectedQualityID.isEmpty {
+            return quality.id == selectedQualityID
+        }
+        return quality.title == selectedQuality || (selectedQuality.isEmpty && quality.id == qualities.first?.id)
     }
 
     /// 原画写出正在播放的分辨率和 HDR；没拿到时写「不转码」
@@ -993,7 +1001,10 @@ struct PlaybackControlsView: View {
     }
 
     private func qualityDetail(_ quality: PlaybackChoice) -> String {
-        quality.title == "原画" ? originalQualityDetail : "转码"
+        if let detail = quality.detail {
+            return detail
+        }
+        return quality.title == "原画" ? originalQualityDetail : "转码"
     }
 
     // MARK: 弹出层 · 倍速
@@ -1701,6 +1712,7 @@ struct PlaybackControlsView: View {
                     selectedID: selectedID,
                     qualities: qualities,
                     selectedQuality: selectedQuality,
+                    selectedQualityID: selectedQualityID,
                     hasPrevious: previousID != nil,
                     hasNext: nextID != nil,
                     onPrevious: { move(-1) },
@@ -2166,7 +2178,7 @@ struct PlaybackControlsView: View {
 
     private static func quickMenuWidth(_ menu: QuickMenu) -> CGFloat {
         switch menu {
-        case .quality: return 224
+        case .quality: return 236
         case .speed: return 200
         case .tracks: return 276
         case .aspect: return 266
@@ -2232,7 +2244,7 @@ struct PlaybackControlsView: View {
     }
 
     private func qualityMenu(width: CGFloat, maxHeight: CGFloat) -> some View {
-        quickMenuBody("清晰度", width: width, maxHeight: maxHeight) {
+        quickMenuBody(portraitQualityMenuTitle, width: width, maxHeight: maxHeight) {
             if qualities.isEmpty {
                 menuRow("原画", selected: true, id: "playback.quality.original") {
                     closeQuickMenu()

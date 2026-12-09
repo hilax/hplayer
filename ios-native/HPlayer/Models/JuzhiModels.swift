@@ -289,11 +289,66 @@ struct JuzhiEpisode: Identifiable, Hashable, Codable, Sendable {
 
 /// 按 sourceCn 首次出现顺序分组的播放线路（复刻 APK OooO.OooOO0 LinkedHashMap 逻辑）
 struct JuzhiPlayRoute: Identifiable, Hashable, Codable, Sendable {
+    /// 橘汁优先默认选中的播放源名称
+    static let preferredDefaultSourceName = "自建4K-2"
+
     let source: String
     let sourceName: String
     let episodes: [JuzhiEpisode]
 
     var id: String { "\(sourceName)|\(source)" }
+
+    /// 是否为优先默认播放源（「自建4K-2」，兼容大小写及空白/连字符差异）
+    var isPreferredDefault: Bool {
+        Self.isPreferredDefaultName(sourceName)
+    }
+
+    static func isPreferredDefaultName(_ name: String) -> Bool {
+        let normalized = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "－", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .uppercased()
+        return normalized == preferredDefaultSourceName
+    }
+
+    /// 在当前播放源下查找与指定分集引用对应的那一集（优先精确匹配集号，再按集名或单集回退）
+    func episode(matching ref: JuzhiEpisodeRef) -> JuzhiEpisode? {
+        if ref.episode > 0, let exact = episodes.first(where: { $0.episode == ref.episode }) {
+            return exact
+        }
+        let targetName = ref.episodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !targetName.isEmpty,
+           let byName = episodes.first(where: {
+               $0.displayName == targetName || $0.shortLabel == targetName
+           }) {
+            return byName
+        }
+        if ref.episode <= 1, episodes.count == 1 {
+            return episodes.first
+        }
+        return nil
+    }
+
+    func episodeRef(for episode: JuzhiEpisode, dramaId: Int, dramaName: String, coverUrl: String) -> JuzhiEpisodeRef {
+        JuzhiEpisodeRef(
+            dramaId: dramaId,
+            dramaName: dramaName,
+            source: episode.source,
+            sourceCn: sourceName.isEmpty ? episode.sourceCn : sourceName,
+            episode: episode.episode,
+            episodeName: episode.displayName,
+            path: episode.path,
+            coverUrl: coverUrl
+        )
+    }
+
+    func playbackSources(dramaId: Int, dramaName: String, coverUrl: String) -> [PlaybackSource] {
+        episodes.map { ep in
+            .juzhi(episodeRef(for: ep, dramaId: dramaId, dramaName: dramaName, coverUrl: coverUrl))
+        }
+    }
 
     static func group(_ videos: [JuzhiEpisode]) -> [JuzhiPlayRoute] {
         var order: [String] = []
@@ -403,6 +458,53 @@ struct JuzhiVideoDetail: Identifiable, Hashable, Sendable {
     var cleanActor: String {
         let s = actor.trimmingCharacters(in: .whitespacesAndNewlines)
         return s == "未知" ? "" : s
+    }
+
+    /// 无历史线路记录时的默认播放源下标：有「自建4K-2」时优先选它，否则选第一条线路。
+    var defaultRouteIndex: Int {
+        if let preferred = routes.firstIndex(where: \.isPreferredDefault) {
+            return preferred
+        }
+        return 0
+    }
+
+    /// 结合上次观看线路决定应选中的播放源下标：
+    /// 命中有效历史线路则沿用，否则优先「自建4K-2」，再回退到第一条线路。
+    func resolvedRouteIndex(savedSource: String?, savedSourceName: String? = nil) -> Int {
+        if let savedSourceName, !savedSourceName.isEmpty,
+           let exact = routes.firstIndex(where: {
+               $0.sourceName == savedSourceName && (savedSource == nil || savedSource?.isEmpty == true || $0.source == savedSource)
+           }) {
+            return exact
+        }
+        if let savedSource, !savedSource.isEmpty,
+           let idx = routes.firstIndex(where: { $0.source == savedSource }) {
+            return idx
+        }
+        return defaultRouteIndex
+    }
+
+    /// 查找匹配指定 source / sourceName 的播放源
+    func route(matchingSource source: String, sourceName: String = "") -> JuzhiPlayRoute? {
+        if !sourceName.isEmpty,
+           let exact = routes.first(where: { $0.sourceName == sourceName && (source.isEmpty || $0.source == source) }) {
+            return exact
+        }
+        if !source.isEmpty, let bySource = routes.first(where: { $0.source == source }) {
+            return bySource
+        }
+        if !sourceName.isEmpty, let byName = routes.first(where: { $0.sourceName == sourceName }) {
+            return byName
+        }
+        return nil
+    }
+
+    /// 返回包含当前分集的可用播放源列表（保持线路原顺序），用于播放器画质菜单直接切换播放源。
+    func routesMatching(episode ref: JuzhiEpisodeRef) -> [(route: JuzhiPlayRoute, episode: JuzhiEpisode)] {
+        routes.compactMap { route in
+            guard let ep = route.episode(matching: ref), !ep.path.isEmpty else { return nil }
+            return (route, ep)
+        }
     }
 }
 
@@ -526,8 +628,15 @@ struct JuzhiEpisodeRef: Codable, Hashable, Sendable {
 
     func rememberAsLastWatched() {
         UserDefaults.standard.set(episode, forKey: Self.lastEpisodeKey(dramaId))
+        Self.rememberRoute(dramaId: dramaId, source: source, sourceName: sourceCn)
+    }
+
+    static func rememberRoute(dramaId: Int, source: String, sourceName: String = "") {
         if !source.isEmpty {
-            UserDefaults.standard.set(source, forKey: Self.lastSourceKey(dramaId))
+            UserDefaults.standard.set(source, forKey: lastSourceKey(dramaId))
+        }
+        if !sourceName.isEmpty {
+            UserDefaults.standard.set(sourceName, forKey: lastSourceNameKey(dramaId))
         }
     }
 
@@ -541,8 +650,13 @@ struct JuzhiEpisodeRef: Codable, Hashable, Sendable {
         UserDefaults.standard.string(forKey: lastSourceKey(dramaId))
     }
 
+    static func lastWatchedSourceName(for dramaId: Int) -> String? {
+        UserDefaults.standard.string(forKey: lastSourceNameKey(dramaId))
+    }
+
     private static func lastEpisodeKey(_ dramaId: Int) -> String { "juzhi.last_ep.\(dramaId)" }
     private static func lastSourceKey(_ dramaId: Int) -> String { "juzhi.last_src.\(dramaId)" }
+    private static func lastSourceNameKey(_ dramaId: Int) -> String { "juzhi.last_src_name.\(dramaId)" }
 }
 
 // MARK: - 文本清理工具

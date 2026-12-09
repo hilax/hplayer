@@ -695,4 +695,220 @@ final class JuzhiTests: XCTestCase {
         store.configure(ref)
         XCTAssertFalse(store.canSend)
     }
+
+    // MARK: - 默认播放源「自建4K-2」与播放器画质内切源
+
+    func testPreferredDefaultRouteSelectsSelfBuilt4K2AndRespectsSavedSource() {
+        XCTAssertTrue(JuzhiPlayRoute.isPreferredDefaultName("自建4K-2"))
+        XCTAssertTrue(JuzhiPlayRoute.isPreferredDefaultName(" 自建 4k-2 "))
+        XCTAssertTrue(JuzhiPlayRoute.isPreferredDefaultName("自建4K－2"))
+        XCTAssertFalse(JuzhiPlayRoute.isPreferredDefaultName("自建4K"))
+        XCTAssertFalse(JuzhiPlayRoute.isPreferredDefaultName("自建4K-1"))
+        XCTAssertFalse(JuzhiPlayRoute.isPreferredDefaultName("自建4K-20"))
+        XCTAssertFalse(JuzhiPlayRoute.isPreferredDefaultName("自建蓝光"))
+
+        let withPreferred = JuzhiVideoDetail(
+            id: 786071, name: "多喜一家人", coverUrl: "", remark: "", area: "内地", year: 2026,
+            stars: 8.4, starsCount: 0, director: "", actor: "", brief: "", intro: "", tag: "",
+            isEnd: true, isVip: false, cateType1: 21, cateType2: 0, vodPubdate: "",
+            routes: [
+                JuzhiPlayRoute(source: "pylg", sourceName: "自建蓝光", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 1, season: 1, title: "1", titleOld: "", source: "pylg", sourceCn: "自建蓝光", path: "pylg-1", isVip: false),
+                ]),
+                JuzhiPlayRoute(source: "tocyyds", sourceName: "自建4K-2", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 1, season: 1, title: "1", titleOld: "", source: "tocyyds", sourceCn: "自建4K-2", path: "toc-1", isVip: false),
+                ]),
+                JuzhiPlayRoute(source: "newxfyun", sourceName: "自建4K", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 1, season: 1, title: "1", titleOld: "", source: "newxfyun", sourceCn: "自建4K", path: "xf-1", isVip: false),
+                ]),
+            ]
+        )
+
+        XCTAssertEqual(withPreferred.defaultRouteIndex, 1, "存在「自建4K-2」时默认播放源应选中它")
+        XCTAssertEqual(withPreferred.resolvedRouteIndex(savedSource: nil), 1)
+        XCTAssertEqual(withPreferred.resolvedRouteIndex(savedSource: "pylg", savedSourceName: "自建蓝光"), 0, "已有历史选择应保留用户切换的播放源")
+        XCTAssertEqual(withPreferred.resolvedRouteIndex(savedSource: "offline_src", savedSourceName: "已下线"), 1, "历史播放源失效时回退到「自建4K-2」")
+
+        let withoutPreferred = JuzhiVideoDetail(
+            id: 283037, name: "唐朝诡事录之长安", coverUrl: "", remark: "", area: "内地", year: 2025,
+            stars: 8.6, starsCount: 0, director: "", actor: "", brief: "", intro: "", tag: "",
+            isEnd: true, isVip: false, cateType1: 21, cateType2: 0, vodPubdate: "",
+            routes: [
+                JuzhiPlayRoute(source: "zijianm3u8", sourceName: "VIP4K", episodes: [
+                    JuzhiEpisode(dramaId: 283037, episode: 1, season: 1, title: "1", titleOld: "", source: "zijianm3u8", sourceCn: "VIP4K", path: "vip-1", isVip: false),
+                ]),
+                JuzhiPlayRoute(source: "PAN1", sourceName: "NS蓝光-1", episodes: [
+                    JuzhiEpisode(dramaId: 283037, episode: 1, season: 1, title: "1", titleOld: "", source: "PAN1", sourceCn: "NS蓝光-1", path: "pan-1", isVip: false),
+                ]),
+            ]
+        )
+        XCTAssertEqual(withoutPreferred.defaultRouteIndex, 0, "无「自建4K-2」时默认选中第一条播放源")
+        XCTAssertEqual(withoutPreferred.resolvedRouteIndex(savedSource: nil), 0)
+
+        let testDramaId = 998_786
+        let epKey = "juzhi.last_ep.\(testDramaId)"
+        let srcKey = "juzhi.last_src.\(testDramaId)"
+        let nameKey = "juzhi.last_src_name.\(testDramaId)"
+        defer {
+            UserDefaults.standard.removeObject(forKey: epKey)
+            UserDefaults.standard.removeObject(forKey: srcKey)
+            UserDefaults.standard.removeObject(forKey: nameKey)
+        }
+        JuzhiEpisodeRef.rememberRoute(dramaId: testDramaId, source: "tocyyds", sourceName: "自建4K-2")
+        XCTAssertEqual(JuzhiEpisodeRef.lastWatchedSource(for: testDramaId), "tocyyds")
+        XCTAssertEqual(JuzhiEpisodeRef.lastWatchedSourceName(for: testDramaId), "自建4K-2")
+    }
+
+    func testJuzhiQualityChoicesFilterCurrentEpisodeAndShowLiveResolution() {
+        let detail = JuzhiVideoDetail(
+            id: 786071, name: "多喜一家人", coverUrl: "https://img.example/cover.jpg", remark: "34集全", area: "内地", year: 2026,
+            stars: 8.4, starsCount: 0, director: "", actor: "", brief: "", intro: "", tag: "",
+            isEnd: true, isVip: false, cateType1: 21, cateType2: 0, vodPubdate: "",
+            routes: [
+                JuzhiPlayRoute(source: "pylg", sourceName: "自建蓝光", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 1, season: 1, title: "1", titleOld: "", source: "pylg", sourceCn: "自建蓝光", path: "pylg-1", isVip: false),
+                    JuzhiEpisode(dramaId: 786071, episode: 34, season: 1, title: "34", titleOld: "", source: "pylg", sourceCn: "自建蓝光", path: "pylg-34", isVip: false),
+                ]),
+                JuzhiPlayRoute(source: "tocyyds", sourceName: "自建4K-2", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 1, season: 1, title: "1", titleOld: "", source: "tocyyds", sourceCn: "自建4K-2", path: "toc-1", isVip: false),
+                    JuzhiEpisode(dramaId: 786071, episode: 34, season: 1, title: "34", titleOld: "", source: "tocyyds", sourceCn: "自建4K-2", path: "toc-34", isVip: false),
+                ]),
+                JuzhiPlayRoute(source: "PAN2", sourceName: "NS蓝光-2", episodes: [
+                    JuzhiEpisode(dramaId: 786071, episode: 1, season: 1, title: "1", titleOld: "", source: "PAN2", sourceCn: "NS蓝光-2", path: "pan2-1", isVip: false),
+                ]),
+            ]
+        )
+
+        let ep1Ref = JuzhiEpisodeRef(
+            dramaId: 786071, dramaName: "多喜一家人",
+            source: "tocyyds", sourceCn: "自建4K-2",
+            episode: 1, episodeName: "第1集", path: "toc-1"
+        )
+        let activeID = PlayerView.juzhiChoiceID(source: "tocyyds", sourceName: "自建4K-2")
+        let ep1Choices = PlayerView.juzhiQualityChoices(
+            for: ep1Ref,
+            detail: detail,
+            selectedQuality: "自建4K-2",
+            selectedQualityID: activeID,
+            liveResolution: "4K · HDR"
+        )
+        XCTAssertEqual(ep1Choices.map(\.title), ["自建蓝光", "自建4K-2", "NS蓝光-2"])
+        XCTAssertEqual(ep1Choices[0].detail, "")
+        XCTAssertEqual(ep1Choices[1].detail, "4K · HDR")
+        XCTAssertEqual(ep1Choices[2].detail, "")
+
+        // 第 34 集：NS蓝光-2 仅 1 集，不应混入可选播放源列表
+        let ep34Ref = JuzhiEpisodeRef(
+            dramaId: 786071, dramaName: "多喜一家人",
+            source: "tocyyds", sourceCn: "自建4K-2",
+            episode: 34, episodeName: "第34集", path: "toc-34"
+        )
+        let ep34Choices = PlayerView.juzhiQualityChoices(
+            for: ep34Ref,
+            detail: detail,
+            selectedQuality: "自建4K-2",
+            selectedQualityID: activeID,
+            liveResolution: "4K"
+        )
+        XCTAssertEqual(ep34Choices.map(\.title), ["自建蓝光", "自建4K-2"])
+
+        // 详情尚未到达时至少保留当前播放源，避免退回「只有原画」空态
+        let fallbackChoices = PlayerView.juzhiQualityChoices(
+            for: ep1Ref,
+            detail: nil,
+            selectedQuality: "自建4K-2",
+            selectedQualityID: activeID,
+            liveResolution: "4K"
+        )
+        XCTAssertEqual(fallbackChoices.map(\.title), ["自建4K-2"])
+        XCTAssertEqual(fallbackChoices.first?.detail, "4K")
+    }
+
+    func testClientFallbackPrioritizesSelfBuilt4K2() async throws {
+        let pub = JuzhiCrypto.firstLevelPublicKey
+        let step = pub.count / 4
+        let i1 = pub.index(pub.startIndex, offsetBy: step)
+        let i2 = pub.index(i1, offsetBy: step)
+        let i3 = pub.index(i2, offsetBy: step)
+
+        var usableCalls = 0
+        let lock = NSLock()
+
+        func apiResult(code: Int64, data: Data = Data()) -> Data {
+            var w = JuzhiProtoWriter()
+            w.writeInt64(field: 1, value: code)
+            if !data.isEmpty { w.writeBytes(field: 3, value: data) }
+            return w.data
+        }
+
+        RoutedURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/v5/find/app/zone" {
+                var rsa = JuzhiProtoWriter()
+                rsa.writeString(field: 1, value: "FAKE")
+                rsa.writeString(field: 2, value: String(pub[..<i1]))
+                rsa.writeString(field: 3, value: String(pub[i1..<i2]))
+                rsa.writeString(field: 4, value: String(pub[i2..<i3]))
+                rsa.writeString(field: 5, value: String(pub[i3...]))
+                return RoutedURLProtocol.Reply(body: apiResult(code: 200, data: rsa.data))
+            }
+            if path == "/api/proto/v5/drama/getDetail" {
+                var ep1 = JuzhiProtoWriter()
+                ep1.writeString(field: 2, value: "1")
+                ep1.writeString(field: 4, value: "SH4K-bad")
+                ep1.writeString(field: 9, value: "SH4K")
+                ep1.writeString(field: 10, value: "VIP4K")
+                ep1.writeInt64(field: 13, value: 1)
+
+                var ep2 = JuzhiProtoWriter()
+                ep2.writeString(field: 2, value: "1")
+                ep2.writeString(field: 4, value: "PAN1-ok")
+                ep2.writeString(field: 9, value: "PAN1")
+                ep2.writeString(field: 10, value: "NS蓝光-1")
+                ep2.writeInt64(field: 13, value: 1)
+
+                var ep3 = JuzhiProtoWriter()
+                ep3.writeString(field: 2, value: "1")
+                ep3.writeString(field: 4, value: "TOC-4k2")
+                ep3.writeString(field: 9, value: "tocyyds")
+                ep3.writeString(field: 10, value: "自建4K-2")
+                ep3.writeInt64(field: 13, value: 1)
+
+                var d = JuzhiProtoWriter()
+                d.writeInt64(field: 4, value: 786071)
+                d.writeString(field: 9, value: "多喜一家人")
+                d.writeBytes(field: 29, value: ep1.data)
+                d.writeBytes(field: 29, value: ep2.data)
+                d.writeBytes(field: 29, value: ep3.data)
+                return RoutedURLProtocol.Reply(body: apiResult(code: 200, data: d.data))
+            }
+            if path == "/api/proto/v5/videoUsableUrl" {
+                lock.lock(); usableCalls += 1; let call = usableCalls; lock.unlock()
+                var p = JuzhiProtoWriter()
+                if call == 1 {
+                    p.writeString(field: 1, value: "SH4K-bad")
+                } else {
+                    p.writeString(field: 1, value: "https://cdn.local/4k2.m3u8")
+                }
+                return RoutedURLProtocol.Reply(body: apiResult(code: 200, data: p.data))
+            }
+            return RoutedURLProtocol.Reply(status: 404)
+        }
+
+        let client = JuzhiClient(
+            session: RoutedURLProtocol.session(),
+            baseURL: "http://mock-juzhi.local",
+            bootstrapURLs: [],
+            deviceId: "0123456789abcdef"
+        )
+        let ref = JuzhiEpisodeRef(
+            dramaId: 786071, dramaName: "多喜一家人",
+            source: "SH4K", sourceCn: "VIP4K",
+            episode: 1, episodeName: "第1集", path: "SH4K-bad"
+        )
+        let stream = try await client.resolvePlayback(for: ref)
+        XCTAssertEqual(stream.source, "tocyyds", "主线路失败回退时应优先尝试「自建4K-2」")
+        XCTAssertEqual(stream.routeName, "自建4K-2")
+        XCTAssertEqual(stream.url.absoluteString, "https://cdn.local/4k2.m3u8")
+    }
 }

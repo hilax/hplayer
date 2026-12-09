@@ -450,6 +450,7 @@ struct CastRemoteOverlayView: View {
     let selectedID: String
     let qualities: [PlaybackChoice]
     let selectedQuality: String
+    var selectedQualityID: String = ""
     let hasPrevious: Bool
     let hasNext: Bool
     let onPrevious: () -> Void
@@ -874,10 +875,12 @@ struct CastRemoteOverlayView: View {
                             }
                         } else {
                             ForEach(qualities) { choice in
-                                let active = choice.title == selectedQuality
+                                let active = !selectedQualityID.isEmpty
+                                    ? choice.id == selectedQualityID
+                                    : choice.title == selectedQuality
                                 Button {
                                     subpanel = nil
-                                    onSelectQuality(choice.id)
+                                    if !active { onSelectQuality(choice.id) }
                                 } label: {
                                     HStack {
                                         Text(choice.title)

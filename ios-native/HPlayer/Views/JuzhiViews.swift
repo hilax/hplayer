@@ -1181,13 +1181,10 @@ struct JuzhiDetailView: View {
         _related = State(initialValue: cachedRelated)
         _isLoading = State(initialValue: cached == nil)
         if let cached {
-            let routeIdx: Int = {
-                if let savedSource = JuzhiEpisodeRef.lastWatchedSource(for: cached.id),
-                   let idx = cached.routes.firstIndex(where: { $0.source == savedSource }) {
-                    return idx
-                }
-                return 0
-            }()
+            let routeIdx = cached.resolvedRouteIndex(
+                savedSource: JuzhiEpisodeRef.lastWatchedSource(for: cached.id),
+                savedSourceName: JuzhiEpisodeRef.lastWatchedSourceName(for: cached.id)
+            )
             _selectedRouteIndex = State(initialValue: routeIdx)
             let active = cached.routes.indices.contains(routeIdx) ? cached.routes[routeIdx] : cached.routes.first
             if let savedEp = JuzhiEpisodeRef.lastWatchedEpisode(for: cached.id),
@@ -1357,17 +1354,18 @@ struct JuzhiDetailView: View {
     }
 
     private func restoreSelection(detail: JuzhiVideoDetail) {
-        if let savedSource = JuzhiEpisodeRef.lastWatchedSource(for: detail.id),
-           let idx = detail.routes.firstIndex(where: { $0.source == savedSource }) {
-            selectedRouteIndex = idx
-        } else if !detail.routes.indices.contains(selectedRouteIndex) {
-            selectedRouteIndex = 0
-        }
+        selectedRouteIndex = detail.resolvedRouteIndex(
+            savedSource: JuzhiEpisodeRef.lastWatchedSource(for: detail.id),
+            savedSourceName: JuzhiEpisodeRef.lastWatchedSourceName(for: detail.id)
+        )
         let currentRoute = activeRoute(in: detail)
         if let savedEp = JuzhiEpisodeRef.lastWatchedEpisode(for: detail.id),
            currentRoute?.episodes.contains(where: { $0.episode == savedEp }) == true {
             activeEpisodeNumber = savedEp
-        } else if activeEpisodeNumber == nil {
+        } else if let current = activeEpisodeNumber,
+                  currentRoute?.episodes.contains(where: { $0.episode == current }) == true {
+            // 保持当前选中的有效集数
+        } else {
             activeEpisodeNumber = currentRoute?.episodes.first?.episode
         }
     }
@@ -1385,28 +1383,8 @@ struct JuzhiDetailView: View {
         Haptics.tap()
         activeEpisodeNumber = episode.episode
         let cover = detail.coverUrl.isEmpty ? route.coverUrl : detail.coverUrl
-        let playlist = routeObj.episodes.map { ep in
-            PlaybackSource.juzhi(JuzhiEpisodeRef(
-                dramaId: detail.id,
-                dramaName: detail.name,
-                source: ep.source,
-                sourceCn: ep.sourceCn,
-                episode: ep.episode,
-                episodeName: ep.displayName,
-                path: ep.path,
-                coverUrl: cover
-            ))
-        }
-        let currentRef = JuzhiEpisodeRef(
-            dramaId: detail.id,
-            dramaName: detail.name,
-            source: episode.source,
-            sourceCn: episode.sourceCn,
-            episode: episode.episode,
-            episodeName: episode.displayName,
-            path: episode.path,
-            coverUrl: cover
-        )
+        let playlist = routeObj.playbackSources(dramaId: detail.id, dramaName: detail.name, coverUrl: cover)
+        let currentRef = routeObj.episodeRef(for: episode, dramaId: detail.id, dramaName: detail.name, coverUrl: cover)
         playingQueue = PlaybackQueue(source: .juzhi(currentRef), items: playlist)
     }
 
@@ -1790,24 +1768,38 @@ struct JuzhiDetailView: View {
                 },
                 topAccessory: {
                     if detail.routes.count > 1 {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(Array(detail.routes.enumerated()), id: \.element.id) { index, item in
-                                    SelectionPill(
-                                        title: "\(item.sourceName) · \(item.episodes.count) 集",
-                                        selected: index == selectedRouteIndex,
-                                        namespace: routeNamespace
-                                    ) {
-                                        Haptics.select()
-                                        withAnimation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion)) {
-                                            selectedRouteIndex = index
+                        ScrollViewReader { proxy in
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(detail.routes.enumerated()), id: \.element.id) { index, item in
+                                        SelectionPill(
+                                            title: "\(item.sourceName) · \(item.episodes.count) 集",
+                                            selected: index == selectedRouteIndex,
+                                            namespace: routeNamespace
+                                        ) {
+                                            Haptics.select()
+                                            withAnimation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion)) {
+                                                selectedRouteIndex = index
+                                            }
+                                            JuzhiEpisodeRef.rememberRoute(dramaId: detail.id, source: item.source, sourceName: item.sourceName)
+                                            if let current = activeEpisodeNumber,
+                                               !item.episodes.contains(where: { $0.episode == current }) {
+                                                activeEpisodeNumber = item.episodes.first?.episode
+                                            }
                                         }
-                                        UserDefaults.standard.set(item.source, forKey: "juzhi.last_src.\(detail.id)")
-                                        if let current = activeEpisodeNumber,
-                                           !item.episodes.contains(where: { $0.episode == current }) {
-                                            activeEpisodeNumber = item.episodes.first?.episode
-                                        }
+                                        .id(item.id)
                                     }
+                                }
+                            }
+                            .onAppear {
+                                if detail.routes.indices.contains(selectedRouteIndex) {
+                                    proxy.scrollTo(detail.routes[selectedRouteIndex].id, anchor: .center)
+                                }
+                            }
+                            .onChange(of: selectedRouteIndex) { newIndex in
+                                guard detail.routes.indices.contains(newIndex) else { return }
+                                withAnimation(Motion.resolved(Motion.snappy, reduceMotion: reduceMotion)) {
+                                    proxy.scrollTo(detail.routes[newIndex].id, anchor: .center)
                                 }
                             }
                         }

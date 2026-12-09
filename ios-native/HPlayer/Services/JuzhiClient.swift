@@ -342,21 +342,22 @@ actor JuzhiClient {
             }
         }
 
-        // 拉取详情并尝试同一集的其他线路
+        // 拉取详情并尝试同一集的其他线路（若存在「自建4K-2」则优先尝试，其余保持原有顺序）
         guard let detail = try? await fetchDetail(id: ref.dramaId) else {
             throw primaryError ?? JuzhiError.unplayable("无法获取该视频的可用播放线路")
         }
-        let candidates = detail.routes.compactMap { route -> JuzhiEpisode? in
-            route.episodes.first(where: { $0.episode == ref.episode })
-                ?? (ref.episode == 1 ? route.episodes.first : nil)
+        let orderedRoutes = detail.routes.filter(\.isPreferredDefault) + detail.routes.filter { !$0.isPreferredDefault }
+        let candidates = orderedRoutes.compactMap { route -> (routeName: String, episode: JuzhiEpisode)? in
+            guard let episode = route.episode(matching: ref) else { return nil }
+            return (route.sourceName, episode)
         }
         for candidate in candidates {
-            let token = "\(candidate.source)|\(candidate.path)"
-            guard !tried.contains(token), !candidate.path.isEmpty else { continue }
+            let token = "\(candidate.episode.source)|\(candidate.episode.path)"
+            guard !tried.contains(token), !candidate.episode.path.isEmpty else { continue }
             tried.insert(token)
-            if let stream = try? await resolveStream(source: candidate.source,
-                                                     sourceName: candidate.sourceCn,
-                                                     path: candidate.path) {
+            if let stream = try? await resolveStream(source: candidate.episode.source,
+                                                     sourceName: candidate.routeName,
+                                                     path: candidate.episode.path) {
                 return stream
             }
         }
