@@ -134,8 +134,8 @@ struct DirectoryView: View {
     var rootHeader: AnyView? = nil
     var onSearch: (() -> Void)? = nil
     private var isRoot: Bool { rootTitle != nil }
-    /// 导航开始时旧目录还在屏幕上，菜单跟随路径切换，不能等 onDisappear。
-    private let isCurrentDirectory: Bool
+    /// 根页自绘标题栏，进入子页时同步收起它的菜单。
+    private let showsRootMenu: Bool
     @Environment(\.displayScale) private var displayScale
 
     @EnvironmentObject private var appState: AppState
@@ -187,8 +187,8 @@ struct DirectoryView: View {
          initialFiles: [P115File]? = nil, initialSelection: Set<String>? = nil,
          initialSheet: DirectorySheet? = nil, initialInfo: Direct115FileInfo? = nil,
          rootTitle: String? = nil, rootHeader: AnyView? = nil, onSearch: (() -> Void)? = nil,
-         isCurrentDirectory: Bool = true) {
-        self.isCurrentDirectory = isCurrentDirectory
+         showsRootMenu: Bool = true) {
+        self.showsRootMenu = showsRootMenu
         self.rootTitle = rootTitle; self.rootHeader = rootHeader; self.onSearch = onSearch
         self.cid = cid; self.trail = trail; self.onJump = onJump
         self.onOpenDir = onOpenDir; self.onPlay = onPlay; self.onImported = onImported
@@ -512,7 +512,7 @@ struct DirectoryView: View {
             BarIconButton(icon: .search, label: "搜索网盘",
                           identifier: compact ? "cloud.search.compact" : "cloud.search", action: onSearch)
         }
-        if isCurrentDirectory {
+        if showsRootMenu {
             Menu {
                 menuContent
             } label: {
@@ -670,9 +670,9 @@ struct DirectoryView: View {
                     .fontWeight(.semibold)
             }
         }
-        // 菜单随当前目录的导航栏出现，等待 115 返回时只禁用需要目录数据的操作。
-        if !selecting && !isRoot && isCurrentDirectory {
-            ToolbarItem(placement: .primaryAction) {
+        // 相邻目录保留同一栏位，交给导航栏完成转场。提前移除父页按钮会让三个点先消失再淡入。
+        if !selecting && !isRoot {
+            ToolbarItem(id: "library.directory.more", placement: .primaryAction) {
                 moreMenu
             }
         }

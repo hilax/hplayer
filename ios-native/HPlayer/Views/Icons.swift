@@ -358,9 +358,9 @@ struct NavigationIcon: View {
     /// 无需等自定义 SwiftUI 容器的 overlay 出现才看见图标。
     static func menuImage(_ icon: AppIcon, scale: CGFloat) -> Image {
         guard let bitmap = NavigationIconCache.shared.bitmap(
-            name: icon.name, pointSize: 18, color: .black, scale: scale
+            name: icon.name, pointSize: 18, color: .black, scale: scale, template: true
         ) else { return Image(icon: icon) }
-        return Image(uiImage: bitmap.withRenderingMode(.alwaysTemplate))
+        return Image(uiImage: bitmap)
     }
 
     var body: some View {
@@ -403,9 +403,10 @@ private final class NavigationIconCache: @unchecked Sendable {
     private let lock = NSLock()
     private var bitmaps: [String: UIImage] = [:]
 
-    func bitmap(name: String, pointSize: CGFloat, color: UIColor, scale: CGFloat) -> UIImage? {
+    func bitmap(name: String, pointSize: CGFloat, color: UIColor, scale: CGFloat, template: Bool = false) -> UIImage? {
         let resolvedScale = max(scale, 1)
         let key = cacheKey(name: name, pointSize: pointSize, color: color, scale: resolvedScale)
+            + (template ? "|template" : "")
         lock.lock()
         if let cached = bitmaps[key] {
             lock.unlock()
@@ -436,7 +437,7 @@ private final class NavigationIconCache: @unchecked Sendable {
         let tinted = symbol.withTintColor(color, renderingMode: .alwaysOriginal)
         let rendered = UIGraphicsImageRenderer(size: CGSize(width: canvasSide, height: canvasSide), format: format).image { _ in
             tinted.draw(in: CGRect(origin: origin, size: drawnSize))
-        }.withRenderingMode(.alwaysOriginal)
+        }.withRenderingMode(template ? .alwaysTemplate : .alwaysOriginal)
 
         lock.lock()
         bitmaps[key] = rendered
