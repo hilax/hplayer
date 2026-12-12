@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 struct Crumb: Hashable {
     let cid: String
@@ -113,32 +112,6 @@ enum ManagementPage: Hashable {
     case localVideos
 }
 
-/// 在系统导航转场结束后开放目录操作，避免列表返回时打断右上角图标的进场动画。
-private struct DirectoryMenuAppearance: UIViewControllerRepresentable {
-    @Binding var appeared: Bool
-
-    func makeUIViewController(context: Context) -> Controller { Controller() }
-
-    func updateUIViewController(_ controller: Controller, context: Context) {
-        controller.didAppear = { appeared = true }
-    }
-
-    final class Controller: UIViewController {
-        var didAppear: (() -> Void)?
-
-        override func viewDidAppear(_ animated: Bool) {
-            super.viewDidAppear(animated)
-            let complete = { [weak self] in
-                guard let self, self.viewIfLoaded?.window != nil else { return }
-                self.didAppear?()
-            }
-            if let transition = navigationController?.transitionCoordinator,
-               transition.animate(alongsideTransition: nil, completion: { _ in complete() }) { return }
-            DispatchQueue.main.async { complete() }
-        }
-    }
-}
-
 struct DirectoryView: View {
     let cid: String
     /// 从网盘根目录到当前目录的路径，用来画面包屑；为空时不显示
@@ -184,7 +157,6 @@ struct DirectoryView: View {
     /// 按当前排序方式排好的列表，界面显示这个
     @State private var items: [P115File] = []
     @State private var loading = true
-    @State private var menuAppeared: Bool
     @State private var error = ""
     @State private var addedToHome = false
     @State private var selecting = false
@@ -226,7 +198,6 @@ struct DirectoryView: View {
         _files = State(initialValue: initialFiles ?? [])
         _items = State(initialValue: initialFiles ?? [])
         _loading = State(initialValue: initialFiles == nil)
-        _menuAppeared = State(initialValue: rootTitle != nil || initialFiles != nil)
         _selecting = State(initialValue: initialSelection != nil)
         _selection = State(initialValue: initialSelection ?? [])
         _sheet = State(initialValue: initialSheet)
@@ -234,14 +205,6 @@ struct DirectoryView: View {
 
     var body: some View {
         content
-            .background {
-                if !menuAppeared {
-                    DirectoryMenuAppearance(appeared: $menuAppeared)
-                        .frame(width: 0, height: 0)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
             .background(Theme.pageBackground.ignoresSafeArea())
             .designScreen(selecting ? "files-select" : (isRoot ? "library" : "files"))
             // 根页用自己的标题栏，系统导航栏是隐形的（HomeView 统一处理）；进入选择模式时换回正常导航栏（全选 / 完成）
@@ -341,10 +304,14 @@ struct DirectoryView: View {
             }
     }
 
+    private var showsStatus: Bool {
+        loading || !error.isEmpty || items.isEmpty
+    }
+
     /// 根页在加载、出错、空目录时也保留顶上的标题、账号条和快捷入口
     @ViewBuilder
     private var content: some View {
-        if isRoot && !selecting && (loading || !error.isEmpty || items.isEmpty) {
+        if isRoot && !selecting && showsStatus {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
                     rootTitleBar
@@ -359,7 +326,13 @@ struct DirectoryView: View {
             .scrollIndicators(.hidden)
             .refreshable { await load(silent: true) }
         } else {
-            statusContent
+            // 从进场第一帧就保留同一个 List，避免加载完成后更换导航栏关联的滚动视图。
+            fileList
+                .allowsHitTesting(!showsStatus)
+                .accessibilityHidden(showsStatus)
+                .overlay {
+                    if showsStatus { statusContent }
+                }
         }
     }
 
@@ -377,10 +350,8 @@ struct DirectoryView: View {
                 actionTitle: "重试",
                 action: { Task { await load() } }
             )
-        } else if items.isEmpty {
-            emptyFolder
         } else {
-            fileList
+            emptyFolder
         }
     }
 
@@ -411,12 +382,13 @@ struct DirectoryView: View {
 
     /// 当前显示的条目：导入流程的选择模式里只留可以选的视频
     private var visibleItems: [P115File] {
+        guard !showsStatus else { return [] }
         if selecting && !management { return items.filter { $0.isVideo && !$0.pickCode.isEmpty } }
         return items
     }
 
     private var fileList: some View {
-        let libraryCodes: Set<String> = management ? mediaLibrary.pickCodes(for: appState) : []
+        let libraryCodes: Set<String> = management && !showsStatus ? mediaLibrary.pickCodes(for: appState) : []
         let rows = Array(visibleItems.enumerated())
         return List {
             if isRoot && !selecting {
@@ -426,10 +398,12 @@ struct DirectoryView: View {
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.contentInset, bottom: 0, trailing: Theme.contentInset))
             }
-            listHeader
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: Theme.Space.sm, leading: Theme.contentInset, bottom: Theme.Space.sm, trailing: Theme.contentInset))
+            if !showsStatus {
+                listHeader
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: Theme.Space.sm, leading: Theme.contentInset, bottom: Theme.Space.sm, trailing: Theme.contentInset))
+            }
 
             ForEach(rows, id: \.element.id) { index, file in
                 fileRow(file, index: index, inLibrary: libraryCodes.contains(file.pickCode))
@@ -734,9 +708,7 @@ struct DirectoryView: View {
 
     @ViewBuilder
     private var menuContent: some View {
-        // 转场期间不订阅列表的变化。数据到了可以立刻显示列表，菜单仍保留初始状态。
-        let waitingForDirectory = !menuAppeared || loading
-        let directoryReady = !waitingForDirectory && currentAccountOwnsFiles
+        let directoryReady = !loading && currentAccountOwnsFiles
         if management {
             Button {
                 sheet = .newFolder
@@ -792,7 +764,7 @@ struct DirectoryView: View {
                 } label: {
                     Label("刷新", image: AppIcon.refresh.name)
                 }
-                .disabled(waitingForDirectory)
+                .disabled(loading)
             }
         }
     }
