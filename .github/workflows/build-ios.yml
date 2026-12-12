@@ -275,9 +275,11 @@ jobs:
             -resultBundlePath "$RUNNER_TEMP/player-tests.xcresult" \
             CODE_SIGNING_ALLOWED=NO
 
-      # 静态截图看不到转场中的空白菜单。录制快速加载、退出后再次进入的本地测试目录。
+      # 即使其他用例失败，也保留目录进出时的录屏用于逐帧检查；不改变测试失败状态。
       - name: Record cloud folder navigation
-        if: success() && env.HPLAYER_TEST_SCOPE == 'cloud-offline'
+        if: >-
+          !cancelled() && env.HPLAYER_TEST_SCOPE == 'cloud-offline' &&
+          steps.native-tests.outputs.device != ''
         timeout-minutes: 5
         env:
           DEVICE: ${{ steps.native-tests.outputs.device }}

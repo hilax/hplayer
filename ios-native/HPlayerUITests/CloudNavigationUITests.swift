@@ -57,13 +57,19 @@ final class CloudNavigationUITests: XCTestCase {
         defer { app.terminate() }
         let folder = app.buttons["library.file.100"]
         let menu = app.buttons["library.menu"].firstMatch
+        var positions: [CGRect] = []
         for visit in 1...2 {
             XCTAssertTrue(folder.waitForExistence(timeout: 25))
+            XCTAssertTrue(menu.isHittable && app.buttons["cloud.search"].isHittable)
+            positions.append(menu.frame)
             folder.tap()
             XCTAssertTrue(app.navigationBars["电影"].waitForExistence(timeout: 5))
             XCTAssertTrue(app.buttons["library.file.test-dir-1"].waitForExistence(timeout: 10))
             XCTAssertTrue(app.staticTexts["library.summary"].firstMatch.label.contains("287 个文件夹"))
             XCTAssertTrue(menu.isHittable)
+            XCTAssertEqual(app.buttons.matching(identifier: "library.menu").count, 1)
+            XCTAssertFalse(app.buttons["cloud.search"].exists)
+            positions.append(menu.frame)
             XCTAssertGreaterThan(menu.iconInkRatio(), 0.012)
             attach("CloudNavigation-fast-list-\(visit)")
             if visit == 1 { app.navigationBars.buttons.firstMatch.tap() }
@@ -77,6 +83,36 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["完成"].firstMatch.waitForExistence(timeout: 5))
         app.buttons["完成"].firstMatch.tap()
         XCTAssertTrue(menu.waitForExistence(timeout: 5) && menu.isHittable)
+        if #available(iOS 26.0, *) {
+            for frame in positions {
+                XCTAssertEqual(frame.midX, menu.frame.midX, accuracy: 1, "进出文件夹时更多按钮应在同一位置")
+                XCTAssertEqual(frame.midY, menu.frame.midY, accuracy: 1)
+            }
+        }
+    }
+
+    func testRootActionsAfterReturningFromFolder() {
+        let app = launchCloud()
+        defer { app.terminate() }
+        let folder = app.buttons["library.file.100"]
+        XCTAssertTrue(folder.waitForExistence(timeout: 25))
+        folder.tap()
+        XCTAssertTrue(app.buttons["library.file.101"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(folder.waitForExistence(timeout: 5))
+        app.buttons["library.menu"].firstMatch.tap()
+        let select = app.buttons["选择"].firstMatch
+        XCTAssertTrue(select.waitForExistence(timeout: 5) && select.isEnabled)
+        select.tap()
+        XCTAssertTrue(app.buttons["完成"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["library.menu"].exists)
+        app.buttons["完成"].tap()
+        XCTAssertTrue(app.buttons["cloud.search"].waitForExistence(timeout: 5))
+        app.buttons["cloud.search"].tap()
+        XCTAssertTrue(app.textFields["search.query"].waitForExistence(timeout: 10))
+        app.buttons["search.back"].tap()
+        XCTAssertTrue(folder.waitForExistence(timeout: 5) && folder.isHittable)
+        XCTAssertTrue(app.buttons["library.menu"].firstMatch.isHittable)
     }
 
     func testCurrentFolderMenuIsUsableWhileItsFilesAreLoading() {

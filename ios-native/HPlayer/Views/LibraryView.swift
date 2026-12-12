@@ -134,8 +134,14 @@ struct DirectoryView: View {
     var rootHeader: AnyView? = nil
     var onSearch: (() -> Void)? = nil
     private var isRoot: Bool { rootTitle != nil }
-    /// 根页自绘标题栏，进入子页时同步收起它的菜单。
+    /// iOS 26 上把根页和子目录的「更多」交给同一个系统栏位，在进出目录时保持位置。
+    private var usesRootToolbar: Bool {
+        if #available(iOS 26.0, *) { return isRoot && rootBar != nil }
+        return false
+    }
+    /// 旧系统的根页自绘标题栏，进入子页时同步收起它的菜单。
     private let showsRootMenu: Bool
+    private let folderTitle: String?
     @Environment(\.displayScale) private var displayScale
 
     @EnvironmentObject private var appState: AppState
@@ -187,8 +193,9 @@ struct DirectoryView: View {
          initialFiles: [P115File]? = nil, initialSelection: Set<String>? = nil,
          initialSheet: DirectorySheet? = nil, initialInfo: Direct115FileInfo? = nil,
          rootTitle: String? = nil, rootHeader: AnyView? = nil, onSearch: (() -> Void)? = nil,
-         showsRootMenu: Bool = true) {
+         showsRootMenu: Bool = true, folderTitle: String? = nil) {
         self.showsRootMenu = showsRootMenu
+        self.folderTitle = folderTitle
         self.rootTitle = rootTitle; self.rootHeader = rootHeader; self.onSearch = onSearch
         self.cid = cid; self.trail = trail; self.onJump = onJump
         self.onOpenDir = onOpenDir; self.onPlay = onPlay; self.onImported = onImported
@@ -209,8 +216,18 @@ struct DirectoryView: View {
             .designScreen(selecting ? "files-select" : (isRoot ? "library" : "files"))
             // 根页用自己的标题栏，系统导航栏是隐形的（HomeView 统一处理）；进入选择模式时换回正常导航栏（全选 / 完成）
             .toolbar(.visible, for: .navigationBar)
-            .onAppear { if isRoot { rootBar?.showsSystemBar = selecting } }
-            .onDisappear { if isRoot { rootBar?.showsSystemBar = false } }
+            .onAppear {
+                if isRoot {
+                    rootBar?.showsSystemBar = selecting
+                    rootBar?.showsDirectoryActions = usesRootToolbar
+                }
+            }
+            .onDisappear {
+                if isRoot {
+                    rootBar?.showsSystemBar = false
+                    rootBar?.showsDirectoryActions = false
+                }
+            }
             .onChange(of: selecting) { value in if isRoot { rootBar?.showsSystemBar = value } }
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarBackButtonHidden(selecting)
@@ -231,7 +248,9 @@ struct DirectoryView: View {
             .onChange(of: showAllFiles) { _ in applyVisibility() }
             .overlay(alignment: .top) {
                 if isRoot && !selecting, let rootTitle {
-                    CompactTitleBar(title: rootTitle, visible: titleAway) { rootActions(compact: true) }
+                    CompactTitleBar(title: rootTitle, visible: titleAway) {
+                        if !usesRootToolbar { rootActions(compact: true) }
+                    }
                 }
             }
             .hudProgress(operation)
@@ -512,7 +531,13 @@ struct DirectoryView: View {
     @ViewBuilder
     private var rootTitleBar: some View {
         if let rootTitle {
-            ScreenTitleBar(title: rootTitle) { rootActions(compact: false) }
+            ScreenTitleBar(title: rootTitle) {
+                if usesRootToolbar {
+                    Color.clear.frame(width: 88, height: 44).allowsHitTesting(false)
+                } else {
+                    rootActions(compact: false)
+                }
+            }
                 .padding(.horizontal, -Theme.contentInset)
                 .scrolledAway($titleAway)
         }
@@ -683,8 +708,29 @@ struct DirectoryView: View {
                     .fontWeight(.semibold)
             }
         }
-        // 相邻目录保留同一栏位，交给导航栏完成转场。提前移除父页按钮会让三个点先消失再淡入。
-        if !selecting && !isRoot {
+        if #available(iOS 26.0, *), !selecting {
+            if let folderTitle {
+                // 保留 navigationTitle 的导航语义，单独显示居中标题，避免标题横穿右侧玻璃按钮。
+                ToolbarItem(id: "library.directory.title", placement: .principal) {
+                    Text(folderTitle)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("library.folderTitle")
+                }
+            }
+            if usesRootToolbar, let onSearch {
+                ToolbarItem(id: "library.directory.search", placement: .primaryAction) {
+                    Button(action: onSearch) {
+                        NavigationIcon.menuImage(.search, scale: displayScale)
+                    }
+                    .accessibilityLabel("搜索网盘")
+                    .accessibilityIdentifier("cloud.search")
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
+        }
+        if !selecting && (!isRoot || usesRootToolbar) {
             ToolbarItem(id: "library.directory.more", placement: .primaryAction) {
                 moreMenu
             }
