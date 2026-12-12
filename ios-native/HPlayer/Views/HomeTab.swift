@@ -703,7 +703,7 @@ private struct HomeContinueShelf: View {
                             Button {
                                 onOpen(entry)
                             } label: {
-                                ContinueCard(entry: entry, width: 168)
+                                ContinueCard(entry: entry, width: Theme.shelfVideoWidth)
                             }
                             .buttonStyle(PosterButtonStyle())
                             .reveal(index, id: entry.id)

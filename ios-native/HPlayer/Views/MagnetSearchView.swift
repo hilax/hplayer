@@ -70,7 +70,7 @@ struct MagnetSearchView: View {
 
     // 分类浏览数据：每个分类各存一份
     @State private var movies: [MagnetCategory: [MagnetSearchItem]] = [:]
-    @State private var freshMovies: [MagnetSearchItem] = []
+    @State private var freshMovies = SukebeiSettings.isEnabled ? MagnetAggregator.shared.preparedFreshLatest() : []
     @State private var freshLoading = false
     @State private var freshTask: Task<Void, Never>?
     @State private var stars: [MagnetStarItem] = []
@@ -158,7 +158,7 @@ struct MagnetSearchView: View {
 
     private var displayedFreshMovies: [MagnetSearchItem] {
         guard sukebeiEnabled else { return [] }
-        return MagnetAggregator.enrichSukebeiShelf(freshMovies, with: movies[.latest] ?? [])
+        return MagnetAggregator.enrichSukebeiShelf(Array(freshMovies.prefix(MagnetFreshShelf.maxItems)), with: movies[.latest] ?? [])
     }
 
     // MARK: - 头部
@@ -515,14 +515,17 @@ struct MagnetSearchView: View {
             return
         }
         freshTask?.cancel()
-        if freshMovies.isEmpty {
-            let cached = MagnetAggregator.shared.cachedFreshLatest()
-            if !cached.isEmpty {
-                freshMovies = cached
-            }
-        }
+        // Tab 可能在首页预取结束前已经创建，显示时再同步读一次内存。
+        if freshMovies.isEmpty { freshMovies = MagnetAggregator.shared.preparedFreshLatest() }
         freshLoading = freshMovies.isEmpty
         freshTask = Task { @MainActor in
+            if freshMovies.isEmpty {
+                let cached = await Task.detached(priority: .userInitiated) {
+                    MagnetAggregator.shared.cachedFreshLatest()
+                }.value
+                guard !Task.isCancelled, sukebeiEnabled else { return }
+                if !cached.isEmpty { freshMovies = cached }
+            }
             do {
                 let items = try await MagnetAggregator.shared.fetchFreshLatest()
                 guard !Task.isCancelled, sukebeiEnabled else { return }

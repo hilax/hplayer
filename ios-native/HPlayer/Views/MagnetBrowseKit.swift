@@ -23,8 +23,7 @@ enum MagnetLayout {
 
     static let posterRatio: CGFloat = 3.0 / 4.0
 
-    /// 最新出种的横版卡片：JavBus / DMM 大封面的比例约 1.49，用 3:2 几乎不裁
-    static let wideRatio: CGFloat = 3.0 / 2.0
+    static let wideRatio = Theme.shelfVideoAspect
 }
 
 // MARK: - 日期
@@ -601,11 +600,10 @@ struct MagnetFreshSummary {
     }
 }
 
-/// 最新出种卡片：3:2 横版大封面（整张封面），左上角出种时间（今天是琥珀色），左下角番号，
-/// 右下角「中字」（白底黑字）和「4K / 高清」（白色描边）——和磁力详情页的资源标签同一套语义；
+/// 最新出种卡片：和首页「继续观看」共用宽高。上方显示日期和画质，底部留给番号。
 /// 下面一行片名，一行女优（还没查到时先写大小）+ 做种数。点进磁力详情。
 struct MagnetFreshCard: View {
-    static let width: CGFloat = 264
+    static let width = Theme.shelfVideoWidth
 
     let movie: MagnetSearchItem
 
@@ -624,8 +622,8 @@ struct MagnetFreshCard: View {
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    HStack(spacing: 8) {
-                        MagnetStarNamesText(movie: movie, font: .scaled(12, weight: .semibold),
+                    HStack(spacing: 4) {
+                        MagnetStarNamesText(movie: movie, font: .scaled(11),
                                             color: Theme.textSecondary, fallback: info.size)
                         Spacer(minLength: 0)
                         if let seeders = info.seeders, seeders > 0 {
@@ -657,7 +655,7 @@ struct MagnetFreshCard: View {
             .overlay(alignment: .bottom) {
                 LinearGradient(colors: [Color.black.opacity(0), Color.black.opacity(0.62)],
                                startPoint: .top, endPoint: .bottom)
-                    .frame(height: 64)
+                    .frame(height: 40)
                     .allowsHitTesting(false)
             }
             .clipShape(shape)
@@ -668,22 +666,22 @@ struct MagnetFreshCard: View {
             .overlay(alignment: .topLeading) {
                 if let freshness = info.freshness {
                     TagBadge(text: freshness.label, style: freshness.isToday ? .accent : .onArtwork)
-                        .padding(8)
+                        .padding(6)
                 }
             }
             .overlay(alignment: .bottomLeading) {
                 if !movie.code.isEmpty {
                     Text(movie.code)
-                        .font(.scaled(15, weight: .bold).monospacedDigit())
+                        .font(.scaled(13, weight: .bold).monospacedDigit())
                         .foregroundStyle(Color.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .shadow(color: Color.black.opacity(0.35), radius: 3, y: 1)
-                        .padding(.leading, 10)
-                        .padding(.bottom, 8)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 6)
                 }
             }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .topTrailing) {
                 HStack(spacing: 4) {
                     if info.hasSubtitles {
                         artworkTag("中字", filled: true)
@@ -692,8 +690,7 @@ struct MagnetFreshCard: View {
                         artworkTag(quality, filled: false)
                     }
                 }
-                .padding(.trailing, 8)
-                .padding(.bottom, 9)
+                .padding(6)
             }
     }
 
@@ -716,22 +713,23 @@ struct MagnetFreshCard: View {
 }
 
 /// 最新出种横滑货架（Sukebei RSS 刚出种的新作，最多 20 部，避免过多离屏封面探测）。
-/// 横版大卡片，和下面「最新上架」的三列竖海报拉开层次；松手按卡片吸附。
+/// 松手按卡片吸附，首屏与首页横卡保持一致。
 struct MagnetFreshShelf: View {
     static let maxItems = 20
     let movies: [MagnetSearchItem]
 
     var body: some View {
         let shown = Array(movies.prefix(Self.maxItems))
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             MagnetSectionHeader(title: "最新出种", trailing: "按出种时间")
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, movie in
+                    ForEach(Array(shown.enumerated()), id: \.element.code) { index, movie in
                         MagnetFreshCard(movie: movie)
                             .shelfCard()
                             .prefetchArtwork(after: index, in: shown, count: 3, maxPixel: 800) {
-                                MagnetCover.highResURL(for: $0.coverURL)?.absoluteString ?? ""
+                                (MagnetCover.highResURL(for: $0.coverURL)
+                                    ?? MagnetCoverFallback.shared.cachedURL(for: $0.code))?.absoluteString ?? ""
                             }
                             .prefetchStarNames(after: index, in: shown, count: 2)
                     }
@@ -747,7 +745,7 @@ struct MagnetFreshShelf: View {
 /// 最新出种还没到时的占位：和卡片同尺寸的灰块，到了不跳。
 struct MagnetFreshShelfSkeleton: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             MagnetSectionHeader(title: "最新出种", trailing: "按出种时间")
             HStack(alignment: .top, spacing: 12) {
                 ForEach(0 ..< 2, id: \.self) { _ in

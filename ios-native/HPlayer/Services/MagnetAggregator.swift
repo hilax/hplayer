@@ -191,6 +191,28 @@ final class MagnetAggregator: @unchecked Sendable {
         return sukebei.cachedLatest()
     }
 
+    func preparedFreshLatest() -> [MagnetSearchItem] {
+        guard isSukebeiEnabled() else { return [] }
+        return sukebei.preparedLatest()
+    }
+
+    /// 首页出现时准备首屏，进入磁力页时复用同一个 RSS 请求和封面查询。
+    /// 先准备旧列表，网络刷新不用等封面，首张命中也不用等其余图片。
+    func prewarmFreshLatest(cover: @escaping @Sendable (String) async -> Void) async {
+        guard isSukebeiEnabled(), !Task.isCancelled else { return }
+        let cached = cachedFreshLatest()
+        await withTaskGroup(of: Void.self) { group in
+            var requested = Set<String>()
+            for item in cached.prefix(3) where requested.insert(item.code).inserted {
+                group.addTask { await cover(item.code) }
+            }
+            guard let updated = try? await fetchFreshLatest(), !Task.isCancelled, isSukebeiEnabled() else { return }
+            for item in updated.prefix(3) where requested.insert(item.code).inserted {
+                group.addTask { await cover(item.code) }
+            }
+        }
+    }
+
     func fetchFreshLatest() async throws -> [MagnetSearchItem] {
         guard isSukebeiEnabled() else { return [] }
         return try await sukebei.fetchLatest()

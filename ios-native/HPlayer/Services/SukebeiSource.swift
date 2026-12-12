@@ -80,6 +80,8 @@ final class SukebeiSource: @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let cacheLock = NSLock()
     private var cache: [String: (time: Date, items: [SukebeiRSSItem])] = [:]
+    /// 只缓存全站最新一批的分组结果，和原始 RSS 共用有效期。
+    private var prepared: (entries: [SukebeiRSSItem], movies: [MagnetSearchItem])?
     private var inFlight: [String: InFlightEntry] = [:]
 
     init(
@@ -195,13 +197,40 @@ final class SukebeiSource: @unchecked Sendable {
             return entry.items
         }
         cacheLock.unlock()
-        return readDiskEntry(for: key)?.items
+        guard let disk = readDiskEntry(for: key) else { return nil }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let current = cache[key], current.time >= disk.savedAt { return current.items }
+        cache[key] = (disk.savedAt, disk.items)
+        return disk.items
+    }
+
+    /// SwiftUI 初始化时只取已准备好的数据，不在主线程读盘或解析标题。
+    func preparedLatest() -> [MagnetSearchItem] {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let prepared, let raw = cache[""], raw.items == prepared.entries,
+              now().timeIntervalSince(raw.time) < Self.diskCacheMaxAge else { return [] }
+        return prepared.movies
+    }
+
+    private func latestMovies(_ entries: [SukebeiRSSItem]) -> [MagnetSearchItem] {
+        cacheLock.lock()
+        let cached = prepared
+        cacheLock.unlock()
+        if let cached, cached.entries == entries { return cached.movies }
+        let movies = Self.groupMovies(from: entries)
+        cacheLock.lock()
+        // 旧磁盘快照在解析期间可能已被网络响应替换。
+        if cache[""]?.items == entries { prepared = (entries, movies) }
+        cacheLock.unlock()
+        return movies
     }
 
     /// 同步读取本地可用缓存（含超过 180 秒 TTL 但仍在 24 小时内的旧缓存），供首屏先出结果再后台静默更新。
     func cachedLatest() -> [MagnetSearchItem] {
         guard let entries = staleCachedItems(for: nil) else { return [] }
-        return Self.groupMovies(from: entries)
+        return latestMovies(entries)
     }
 
     func cachedStudio(_ studio: MagnetStudio) -> [MagnetSearchItem] {
@@ -307,7 +336,7 @@ final class SukebeiSource: @unchecked Sendable {
     /// 最新出种（Real Life - Videos 全局前 75 条按番号聚合）。
     func fetchLatest(forceRefresh: Bool = false) async throws -> [MagnetSearchItem] {
         let entries = try await fetchRSS(query: nil, forceRefresh: forceRefresh)
-        return Self.groupMovies(from: entries)
+        return latestMovies(entries)
     }
 
     /// 某家片商在 Sukebei 上刚出种的新作（严格按该片商现役番号前缀过滤）。

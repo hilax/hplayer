@@ -393,6 +393,42 @@ final class SukebeiSourceTests: XCTestCase {
 
     // MARK: - 性能优化：并发去重、磁盘 SWR、非阻塞渐进返回与软超时
 
+    @MainActor
+    func testLatestShelfSharesHomeCardDimensions() {
+        XCTAssertEqual(MagnetFreshCard.width, Theme.shelfVideoWidth)
+        XCTAssertEqual(MagnetLayout.wideRatio, Theme.shelfVideoAspect)
+        XCTAssertEqual(MagnetFreshCard.width / MagnetLayout.wideRatio, 94.5, accuracy: 0.01)
+    }
+
+    func testShelfPrewarmPreparesThreeCoversAndReusesRSS() async throws {
+        let clock = Clock()
+        let hits = Counter()
+        let covers = Counter()
+        let items = (1...5).map { number in
+            (title: "SONE-20\(number).mp4", hash: String(repeating: String(number), count: 40),
+             size: "2 GiB", pubDate: "Mon, 23 Nov 2026 10:00:00 -0000", seeders: 12)
+        }
+        let xml = rssDocument(items: items)
+        RoutedURLProtocol.install { _ in
+            _ = hits.increment()
+            return .init(status: 200, body: Data(xml.utf8))
+        }
+        let source = SukebeiSource(session: RoutedURLProtocol.session(), now: { clock.date })
+        let aggregator = MagnetAggregator(sukebei: source, isSukebeiEnabled: { true })
+        XCTAssertTrue(aggregator.preparedFreshLatest().isEmpty)
+        await aggregator.prewarmFreshLatest { _ in _ = covers.increment() }
+        let prepared = aggregator.preparedFreshLatest()
+        XCTAssertEqual(prepared.map(\.code), ["SONE-201", "SONE-202", "SONE-203", "SONE-204", "SONE-205"])
+        XCTAssertEqual(covers.value, 3)
+        let loaded = try await aggregator.fetchFreshLatest()
+        XCTAssertEqual(prepared, loaded)
+        XCTAssertEqual(hits.value, 1)
+        clock.advance(300)
+        XCTAssertEqual(aggregator.preparedFreshLatest(), prepared)
+        clock.advance(SukebeiSource.diskCacheMaxAge)
+        XCTAssertTrue(aggregator.preparedFreshLatest().isEmpty)
+    }
+
     func testInFlightDeduplicationDiskCacheForceRefreshAndSWR() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sukebei-cache-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -424,9 +460,11 @@ final class SukebeiSourceTests: XCTestCase {
         clock.advance(300)
         let restarted = SukebeiSource(session: RoutedURLProtocol.session(), cacheLifetime: 180, cacheDirectory: dir, now: { clock.date })
         XCTAssertEqual(restarted.cachedLatest().map(\.code), ["SONE-201"], "重启后应能直接同步读取旧磁盘缓存")
+        XCTAssertEqual(restarted.preparedLatest().map(\.code), ["SONE-201"])
 
         let refreshed = try await restarted.fetchLatest(forceRefresh: true)
         XCTAssertEqual(refreshed.map(\.code), ["SONE-202"])
+        XCTAssertEqual(restarted.preparedLatest().map(\.code), ["SONE-202"])
         XCTAssertEqual(hits.value, 2)
     }
 
@@ -583,6 +621,8 @@ final class SukebeiSourceTests: XCTestCase {
         )
 
         XCTAssertFalse(agg.sukebeiEnabled)
+        await agg.prewarmFreshLatest { _ in XCTFail("关闭时不应预取封面") }
+        XCTAssertTrue(agg.preparedFreshLatest().isEmpty)
         XCTAssertTrue(agg.cachedFreshLatest().isEmpty)
         let fresh = try await agg.fetchFreshLatest()
         XCTAssertTrue(fresh.isEmpty)

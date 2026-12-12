@@ -422,6 +422,7 @@ private struct HomeSearchShell: View {
 /// 因为它的 body 只是 Color.clear，高频状态变化只会局部触发这里，绝不连带重绘 TabView 和首页 5 个频道。
 private struct HomeLibraryCoordinator: View {
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(SukebeiSettings.enabledKey) private var sukebeiEnabled = false
     @AppStorage(AdultMetadataSettings.enabledKey) private var adultMatching = false
 
     @ObservedObject var appState: AppState
@@ -445,6 +446,15 @@ private struct HomeLibraryCoordinator: View {
     var body: some View {
         Color.clear
             .onAppear(perform: restoreOnce)
+            .task(id: sukebeiEnabled, priority: .utility) {
+                guard sukebeiEnabled, !InterfacePreview.active else { return }
+                await MagnetAggregator.shared.prewarmFreshLatest { code in
+                    guard !Task.isCancelled, SukebeiSettings.isEnabled,
+                          let url = await MagnetCoverFallback.shared.url(for: code),
+                          !Task.isCancelled, SukebeiSettings.isEnabled else { return }
+                    ImagePipeline.shared.prefetchAhead([ImageRequest(url: url, maxPixel: 800)])
+                }
+            }
             .task(id: appState.sessionID) {
                 batchCleanup.syncSession()
                 await refreshAccountInfo()

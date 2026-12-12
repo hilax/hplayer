@@ -472,7 +472,7 @@ struct SeriesPosterCard: View {
 struct ContinueCard: View {
     let entry: ContinueEntry
     var width: CGFloat = 208
-    private var height: CGFloat { width * 9 / 16 }
+    private var height: CGFloat { width / Theme.shelfVideoAspect }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

@@ -299,6 +299,10 @@ enum Theme {
     /// 页面左右边距
     static let contentInset: CGFloat = Space.page
 
+    /// 首页「继续观看」和磁力「最新出种」共用的紧凑横卡。
+    static let shelfVideoWidth: CGFloat = 168
+    static let shelfVideoAspect: CGFloat = 16.0 / 9.0
+
     enum Space {
         /// 2：图标和角标里的微调
         static let hair: CGFloat = 2

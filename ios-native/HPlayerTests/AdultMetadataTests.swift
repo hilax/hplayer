@@ -442,12 +442,15 @@ final class DMMSourceTests: XCTestCase {
         XCTAssertTrue(recorded.allSatisfy { $0.httpMethod == "HEAD" && $0.url?.host == "pics.dmm.co.jp" })
         XCTAssertTrue(recorded.allSatisfy { $0.value(forHTTPHeaderField: "Cookie") == nil })
 
-        // 第二批兜底：仅 mono/movie/adult 存在时应共发 4 次并返回命中地址
+        // 第二批的首选地址命中时，低优先级请求可能还没发出便已取消。
         DMMURLProtocol.reset()
         let monoFound = await client.lookup("MON-001")
         let monoMatch = try XCTUnwrap(monoFound)
         XCTAssertTrue(monoMatch.posterURL.hasSuffix("/mono/movie/adult/mon00001/mon00001pl.jpg"))
-        XCTAssertEqual(DMMURLProtocol.requests().count, 4)
+        let monoRequests = DMMURLProtocol.requests()
+        XCTAssertEqual(monoRequests.filter { $0.url?.path.hasPrefix("/digital/video/") == true }.count, 2)
+        XCTAssertTrue(monoRequests.contains { $0.url?.absoluteString == monoMatch.posterURL })
+        XCTAssertTrue((3...4).contains(monoRequests.count))
 
         // 302 跳转到 imgsrc.dmm.com now_printing 时应拦截跳转且判无图，不跨域名重发请求
         DMMURLProtocol.reset()

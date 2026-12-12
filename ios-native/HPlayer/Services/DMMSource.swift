@@ -149,17 +149,23 @@ actor DMMClient {
     }
 
     private func probeBatch(_ urls: [URL]) async -> URL? {
-        var found: [Int: URL] = [:]
-        await withTaskGroup(of: (Int, URL?).self) { group in
+        await withTaskGroup(of: (Int, URL?).self, returning: URL?.self) { group in
+            var pending = Set(urls.indices)
+            var best: Int?
             for (index, url) in urls.enumerated() {
                 group.addTask { (index, await self.exists(url)) }
             }
             for await (index, url) in group {
-                if let url { found[index] = url }
+                pending.remove(index)
+                if url != nil { best = min(best ?? index, index) }
+                // 只等优先级更高的候选，首选命中就取消还在等待的备用请求。
+                if let best, !pending.contains(where: { $0 < best }) {
+                    group.cancelAll()
+                    return urls[best]
+                }
             }
+            return nil
         }
-        guard let index = found.keys.sorted().first else { return nil }
-        return found[index]
     }
 
     /// START-656 → start00656、1start00656，分别在数字影片和碟片两个目录下找；
@@ -195,7 +201,7 @@ actor DMMClient {
             // 禁止自动跟随 302 到 now_printing.jpg，遇到跳转直接判无图，避免多一轮跨域名请求。
             result = try await session.data(for: request, delegate: Self.noRedirectDelegate)
         } catch {
-            if !(error is CancellationError) {
+            if !Task.isCancelled, !(error is CancellationError) {
                 MatchDiagnostics.shared.record("DMM 封面 \(url.deletingLastPathComponent().lastPathComponent) 请求失败：\(MatchDiagnostics.describe(error))")
             }
             return nil
