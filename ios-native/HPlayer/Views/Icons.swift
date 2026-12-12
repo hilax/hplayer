@@ -354,6 +354,15 @@ struct NavigationIcon: View {
         self.size = size
     }
 
+    /// 直接给导航栏菜单一张模板图片。转场时系统可以和返回箭头一起绘制，
+    /// 无需等自定义 SwiftUI 容器的 overlay 出现才看见图标。
+    static func menuImage(_ icon: AppIcon, scale: CGFloat) -> Image {
+        guard let bitmap = NavigationIconCache.shared.bitmap(
+            name: icon.name, pointSize: 18, color: .black, scale: scale
+        ) else { return Image(icon: icon) }
+        return Image(uiImage: bitmap.withRenderingMode(.alwaysTemplate))
+    }
+
     var body: some View {
         let assetName = active ? icon.activeName : icon.name
         let color = resolvedUIColor

@@ -69,6 +69,7 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertEqual(app.buttons.matching(identifier: "library.menu").count, 1)
         XCTAssertTrue(menu.isHittable)
         XCTAssertFalse(app.buttons["library.menu.compact"].exists)
+        XCTAssertGreaterThan(menu.iconInkRatio(), 0.012, "加载中必须能看见三个点，不能只剩下玻璃底")
         attach("CloudNavigation-folder-loading")
         menu.tap()
         let offline = app.buttons["离线下载"].firstMatch

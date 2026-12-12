@@ -257,6 +257,7 @@ jobs:
             echo "Using iPhone 15 Pro ($device)."
           fi
           test -n "$device"
+          echo "device=$device" >> "$GITHUB_OUTPUT"
           xcrun simctl boot "$device" || true
           python3 ios-native/scripts/player-test-server.py > "$RUNNER_TEMP/player-http.log" 2>&1 &
           server_pid=$!
@@ -273,6 +274,34 @@ jobs:
             -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.spm" \
             -resultBundlePath "$RUNNER_TEMP/player-tests.xcresult" \
             CODE_SIGNING_ALLOWED=NO
+
+      # 静态截图看不到转场中的空白菜单。只录制使用本地测试目录的那条用例。
+      - name: Record cloud folder navigation
+        if: success() && env.HPLAYER_TEST_SCOPE == 'cloud-offline'
+        timeout-minutes: 5
+        env:
+          DEVICE: ${{ steps.native-tests.outputs.device }}
+        run: |
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl io "$DEVICE" recordVideo --codec=h264 "$RUNNER_TEMP/cloud-folder.mp4" &
+          recorder=$!
+          trap 'kill -INT "$recorder" 2>/dev/null || true; wait "$recorder" || true' EXIT
+          xcodebuild test-without-building \
+            -project ios-native/HPlayer.xcodeproj -scheme HPlayer -configuration Debug \
+            -destination "platform=iOS Simulator,id=$DEVICE" \
+            -derivedDataPath "$RUNNER_TEMP/hplayer-simulator" \
+            -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.spm" \
+            -parallel-testing-enabled NO \
+            -only-testing:HPlayerUITests/CloudNavigationUITests/testCurrentFolderMenuIsUsableWhileItsFilesAreLoading \
+            CODE_SIGNING_ALLOWED=NO
+
+      - uses: actions/upload-artifact@v4
+        if: always() && env.HPLAYER_TEST_SCOPE == 'cloud-offline'
+        with:
+          name: HPlayer-cloud-folder-transition
+          path: ${{ runner.temp }}/cloud-folder.mp4
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Export player UI screenshots
         if: always()

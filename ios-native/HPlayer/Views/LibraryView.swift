@@ -136,6 +136,7 @@ struct DirectoryView: View {
     private var isRoot: Bool { rootTitle != nil }
     /// 导航开始时旧目录还在屏幕上，菜单跟随路径切换，不能等 onDisappear。
     private let isCurrentDirectory: Bool
+    @Environment(\.displayScale) private var displayScale
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var mediaLibrary: MediaLibraryStore
@@ -686,7 +687,7 @@ struct DirectoryView: View {
         Menu {
             menuContent
         } label: {
-            NavigationIcon(.more)
+            NavigationIcon.menuImage(.more, scale: displayScale)
         }
         .accessibilityLabel("更多")
         .accessibilityIdentifier("library.menu")
