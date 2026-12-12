@@ -275,7 +275,7 @@ jobs:
             -resultBundlePath "$RUNNER_TEMP/player-tests.xcresult" \
             CODE_SIGNING_ALLOWED=NO
 
-      # 静态截图看不到转场中的空白菜单。只录制使用本地测试目录的那条用例。
+      # 静态截图看不到转场中的空白菜单。录制快速加载、退出后再次进入的本地测试目录。
       - name: Record cloud folder navigation
         if: success() && env.HPLAYER_TEST_SCOPE == 'cloud-offline'
         timeout-minutes: 5
@@ -292,7 +292,7 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/hplayer-simulator" \
             -clonedSourcePackagesDirPath "$GITHUB_WORKSPACE/.spm" \
             -parallel-testing-enabled NO \
-            -only-testing:HPlayerUITests/CloudNavigationUITests/testCurrentFolderMenuIsUsableWhileItsFilesAreLoading \
+            -only-testing:HPlayerUITests/CloudNavigationUITests/testFastListingWhilePushingAndReopeningFolder \
             CODE_SIGNING_ALLOWED=NO
 
       - uses: actions/upload-artifact@v4

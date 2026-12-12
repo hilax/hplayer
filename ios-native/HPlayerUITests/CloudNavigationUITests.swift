@@ -52,6 +52,33 @@ final class CloudNavigationUITests: XCTestCase {
         attach("CloudNavigation-returned")
     }
 
+    func testFastListingWhilePushingAndReopeningFolder() {
+        let app = launchCloud(fastFolder: "100")
+        defer { app.terminate() }
+        let folder = app.buttons["library.file.100"]
+        let menu = app.buttons["library.menu"].firstMatch
+        for visit in 1...2 {
+            XCTAssertTrue(folder.waitForExistence(timeout: 25))
+            folder.tap()
+            XCTAssertTrue(app.navigationBars["电影"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["library.file.test-dir-1"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.staticTexts["library.summary"].firstMatch.label.contains("287 个文件夹"))
+            XCTAssertTrue(menu.isHittable)
+            XCTAssertGreaterThan(menu.iconInkRatio(), 0.012)
+            attach("CloudNavigation-fast-list-\(visit)")
+            if visit == 1 { app.navigationBars.buttons.firstMatch.tap() }
+        }
+        menu.tap()
+        let select = app.buttons["选择"].firstMatch
+        XCTAssertTrue(select.waitForExistence(timeout: 5) && select.isEnabled)
+        XCTAssertTrue(app.buttons["刷新"].firstMatch.isEnabled)
+        XCTAssertFalse(app.buttons["把此文件夹加入首页"].firstMatch.isEnabled)
+        select.tap()
+        XCTAssertTrue(app.buttons["完成"].firstMatch.waitForExistence(timeout: 5))
+        app.buttons["完成"].firstMatch.tap()
+        XCTAssertTrue(menu.waitForExistence(timeout: 5) && menu.isHittable)
+    }
+
     func testCurrentFolderMenuIsUsableWhileItsFilesAreLoading() {
         let app = launchCloud(loadingFolder: "101")
         defer { app.terminate() }
@@ -183,12 +210,14 @@ final class CloudNavigationUITests: XCTestCase {
         attach("CloudNavigation-local-returned")
     }
 
-    private func launchCloud(loadingFolder: String? = nil) -> XCUIApplication {
+    private func launchCloud(loadingFolder: String? = nil, fastFolder: String? = nil) -> XCUIApplication {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchEnvironment["HPLAYER_DESIGN_SCREEN"] = "library"
         app.launchEnvironment["HPLAYER_UI_TEST_LOADING_FOLDER"] = loadingFolder
+        app.launchEnvironment["HPLAYER_UI_TEST_FAST_FOLDER"] = fastFolder
+        if fastFolder != nil { app.launchEnvironment["HPLAYER_DESIGN_STYLE"] = "light" }
         app.launch()
         return app
     }

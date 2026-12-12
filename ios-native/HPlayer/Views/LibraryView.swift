@@ -220,7 +220,9 @@ struct DirectoryView: View {
             }
             .task(id: "\(cid)|\(appState.sessionID.uuidString)") {
                 // 已经加载过这个账号的目录（切标签、从子目录返回）时静默刷新，不再整页转圈
-                if !InterfacePreview.active { await load(silent: loadedSessionID == appState.sessionID) }
+                if !InterfacePreview.active || InterfacePreview.simulatesFastListing(cid) {
+                    await load(silent: loadedSessionID == appState.sessionID)
+                }
             }
             .toolbar { toolbarItems }
             .onChange(of: sortKey) { _ in applySort() }
@@ -1102,6 +1104,13 @@ struct DirectoryView: View {
         InterfacePreview.active || (appState.isAuthenticated && loadedSessionID == appState.sessionID)
     }
 
+    private func directoryFiles(from client: Direct115Client) async throws -> [P115File] {
+        #if DEBUG
+        if InterfacePreview.simulatesFastListing(cid) { return try await InterfacePreview.fastListing(cid) }
+        #endif
+        return try await client.files(cid: cid)
+    }
+
     /// `silent` 为 true 时不出现转圈，也不会因为失败把已有的列表换成错误页（操作之后的刷新、下拉刷新用）
     private func load(silent: Bool = false) async {
         let sessionID = appState.sessionID
@@ -1125,7 +1134,7 @@ struct DirectoryView: View {
             if loadRequestID == requestID { loading = false }
         }
         do {
-            let result = try await direct.files(cid: cid)
+            let result = try await directoryFiles(from: direct)
             guard !Task.isCancelled, sessionID == appState.sessionID, requestID == loadRequestID else { return }
             listed = result
             applyVisibility()

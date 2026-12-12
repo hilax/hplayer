@@ -11,12 +11,29 @@ enum InterfacePreview {
     }
     static var active: Bool { screen != nil }
 
+    static func simulatesFastListing(_ cid: String) -> Bool {
+        #if DEBUG
+        return active && ProcessInfo.processInfo.environment["HPLAYER_UI_TEST_FAST_FOLDER"] == cid
+        #else
+        return false
+        #endif
+    }
+
     #if DEBUG
+    /// 模拟在导航动画中途返回的大目录，不连接真实账号。
+    static func fastListing(_ cid: String) async throws -> [P115File] {
+        try await Task.sleep(nanoseconds: 140_000_000)
+        return (1...287).map { index in
+            P115File(id: "test-dir-\(index)", parentId: cid, name: "目录 \(index)", isDir: true,
+                     kind: "folder", size: 0, pickCode: "", sha1: "", updatedAt: "", thumbUrl: "")
+        }
+    }
+
     /// 通过实际网盘入口检查目录路由，沿用 DirectoryView 的初始文件接口。
     static func cloudFiles(cid: String) -> [P115File]? {
         guard active else { return nil }
         // 固定在等待 115 返回目录的状态，UI 测试无需依赖网络延迟。
-        if ProcessInfo.processInfo.environment["HPLAYER_UI_TEST_LOADING_FOLDER"] == cid { return nil }
+        if simulatesFastListing(cid) || ProcessInfo.processInfo.environment["HPLAYER_UI_TEST_LOADING_FOLDER"] == cid { return nil }
         func file(_ id: String, _ name: String, folder: Bool = true) -> P115File {
             P115File(id: id, parentId: cid, name: name, isDir: folder,
                      kind: folder ? "folder" : "video", size: folder ? 0 : 1_000_000,
