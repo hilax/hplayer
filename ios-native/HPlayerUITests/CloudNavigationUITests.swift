@@ -19,14 +19,20 @@ final class CloudNavigationUITests: XCTestCase {
         let scienceFiction = app.buttons["library.file.101"]
         XCTAssertTrue(scienceFiction.waitForExistence(timeout: 10))
         XCTAssertTrue(app.navigationBars["电影"].exists)
+        XCTAssertTrue(app.buttons["library.menu"].firstMatch.isHittable)
+        XCTAssertTrue(app.buttons["library.rowMenu.movie"].waitForExistence(timeout: 5))
         XCTAssertFalse(cloud.isHittable, "A folder covers the Cloud tab")
         scienceFiction.tap()
         XCTAssertTrue(app.buttons["library.file.science-fiction"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.navigationBars["科幻"].exists)
+        XCTAssertFalse(app.buttons["library.rowMenu.movie"].exists)
+        XCTAssertTrue(app.buttons["library.rowMenu.science-fiction"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons.matching(identifier: "library.menu").count, 1)
         attach("CloudNavigation-nested")
 
         app.buttons["library.crumb.0"].tap()
         XCTAssertTrue(movies.waitForExistence(timeout: 5) && movies.isHittable, "The root breadcrumb returns to the Cloud tab")
+        XCTAssertTrue(app.buttons["library.menu"].firstMatch.isHittable)
         XCTAssertTrue(cloud.isHittable && cloud.isSelected)
 
         app.buttons["library.file.200"].tap()
@@ -39,6 +45,7 @@ final class CloudNavigationUITests: XCTestCase {
                    thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.5)),
                    withVelocity: .slow, thenHoldForDuration: 0.3)
         XCTAssertTrue(app.buttons["library.file.episode"].isHittable, "A cancelled swipe stays in the folder")
+        XCTAssertTrue(app.buttons["library.menu"].firstMatch.isHittable)
         XCTAssertFalse(cloud.isHittable)
         edge.press(forDuration: 0.05,
                    thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)),

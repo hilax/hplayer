@@ -134,6 +134,8 @@ struct DirectoryView: View {
     var rootHeader: AnyView? = nil
     var onSearch: (() -> Void)? = nil
     private var isRoot: Bool { rootTitle != nil }
+    /// 导航开始时旧目录还在屏幕上，菜单跟随路径切换，不能等 onDisappear。
+    private let isCurrentDirectory: Bool
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var mediaLibrary: MediaLibraryStore
@@ -183,7 +185,9 @@ struct DirectoryView: View {
          onPushRoute: ((DirectoryPushRoute) -> Void)? = nil,
          initialFiles: [P115File]? = nil, initialSelection: Set<String>? = nil,
          initialSheet: DirectorySheet? = nil, initialInfo: Direct115FileInfo? = nil,
-         rootTitle: String? = nil, rootHeader: AnyView? = nil, onSearch: (() -> Void)? = nil) {
+         rootTitle: String? = nil, rootHeader: AnyView? = nil, onSearch: (() -> Void)? = nil,
+         isCurrentDirectory: Bool = true) {
+        self.isCurrentDirectory = isCurrentDirectory
         self.rootTitle = rootTitle; self.rootHeader = rootHeader; self.onSearch = onSearch
         self.cid = cid; self.trail = trail; self.onJump = onJump
         self.onOpenDir = onOpenDir; self.onPlay = onPlay; self.onImported = onImported
@@ -408,7 +412,11 @@ struct DirectoryView: View {
             .accessibilityIdentifier("library.file.\(file.id)")
             .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
             if management && !selecting && !file.isDir {
-                rowMenu(file)
+                if isCurrentDirectory {
+                    rowMenu(file).transition(.identity)
+                } else {
+                    Color.clear.frame(width: 44, height: 44)
+                }
             }
         }
         .reveal(index, id: file.id)
@@ -506,17 +514,22 @@ struct DirectoryView: View {
             BarIconButton(icon: .search, label: "搜索网盘",
                           identifier: compact ? "cloud.search.compact" : "cloud.search", action: onSearch)
         }
-        Menu {
-            menuContent
-        } label: {
-            Image(appIconNamed: AppIcon.more.name)
-                .font(.scaled(20, weight: Theme.iconWeight))
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+        if isCurrentDirectory {
+            Menu {
+                menuContent
+            } label: {
+                Image(appIconNamed: AppIcon.more.name)
+                    .font(.scaled(20, weight: Theme.iconWeight))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(loading)
+            .accessibilityLabel("更多")
+            .accessibilityIdentifier(compact ? "library.menu.compact" : "library.menu")
+            .transition(.identity)
+        } else {
+            Color.clear.frame(width: 44, height: 44)
         }
-        .disabled(loading)
-        .accessibilityLabel("更多")
-        .accessibilityIdentifier(compact ? "library.menu.compact" : "library.menu")
     }
 
     /// 根页标题下面：账号条和快捷入口，再下面是「全部文件」栏目标题
@@ -660,7 +673,7 @@ struct DirectoryView: View {
                     .fontWeight(.semibold)
             }
         }
-        if !selecting && !isRoot {
+        if !selecting && !isRoot && isCurrentDirectory && !loading {
             ToolbarItem(placement: .primaryAction) {
                 moreMenu
             }
@@ -678,7 +691,6 @@ struct DirectoryView: View {
         } label: {
             NavigationIcon(.more)
         }
-        .disabled(loading)
         .accessibilityLabel("更多")
         .accessibilityIdentifier("library.menu")
     }

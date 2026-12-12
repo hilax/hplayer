@@ -20,6 +20,7 @@ on:
           - web-sources
           - navigation
           - navigation-details
+          - cloud-offline
           - playback-gestures
           - playback-media
   push:
@@ -209,6 +210,15 @@ jobs:
               -only-testing:HPlayerUITests/AnimeNavigationUITests
               -only-testing:HPlayerUITests/CloudNavigationUITests
               -only-testing:HPlayerUITests/TabBarUITests/testBackButtonReturnsEachTabWithItsNativeBar
+            )
+          elif [[ "$HPLAYER_TEST_SCOPE" == 'cloud-offline' ]]; then
+            test_filters=(
+              -only-testing:HPlayerTests/Direct115OfflineTests
+              -only-testing:HPlayerTests/ManagementTextTests
+              -only-testing:HPlayerTests/HomeNavigationTests
+              -only-testing:HPlayerUITests/CloudNavigationUITests
+              -only-testing:HPlayerUITests/RedesignFlowUITests/testOfflineTasksSwitchBetweenRunningDoneAndFailed
+              -only-testing:HPlayerUITests/RedesignFlowUITests/testOfflineRemovalFollowsTheSelectedMenuAndCancels
             )
           elif [[ "$HPLAYER_TEST_SCOPE" == 'playback-media' ]]; then
             test_filters=(

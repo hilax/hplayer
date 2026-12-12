@@ -74,6 +74,77 @@ final class Direct115OfflineTests: XCTestCase {
         XCTAssertNil(Direct115Client.parseTaskPage(["state": true, "tasks": NSNull()], requestedPage: 1))
     }
 
+    func testOfflineCountDistinguishesUnknownZeroAndLongNumbers() {
+        func text(_ count: Int?) -> String { CountSegment(id: "done", title: "已完成", count: count).countText }
+        XCTAssertEqual(text(nil), "—")
+        XCTAssertEqual(text(0), "0")
+        XCTAssertEqual(text(12345), "12345")
+    }
+
+    func testOfflineListCountsBeyondTenPagesInServerOrder() async throws {
+        RoutedURLProtocol.install { request in
+            let page = Int(RoutedURLProtocol.form(of: request)["page"] ?? "") ?? 0
+            let rows = (0..<30).map { offset in
+                self.rawTask("\(page)-\(offset)", status: page == 11 && offset == 29 ? -1 : 2, percent: 100)
+            }
+            return .json(["state": true, "data": ["count": 330, "page_row": 30, "tasks": rows]])
+        }
+        let api = client()
+        let first = try await api.offlinePage(1)
+        XCTAssertEqual(first.pageCount, 11)
+        let list = try await api.offlineList(startingWith: first)
+        XCTAssertEqual(RoutedURLProtocol.requests().count, 11)
+        XCTAssertEqual(list.filter { OfflineFilter.done.includes($0.status) }.count, 329)
+        XCTAssertEqual(list.filter { OfflineFilter.failed.includes($0.status) }.count, 1)
+        XCTAssertEqual(list.first?.id, "1-0")
+        XCTAssertEqual(list.last?.id, "11-29")
+    }
+
+    func testPollingKeepsHistoryAndRefreshesRunningTasksOutsideFirstPage() async throws {
+        let previous = ["a", "b", "c"].map {
+            Direct115Client.parseTask(rawTask($0, status: $0 == "b" ? -1 : 1, percent: 40))
+        }
+        RoutedURLProtocol.install { request in
+            let page = RoutedURLProtocol.form(of: request)["page"]
+            XCTAssertEqual(page, "3")
+            return .json(["state": true, "count": 3, "page_count": 3,
+                          "tasks": [self.rawTask("c", status: 2, percent: 100)]])
+        }
+        let first = Direct115OfflinePage(tasks: [previous[0]], total: 3, page: 1, pageCount: 3)
+        let result = try await client().offlineList(startingWith: first, polling: previous)
+        XCTAssertEqual(result.map(\.status), [.downloading, .failed, .done])
+        XCTAssertEqual(RoutedURLProtocol.requests().count, 1)
+        let empty = Direct115OfflinePage(tasks: [], total: 0, page: 1, pageCount: 0)
+        let cleared = try await client().offlineList(startingWith: empty, polling: previous)
+        XCTAssertTrue(cleared.isEmpty)
+    }
+
+    func testOfflineListRejectsIncompleteOrShiftedPages() async throws {
+        let task = rawTask("a", status: 2, percent: 100)
+        let first = Direct115OfflinePage(tasks: [Direct115Client.parseTask(task)], total: 2, page: 1, pageCount: 2)
+        for rows in [[], [task]] {
+            RoutedURLProtocol.install { _ in
+                .json(["state": true, "count": 2, "page_count": 2, "tasks": rows])
+            }
+            do {
+                _ = try await client().offlineList(startingWith: first)
+                XCTFail("不能用缺页或重复页覆盖完整缓存")
+            } catch {
+                XCTAssertTrue(error is Direct115OfflineError)
+            }
+        }
+    }
+
+    func testOfflineListKeepsDistinctRowsWithoutDeletionHashes() async throws {
+        let rows = ["first", "second"].map {
+            Direct115Client.parseTask(rawTask("", status: 2, percent: 100, extra: ["name": $0]))
+        }
+        let first = Direct115OfflinePage(tasks: rows, total: 2, page: 1, pageCount: 1)
+        let list = try await client().offlineList(startingWith: first)
+        XCTAssertEqual(list.map(\.name), ["first", "second"])
+        XCTAssertTrue(list.allSatisfy { $0.infoHash.isEmpty && $0.remoteHash.isEmpty })
+    }
+
     func testParsesFolderPath() {
         let path = Direct115Client.parseFolderPath(["path": [["cid": 0, "name": "根目录"], ["cid": "5", "name": "电影"], ["cid": "6", "name": "2024"]]])
         XCTAssertEqual(path, ["网盘", "电影", "2024"])

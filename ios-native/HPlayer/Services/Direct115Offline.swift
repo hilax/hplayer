@@ -30,7 +30,12 @@ struct Direct115OfflineTask: Equatable, Identifiable {
     /// 预计剩余秒数，0 表示未知
     var remainingSeconds: Int = 0
 
-    var id: String { infoHash.isEmpty ? remoteHash : infoHash }
+    var id: String {
+        if !infoHash.isEmpty { return infoHash }
+        if !remoteHash.isEmpty { return remoteHash }
+        // 缺少 hash 的历史记录也要分别计数；这个标识不能用来请求删除。
+        return "local:\(fileID):\(folderID):\(addedAt?.timeIntervalSince1970 ?? 0):\(name)"
+    }
 
     /// 任务来源，用来在列表里写「磁力链接」「HTTP 链接」
     var sourceLabel: String {
@@ -243,9 +248,12 @@ extension Direct115Client {
                     lastError = Direct115OfflineError.server("读取 115 离线任务失败（\(response.statusCode)）")
                     continue
                 }
-                if let parsed = Self.parseTaskPage(json, requestedPage: page) { return parsed }
-                if Self.succeeded(json) {
-                    return Direct115OfflinePage(tasks: [], total: 0, page: page, pageCount: 0)
+                if json["state"] == nil || Self.succeeded(json) {
+                    if let parsed = Self.parseTaskPage(json, requestedPage: page) { return parsed }
+                    let data = json["data"] as? [String: Any] ?? json
+                    if Self.succeeded(json), Int(Self.text(data["count"] ?? data["total"])) == 0 {
+                        return Direct115OfflinePage(tasks: [], total: 0, page: page, pageCount: 0)
+                    }
                 }
                 let code = Self.errorCode(json)
                 if code == 99 || code == 990001 { throw Direct115FileError.notLoggedIn }
@@ -261,6 +269,55 @@ extension Direct115Client {
             }
         }
         throw lastError
+    }
+
+    /// 完整读取后才交给页面。轮询时只要首页和总量没变，就只再读有进行中任务的页。
+    func offlineList(startingWith first: Direct115OfflinePage,
+                     polling previous: [Direct115OfflineTask]? = nil) async throws -> [Direct115OfflineTask] {
+        let incomplete = Direct115OfflineError.server("离线任务列表不完整，请稍后刷新。")
+        let width = first.tasks.count
+        guard width > 0 else {
+            guard first.total == 0, first.pageCount <= 1 else { throw incomplete }
+            return []
+        }
+        // 防止错误的分页数据触发无界请求。不能把截断的列表当作完整结果。
+        guard (1...10_000).contains(first.pageCount) else { throw incomplete }
+        var pages = [1: first.tasks]
+        let canReuse = previous.map {
+            $0.count == first.total && ($0.count - 1) / width + 1 == first.pageCount
+                && $0.prefix(width).map(\.id) == first.tasks.map(\.id)
+        } ?? false
+        if first.hasMore {
+            var pending = [Int]()
+            for page in 2...first.pageCount {
+                if canReuse, let previous {
+                    let slice = previous.dropFirst((page - 1) * width).prefix(width)
+                    if slice.allSatisfy({ $0.status == .done || $0.status == .failed }) {
+                        pages[page] = Array(slice)
+                        continue
+                    }
+                }
+                pending.append(page)
+            }
+            try await withThrowingTaskGroup(of: Direct115OfflinePage.self) { group in
+                var queue = pending.makeIterator()
+                for _ in 0..<min(3, pending.count) {
+                    if let page = queue.next() { group.addTask { try await self.offlinePage(page) } }
+                }
+                for try await result in group {
+                    try Task.checkCancellation()
+                    guard !result.tasks.isEmpty else { throw incomplete }
+                    pages[result.page] = result.tasks
+                    if let page = queue.next() { group.addTask { try await self.offlinePage(page) } }
+                }
+            }
+        }
+        try Task.checkCancellation()
+        var seen = Set<String>()
+        let tasks = (1...first.pageCount).flatMap { pages[$0] ?? [] }.filter { seen.insert($0.id).inserted }
+        // 新增/删除任务可能使翻页期间的边界变化，保留上次完整结果，避免数量突然变少。
+        if first.total > width && tasks.count != first.total { throw incomplete }
+        return tasks
     }
 
     /// 删除任务。`deleteFiles` 为 true 时连已经下载到网盘里的文件一起删除（进回收站）。
@@ -607,12 +664,15 @@ extension Direct115Client {
         let tasks = rows.map(parseTask)
         let total = Int(text(container["count"] ?? json["count"])) ?? Int(text(container["total"] ?? json["total"])) ?? 0
         let reportedPages = Int(text(container["page_count"] ?? json["page_count"])) ?? 0
-        let pageCount = reportedPages > 0 ? reportedPages : (tasks.isEmpty ? 0 : page)
+        let width = Int(text(container["page_row"] ?? container["page_size"])) ?? tasks.count
+        let inferred = total > 0 && width > 0 ? 1 + (total - 1) / width : 0
+        let pageCount = reportedPages > 0 ? reportedPages : (tasks.isEmpty ? 0 : max(page, inferred))
         return Direct115OfflinePage(tasks: tasks, total: max(total, tasks.count), page: page, pageCount: pageCount)
     }
 
     static func parseTask(_ raw: [String: Any]) -> Direct115OfflineTask {
-        let percent = Double(text(raw["percentDone"])) ?? 0
+        let progress = Double(text(raw["percentDone"])) ?? 0
+        let percent = progress.isFinite ? min(max(progress, 0), 100) : 0
         let code = Int(text(raw["status"])) ?? 0
         let status: Direct115OfflineTask.Status
         switch code {
@@ -626,7 +686,7 @@ extension Direct115Client {
             name: text(raw["name"]),
             size: Int(text(raw["size"])) ?? 0,
             status: status,
-            percent: min(max(percent, 0), 100),
+            percent: percent,
             fileID: text(raw["file_id"]),
             folderID: text(raw["wp_path_id"]),
             remoteHash: text(raw["info_hash"]),

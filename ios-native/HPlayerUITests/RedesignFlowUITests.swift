@@ -257,11 +257,48 @@ final class RedesignFlowUITests: XCTestCase {
         let running = app.buttons["library.offline.segment.running"]
         XCTAssertTrue(running.waitForExistence(timeout: 20))
         XCTAssertTrue(running.isSelected)
+        XCTAssertEqual(running.label, "进行中 3")
+        XCTAssertEqual(app.buttons["library.offline.segment.done"].label, "已完成 2")
+        XCTAssertEqual(app.buttons["library.offline.segment.failed"].label, "失败 1")
         app.buttons["library.offline.segment.done"].tap()
         XCTAssertTrue(wait { app.buttons["library.offline.segment.done"].isSelected })
         app.buttons["library.offline.segment.failed"].tap()
         XCTAssertTrue(wait { app.buttons["library.offline.segment.failed"].isSelected })
         XCTAssertFalse(running.isSelected)
+        XCTAssertEqual(app.buttons["library.offline.segment.done"].label, "已完成 2")
+        XCTAssertEqual(app.buttons["library.offline.segment.failed"].label, "失败 1")
+    }
+
+    func testOfflineRemovalFollowsTheSelectedMenuAndCancels() {
+        let app = launch("offline")
+        defer { app.terminate() }
+        let title = app.staticTexts["删除这个离线任务？"].firstMatch
+        let rows = [
+            ("8e3f1c7a92b04d5e6f8091a2b3c4d5e6f7081920", "Dune.Part.Two.2024.2160p.WEB-DL.mkv"),
+            ("5b8d2a41c7e9f03b6a1d4c8e2f7a9b3c5d6e7f80", "Severance.S02.Complete.1080p"),
+        ]
+        var positions: [CGFloat] = []
+        for (index, row) in rows.enumerated() {
+            let menu = app.buttons["library.offline.menu.\(row.0)"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 20))
+            menu.tap()
+            let delete = app.buttons["删除任务"].firstMatch
+            XCTAssertTrue(delete.waitForExistence(timeout: 5))
+            delete.tap()
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["仅删除任务"].firstMatch.isHittable)
+            XCTAssertTrue(app.buttons["删除任务和已下载的文件"].firstMatch.isHittable)
+            XCTAssertEqual(app.staticTexts["library.offline.confirm.name"].label, row.1)
+            positions.append(title.frame.midY)
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "Offline-confirm-\(index)"
+            shot.lifetime = .keepAlways
+            add(shot)
+            app.buttons["取消"].firstMatch.tap()
+            XCTAssertTrue(wait { !title.exists })
+            XCTAssertEqual(app.buttons["library.offline.segment.running"].label, "进行中 3")
+        }
+        XCTAssertGreaterThan(abs(positions[1] - positions[0]), 40, "确认操作应跟随不同的任务菜单")
     }
 
     private func wait(_ predicate: @escaping () -> Bool) -> Bool {

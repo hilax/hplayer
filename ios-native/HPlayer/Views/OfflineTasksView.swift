@@ -90,8 +90,7 @@ struct OfflineTasksView: View {
     @State private var problem: String?
     @State private var loadRequestID = UUID()
 
-    /// 最多读取的页数（每页 30 个任务），避免任务很多时一直读下去
-    private static let maxPages = 10
+    @State private var refreshing = false
     private static let pollNanoseconds: UInt64 = 5_000_000_000
 
     /// 全局内存缓存：再次进入页面时瞬间展示，无需等待转圈
@@ -109,13 +108,10 @@ struct OfflineTasksView: View {
          initialFilter: OfflineFilter = .running, initialFolderLabels: [String: String] = [:],
          initialShowAdd: Bool = false) {
         self.onShowFolder = onShowFolder
-        let existing = initialTasks ?? Self.cachedTasks ?? []
-        _tasks = State(initialValue: existing)
-        _loading = State(initialValue: initialTasks == nil && existing.isEmpty)
+        _tasks = State(initialValue: initialTasks ?? [])
+        _loading = State(initialValue: initialTasks == nil)
         _filter = State(initialValue: initialFilter.rawValue)
-        var labels = Self.cachedFolderLabels
-        for (k, v) in initialFolderLabels { labels[k] = v }
-        _folderLabels = State(initialValue: labels)
+        _folderLabels = State(initialValue: initialFolderLabels)
         _showAdd = State(initialValue: initialShowAdd)
     }
 
@@ -124,6 +120,11 @@ struct OfflineTasksView: View {
             CountSegmentedControl(segments: segments, selection: $filter, identifierPrefix: "library.offline.segment")
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
+            if !error.isEmpty && !tasks.isEmpty {
+                Button("刷新失败，显示上次结果。点此重试") { Task { await load() } }
+                    .font(Theme.Typo.caption)
+                    .padding(.top, 8)
+            }
             clearRow
             content
         }
@@ -136,34 +137,32 @@ struct OfflineTasksView: View {
         }
         .designScreen("offline")
         .hudProgress(operation)
-        .task {
+        .task(id: appState.sessionID) {
             if InterfacePreview.active { return }
             if Self.cachedSessionID != appState.sessionID {
                 Self.clearCache()
                 Self.cachedSessionID = appState.sessionID
+                pendingRemoval = nil
+                pendingClear = nil
             }
-            await load(silent: !loading)
+            tasks = Self.cachedTasks ?? []
+            folderLabels = Self.cachedFolderLabels
+            loading = Self.cachedTasks == nil
+            await load()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.pollNanoseconds)
                 if Task.isCancelled { break }
-                // 轮询进行中任务时仅刷新首页，速度更快且不浪费网络带宽
-                if hasRunning, operation == nil, !showAdd { await load(silent: true, onlyFirstPage: true) }
+                if hasRunning, !refreshing, operation == nil, pendingRemoval == nil, !showAdd {
+                    await load(polling: true)
+                }
             }
         }
         .navigationDestination(isPresented: $showAdd) {
             OfflineAddSheet(client: appState.directClient()) { summary in
                 filter = OfflineFilter.running.rawValue
                 HUD.show("已添加 \(summary.succeeded) 个离线任务", .success)
-                Task { await load(silent: true, onlyFirstPage: true) }
+                // 返回本页时由 .task 重新同步完整列表。
             }
-        }
-        .confirmationDialog("删除这个离线任务？", isPresented: removalBinding, titleVisibility: .visible,
-                            presenting: pendingRemoval) { task in
-            Button("仅删除任务") { remove(task, deleteFiles: false) }
-            Button("删除任务和已下载的文件", role: .destructive) { remove(task, deleteFiles: true) }
-            Button("取消", role: .cancel) { }
-        } message: { task in
-            Text(task.name.isEmpty ? "这个任务" : "「" + task.name + "」")
         }
         .alert(clearAlertTitle, isPresented: clearBinding, presenting: pendingClear) { scope in
             Button(scope == .failed ? "清除失败任务" : "清除已完成", role: .destructive) { clear(scope) }
@@ -192,7 +191,8 @@ struct OfflineTasksView: View {
     private var segments: [CountSegment] {
         OfflineFilter.allCases.map { option in
             CountSegment(id: option.rawValue, title: option.title,
-                         count: tasks.filter { option.includes($0.status) }.count)
+                         count: loading || (!error.isEmpty && tasks.isEmpty) ? nil :
+                             tasks.lazy.filter { option.includes($0.status) }.count)
         }
     }
 
@@ -204,8 +204,10 @@ struct OfflineTasksView: View {
         Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })
     }
 
-    private var removalBinding: Binding<Bool> {
-        Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } })
+    private func removalBinding(for task: Direct115OfflineTask) -> Binding<Bool> {
+        Binding(get: { pendingRemoval?.id == task.id }, set: { presented in
+            if !presented && pendingRemoval?.id == task.id { pendingRemoval = nil }
+        })
     }
 
     private var clearBinding: Binding<Bool> {
@@ -221,7 +223,7 @@ struct OfflineTasksView: View {
 
     @ViewBuilder
     private var content: some View {
-        if loading {
+        if loading && visibleTasks.isEmpty {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if !error.isEmpty && tasks.isEmpty {
@@ -278,7 +280,7 @@ struct OfflineTasksView: View {
             .padding(.bottom, 24)
         }
         .scrollIndicators(.hidden)
-        .refreshable { await load(silent: true) }
+        .refreshable { await load() }
     }
 
     // MARK: 任务卡片
@@ -378,8 +380,9 @@ struct OfflineTasksView: View {
         }
     }
 
+    @ViewBuilder
     private func taskMenu(_ task: Direct115OfflineTask) -> some View {
-        Menu {
+        let menu = Menu {
             if !task.sourceURL.isEmpty {
                 Button {
                     copyLink(task)
@@ -408,6 +411,61 @@ struct OfflineTasksView: View {
         }
         .accessibilityLabel("任务菜单")
         .accessibilityIdentifier("library.offline.menu.\(task.id)")
+        .disabled(loading || operation != nil)
+
+        // 弹出位置和待删除的任务都跟随这一个菜单，避免列表共用页面中心作为锚点。
+        if #available(iOS 16.4, *) {
+            menu.popover(isPresented: removalBinding(for: task)) {
+                VStack(spacing: 0) {
+                    Text("删除这个离线任务？")
+                        .font(.headline)
+                    Text(task.name.isEmpty ? "未命名任务" : task.name)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("library.offline.confirm.name")
+                        .lineLimit(3)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    Divider()
+                    removalActions(task)
+                        .buttonStyle(.borderless)
+                        .controlSize(.large)
+                }
+                .padding(.vertical, 14)
+                .frame(width: 268)
+                .fixedSize(horizontal: false, vertical: true)
+                .presentationCompactAdaptation(.popover)
+            }
+        } else {
+            menu.confirmationDialog("删除这个离线任务？", isPresented: removalBinding(for: task),
+                                    titleVisibility: .visible) {
+                removalActions(task)
+            } message: {
+                Text(task.name.isEmpty ? "未命名任务" : task.name)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func removalActions(_ task: Direct115OfflineTask) -> some View {
+        Button {
+            pendingRemoval = nil
+            remove(task, deleteFiles: false)
+        } label: {
+            Text("仅删除任务").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+        }
+        Button(role: .destructive) {
+            pendingRemoval = nil
+            remove(task, deleteFiles: true)
+        } label: {
+            Text("删除任务和已下载的文件").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+        }
+        Button(role: .cancel) {
+            pendingRemoval = nil
+        } label: {
+            Text("取消").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+        }
     }
 
     // MARK: 顶栏与底栏
@@ -461,9 +519,12 @@ struct OfflineTasksView: View {
 
     // MARK: 操作
 
-    private func run(_ title: String, _ work: @escaping (Direct115Client) async throws -> String) {
+    private func run(_ title: String, removing matches: @escaping (Direct115OfflineTask) -> Bool,
+                     _ work: @escaping (Direct115Client) async throws -> String) {
         guard operation == nil, let client = appState.directClient() else { return }
         let sessionID = appState.sessionID
+        loadRequestID = UUID()
+        refreshing = false
         operation = title
         Task {
             var done: String?
@@ -479,9 +540,11 @@ struct OfflineTasksView: View {
                 Haptics.warning()
                 problem = failure
             } else {
+                tasks.removeAll(where: matches)
+                Self.cachedTasks = tasks
                 if let done { HUD.show(done, .success) }
             }
-            await load(silent: true)
+            await load()
         }
     }
 
@@ -491,18 +554,14 @@ struct OfflineTasksView: View {
             problem = "这个任务没有编号，无法删除。"
             return
         }
-        tasks.removeAll { $0.id == task.id }
-        Self.cachedTasks = tasks
-        run(deleteFiles ? "正在删除任务和文件…" : "正在删除任务…") { client in
+        run(deleteFiles ? "正在删除任务和文件…" : "正在删除任务…", removing: { $0.id == task.id }) { client in
             try await client.deleteOfflineTasks([hash], deleteFiles: deleteFiles)
             return deleteFiles ? "已删除任务，文件已移入回收站" : "已删除任务"
         }
     }
 
     private func clear(_ scope: Direct115OfflineClearScope) {
-        tasks.removeAll { scope == .failed ? $0.status == .failed : $0.status == .done }
-        Self.cachedTasks = tasks
-        run("正在清除任务…") { client in
+        run("正在清除任务…", removing: { scope == .failed ? $0.status == .failed : $0.status == .done }) { client in
             try await client.clearOfflineTasks(scope)
             return scope == .failed ? "已清除失败的任务" : "已清除已完成的任务"
         }
@@ -534,12 +593,8 @@ struct OfflineTasksView: View {
 
     // MARK: 加载
 
-    private static func unique(_ tasks: [Direct115OfflineTask]) -> [Direct115OfflineTask] {
-        var seen = Set<String>()
-        return tasks.filter { seen.insert($0.id).inserted }
-    }
-
-    private func load(silent: Bool = false, onlyFirstPage: Bool = false) async {
+    private func load(polling: Bool = false) async {
+        guard operation == nil else { return }
         guard appState.isAuthenticated, let client = appState.directClient() else {
             loading = false
             error = "请先登录 115"
@@ -548,77 +603,35 @@ struct OfflineTasksView: View {
         let sessionID = appState.sessionID
         let requestID = UUID()
         loadRequestID = requestID
-        if !silent && tasks.isEmpty {
-            loading = true
-            error = ""
+        refreshing = true
+        loading = Self.cachedTasks == nil
+        error = ""
+        defer {
+            if requestID == loadRequestID { refreshing = false }
         }
         do {
-            // 第 1 步：优先加载第一页，立即呈现在界面上（消除白屏/长时转圈）
-            let firstResult = try await client.offlinePage(1)
+            let first = try await client.offlinePage(1)
             guard !Task.isCancelled, sessionID == appState.sessionID, requestID == loadRequestID else { return }
 
-            if onlyFirstPage {
-                // 仅刷新首页：将更新的任务与已有列表合并，保持其他页数据
-                tasks = Self.unique(firstResult.tasks + tasks)
-                Self.cachedTasks = tasks
-                Self.cachedSessionID = sessionID
-                error = ""
-                loading = false
-                resolveFoldersAsync(client, sessionID: sessionID)
-                return
+            // 冷启动可先看首页；统计仍是占位符，已有完整缓存时绝不用单页覆盖它。
+            if loading && first.hasMore {
+                var seen = Set<String>()
+                tasks = first.tasks.filter { seen.insert($0.id).inserted }
             }
-
-            var collected = firstResult.tasks
-            tasks = Self.unique(collected)
-            Self.cachedTasks = tasks
+            let result = try await client.offlineList(startingWith: first, polling: polling ? tasks : nil)
+            guard !Task.isCancelled, sessionID == appState.sessionID, requestID == loadRequestID else { return }
+            if let pendingRemoval, !result.contains(where: { $0.id == pendingRemoval.id && $0.status == pendingRemoval.status }) {
+                self.pendingRemoval = nil
+            }
+            tasks = result
+            Self.cachedTasks = result
             Self.cachedSessionID = sessionID
-            error = ""
             loading = false
             resolveFoldersAsync(client, sessionID: sessionID)
-
-            // 第 2 步：后台并发加载剩余页（限制最多 maxPages 页）
-            let totalPages = min(firstResult.pageCount, Self.maxPages)
-            if totalPages > 1 {
-                let remainingPages = Array(2...totalPages)
-                await withTaskGroup(of: (Int, [Direct115OfflineTask])?.self) { group in
-                    var pageIndex = 0
-                    let concurrency = 3
-                    while pageIndex < remainingPages.count && pageIndex < concurrency {
-                        let p = remainingPages[pageIndex]
-                        pageIndex += 1
-                        group.addTask {
-                            guard !Task.isCancelled else { return nil }
-                            let res = try? await client.offlinePage(p)
-                            return res.map { (p, $0.tasks) }
-                        }
-                    }
-
-                    for await result in group {
-                        guard !Task.isCancelled, sessionID == appState.sessionID, requestID == loadRequestID else { break }
-                        if let (_, newTasks) = result, !newTasks.isEmpty {
-                            collected.append(contentsOf: newTasks)
-                            tasks = Self.unique(collected)
-                            Self.cachedTasks = tasks
-                        }
-                        if pageIndex < remainingPages.count {
-                            let nextP = remainingPages[pageIndex]
-                            pageIndex += 1
-                            group.addTask {
-                                guard !Task.isCancelled else { return nil }
-                                let res = try? await client.offlinePage(nextP)
-                                return res.map { (nextP, $0.tasks) }
-                            }
-                        }
-                    }
-                }
-                guard !Task.isCancelled, sessionID == appState.sessionID, requestID == loadRequestID else { return }
-                tasks = Self.unique(collected)
-                Self.cachedTasks = tasks
-                resolveFoldersAsync(client, sessionID: sessionID)
-            }
         } catch {
             guard !Task.isCancelled, sessionID == appState.sessionID, requestID == loadRequestID else { return }
-            if !silent && tasks.isEmpty { self.error = error.userMessage }
+            if loading { tasks = [] }
+            if !polling { self.error = error.userMessage }
             loading = false
         }
     }

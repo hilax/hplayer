@@ -7,7 +7,10 @@ import SwiftUI
 struct CountSegment: Identifiable, Equatable {
     let id: String
     let title: String
-    let count: Int
+    /// nil 表示统计未完成，不能先显示成 0。
+    let count: Int?
+
+    var countText: String { count.map { String($0) } ?? "—" }
 }
 
 /// 页面顶部的分段切换：「进行中 2 | 已完成 14 | 失败 1」
@@ -40,19 +43,22 @@ struct CountSegmentedControl: View {
         } label: {
             HStack(spacing: 4) {
                 Text(segment.title)
-                Text(String(segment.count))
+                Text(segment.countText)
                     .font(Theme.Typo.caption.monospacedDigit())
                     .foregroundStyle(selected ? Theme.textSecondary : Theme.textTertiary)
+                    .layoutPriority(1)
             }
             .font(Theme.Typo.row.weight(selected ? .semibold : .regular))
             .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
             .frame(maxWidth: .infinity, minHeight: 36)
             .background(selected ? Theme.surfaceHigh : Color.clear,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(segment.title) \(segment.count)")
+        .accessibilityLabel("\(segment.title) \(segment.count == nil ? "待统计" : segment.countText)")
         .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
         .accessibilityIdentifier("\(identifierPrefix).\(segment.id)")
     }

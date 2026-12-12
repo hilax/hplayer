@@ -56,7 +56,8 @@ struct CloudTab: View {
             }, management: true, onOpenPage: { openPage($0) },
                           onPushRoute: { navigation.path.append($0) },
                           initialFiles: previewFiles(cid: "0"),
-                          rootTitle: "网盘", rootHeader: AnyView(rootHeader), onSearch: onSearch)
+                          rootTitle: "网盘", rootHeader: AnyView(rootHeader), onSearch: onSearch,
+                          isCurrentDirectory: navigation.path.isEmpty)
             .id(appState.sessionID)
             .navigationTitle("")
         } else {
@@ -333,7 +334,8 @@ struct CloudTab: View {
             play(file, files)
         }, management: true, onOpenPage: { openPage($0) },
                       onPushRoute: { navigation.path.append($0) },
-                      initialFiles: previewFiles(cid: crumb.cid))
+                      initialFiles: previewFiles(cid: crumb.cid),
+                      isCurrentDirectory: path.last == .folder(crumb) && path.count == navigation.path.count)
         .navigationTitle(crumb.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
