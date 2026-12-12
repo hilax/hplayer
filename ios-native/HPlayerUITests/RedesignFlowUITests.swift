@@ -272,10 +272,11 @@ final class RedesignFlowUITests: XCTestCase {
         let app = launch("portrait")
         defer { app.terminate() }
         XCTAssertTrue(app.buttons["playback.more"].waitForExistence(timeout: 20))
-        // 右上角「…」只放定时关闭：在按钮下面展开，选一项就收起；提前缓存、复制诊断信息不在竖屏出现
+        // 竖屏「…」包含自动 HDR 和定时关闭，提前缓存、复制诊断信息不在竖屏出现
         app.buttons["playback.more"].tap()
         let sleepEnd = app.buttons["playback.sleep.end"]
         XCTAssertTrue(sleepEnd.waitForExistence(timeout: 5), "The ellipsis opens the sleep timer menu")
+        XCTAssertTrue(app.switches["playback.autoHDR"].exists)
         XCTAssertTrue(app.buttons["playback.sleep.off"].exists)
         XCTAssertFalse(app.buttons["提前缓存"].exists)
         sleepEnd.tap()

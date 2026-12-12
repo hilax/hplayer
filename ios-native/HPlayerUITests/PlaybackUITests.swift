@@ -1,6 +1,50 @@
 import XCTest
 
 final class PlaybackUITests: XCTestCase {
+    func testAutomaticHDRInBothOrientations() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        // 合成的 10 位 HEVC 灰阶，BT.2020 / PQ，峰值 1000 尼特。
+        app.launchEnvironment["HPLAYER_UI_TEST_URL"] = "http://127.0.0.1:8765/range/hdr-pq-fixture.mp4"
+        app.launchEnvironment["HPLAYER_UI_TEST_KEEP_CONTROLS_VISIBLE"] = "1"
+        app.launch()
+        let surface = app.otherElements["playback.surface"]
+        let pause = app.buttons["playback.playPause"]
+        let more = app.buttons["playback.more"]
+        let toggle = app.switches["playback.autoHDR"].firstMatch
+        XCTAssertTrue(wait(timeout: 30) {
+            surface.exists && self.isLandscape(app) && self.metric("time", surface: surface) > 1
+                && (pause.value as? String) == "playing"
+        }, "HDR fixture did not start: \(surface.value as? String ?? "")")
+        more.tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        let wasOn = (toggle.value as? String) == "1"
+        let change = {
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        }
+        if wasOn { change() }
+        XCTAssertTrue(wait { (toggle.value as? String) == "0" })
+        // 只有 mpv 实际报告 SDR 输出才显示这个标签。模拟器不要求支持 EDR。
+        XCTAssertTrue(app.staticTexts["HDR → SDR"].waitForExistence(timeout: 8))
+        snapshot("HDR-landscape-SDR")
+        surface.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).tap()
+        XCTAssertTrue(wait { !toggle.exists })
+        pause.tap()
+        XCTAssertTrue(wait { (pause.value as? String) == "paused" })
+        let position = metric("time", surface: surface)
+        app.buttons["playback.orientation"].tap()
+        XCTAssertTrue(wait { !self.isLandscape(app) && more.isHittable })
+        more.tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertEqual(toggle.value as? String, "0")
+        change()
+        XCTAssertTrue(wait { (toggle.value as? String) == "1" })
+        snapshot("HDR-portrait-auto")
+        XCTAssertEqual(pause.value as? String, "paused")
+        XCTAssertEqual(metric("time", surface: surface), position, accuracy: 0.3)
+        if !wasOn { change() }
+    }
+
     func testScreenSeekingKeepsControlsHiddenInLandscape() {
         checkScreenSeekingKeepsControlsHidden(portrait: false)
     }

@@ -258,8 +258,8 @@ struct PlaybackControlsView: View {
     @State private var quickMenu: QuickMenu?
     @ObservedObject private var gestureStore = PlaybackGestureStore.shared
     private var gestureSettings: PlaybackGestureSettings { gestureStore.settings }
-    /// 竖屏右上角「…」点开的定时关闭菜单
-    @State private var showSleepMenu = false
+    /// 竖屏右上角的自动 HDR 和定时关闭菜单
+    @State private var showPortraitMore = false
     @State private var boosting = false
     /// 长按上滑锁定 / 长按下滑取消锁定倍速状态机（锁定期间画面不显示悬浮条）
     @State private var boostTracker = PlaybackBoostLockTracker()
@@ -393,8 +393,8 @@ struct PlaybackControlsView: View {
                         }
                     }
 
-                    if showSleepMenu && !locked && !landscape {
-                        sleepMenu(insets: insets)
+                    if showPortraitMore && !locked && !landscape {
+                        portraitMoreMenu(insets: insets)
                             .zIndex(6)
                     }
 
@@ -444,14 +444,14 @@ struct PlaybackControlsView: View {
                 .onChange(of: landscape) { isLandscape in
                     isLandscapeWindow = isLandscape
                     popover = nil
-                    showSleepMenu = false
+                    showPortraitMore = false
                     quickMenu = nil
                     // 竖屏的选集抽屉在横屏不显示，转过去时收起，免得挡住手势
                     if isLandscape { showList = false }
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
                 // 控制栏收起时弹出层跟着收起，不会留一个看不见的弹出层挡住自动隐藏
-                .onChange(of: controlsVisible) { if !$0 { popover = nil; showSleepMenu = false } }
+                .onChange(of: controlsVisible) { if !$0 { popover = nil; showPortraitMore = false } }
             }
             .ignoresSafeArea()
         }
@@ -486,7 +486,7 @@ struct PlaybackControlsView: View {
             case "sleep":
                 // 竖屏「…」的定时关闭菜单：预设 30 分钟，截图里能看到选中行和按钮上的小点
                 sleepTimer = .minutes(30)
-                showSleepMenu = true
+                showPortraitMore = true
             default: break
             }
             #endif
@@ -659,7 +659,9 @@ struct PlaybackControlsView: View {
         } else if let resolution {
             result.append(resolution)
         }
-        if playback.videoBadges.contains("HDR") { result.append("HDR") }
+        if let badge = playback.hdr.badge(inPictureInPicture: playback.pictureInPictureActive) {
+            result.append(badge)
+        }
         return result
     }
 
@@ -925,7 +927,8 @@ struct PlaybackControlsView: View {
                 .transition(popoverTransition(from: button, in: size))
         case .aspect, .more:
             let top = (button?.maxY ?? topEdge + 44) + 8
-            popoverContent(kind, maxHeight: max(120, timelineTop - top - 8))
+            let bottom = kind == .more ? size.height - bottomEdge : timelineTop
+            popoverContent(kind, maxHeight: max(120, bottom - top - 8))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 .padding(.top, top)
                 .padding(.trailing, trailingEdge)
@@ -952,7 +955,8 @@ struct PlaybackControlsView: View {
         case .aspect:
             aspectPopover.fixedSize().playerGlass(cornerRadius: Theme.Radius.sheet)
         case .more:
-            morePopover.fixedSize().playerGlass(cornerRadius: Theme.Radius.sheet)
+            HuggingScroll(maxHeight: maxHeight) { morePopover }
+                .fixedSize().playerGlass(cornerRadius: Theme.Radius.sheet)
         case .episodes:
             EmptyView()
         }
@@ -1367,6 +1371,36 @@ struct PlaybackControlsView: View {
 
     // MARK: 弹出层 · 更多
 
+    private var hdrToggle: some View {
+        let detail = castManager.isCasting ? "仅影响本机播放"
+            : playback.hdr.status(inPictureInPicture: playback.pictureInPictureActive)
+        return Toggle(isOn: Binding(
+            get: { playback.hdr.automatic },
+            set: { playback.setAutomaticHDR($0) }
+        )) {
+            HStack(spacing: 10) {
+                Image(icon: .brightnessHigh)
+                    .font(.scaled(16))
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自动 HDR")
+                        .font(.scaled(15, weight: .medium))
+                    Text(detail)
+                        .font(.scaled(12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .tint(Theme.accentFill)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .frame(minHeight: 48)
+        .accessibilityLabel("自动 HDR，\(detail)")
+        .accessibilityHint("开启后在支持的屏幕上播放 HDR，关闭后将 HDR 视频转换为 SDR。")
+        .accessibilityIdentifier("playback.autoHDR")
+    }
+
     /// 和系统菜单一样：解码、提前缓存、定时关闭点进去是二级页，左上角返回；最后是复制诊断信息
     private var morePopover: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -1392,6 +1426,7 @@ struct PlaybackControlsView: View {
                 popoverDivider
                 moreOptions(section)
             } else {
+                hdrToggle
                 moreRow(.decoder, title: "解码", value: playback.decoding.title, id: "decoding") { openMoreSection(.decoding) }
                 moreRow(.download, title: "提前缓存", value: playback.readahead.title, id: "readahead") { openMoreSection(.readahead) }
                 moreRow(.sleepTimer, title: "定时关闭", value: sleepTimer.title, id: "sleep") { openMoreSection(.sleep) }
@@ -1882,10 +1917,10 @@ struct PlaybackControlsView: View {
                         }
                         GlassIconButton(systemImage: AppIcon.screenshot.name, label: "截图") { takeScreenshot() }
                             .accessibilityIdentifier("playback.screenshot")
-                        // 「…」只放定时关闭：打开时多一圈亮边，设了定时右上角有一个金色小点
-                        GlassIconButton(systemImage: AppIcon.more.name, label: "定时关闭") { toggleSleepMenu() }
+                        // 菜单打开时多一圈亮边，设了定时右上角有一个金色小点
+                        GlassIconButton(systemImage: AppIcon.more.name, label: "更多设置") { togglePortraitMore() }
                             .overlay {
-                                if showSleepMenu {
+                                if showPortraitMore {
                                     Circle()
                                         .strokeBorder(Color.white.opacity(Theme.Opacity.strong), lineWidth: 1.2)
                                         .transition(.opacity)
@@ -1904,7 +1939,7 @@ struct PlaybackControlsView: View {
                                         .accessibilityHidden(true)
                                 }
                             }
-                            .accessibilityValue(sleepTimer == .off ? "未开启" : sleepTimer.title)
+                            .accessibilityValue(sleepTimer == .off ? "" : "定时关闭，\(sleepTimer.title)")
                             .accessibilityIdentifier("playback.more")
                     }
                 }
@@ -1960,22 +1995,24 @@ struct PlaybackControlsView: View {
         .zIndex(2)
     }
 
-    /// 「…」下面展开的定时关闭菜单：毛玻璃卡片，右边和按钮对齐；选项和横屏的定时关闭一致。
+    /// 「…」下面展开的菜单，右边和按钮对齐，开关和定时选项与横屏共享。
     /// 画在整页上面（竖屏视频区一般只有 220 左右高，放不下五行），点卡片以外的地方收起。
-    private func sleepMenu(insets: EdgeInsets) -> some View {
+    private func portraitMoreMenu(insets: EdgeInsets) -> some View {
         ZStack(alignment: .topTrailing) {
             Color.clear
                 .contentShape(Rectangle())
-                .onTapGesture { closeSleepMenu() }
+                .onTapGesture { closePortraitMore() }
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
+                hdrToggle
+                Divider().padding(.horizontal, 10)
                 menuHeader("定时关闭")
                 ForEach(SleepTimer.options) { option in
                     sleepMenuRow(option)
                 }
             }
             .padding(6)
-            .frame(width: 204)
+            .frame(width: 236)
             .portraitMenuSurface()
             // 视频区顶部：状态栏占位 + 上边距 6 + 按钮 42 + 间隙 8
             .padding(.top, insets.top + 6 + 42 + 8)
@@ -1984,7 +2021,7 @@ struct PlaybackControlsView: View {
                 insertion: .scale(scale: 0.6, anchor: .topTrailing).combined(with: .opacity),
                 removal: .scale(scale: 0.94, anchor: .topTrailing).combined(with: .opacity)))
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("定时关闭")
+            .accessibilityLabel("更多设置")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1993,7 +2030,7 @@ struct PlaybackControlsView: View {
         let selected = sleepTimer == option
         return menuRow(option.title, selected: selected, id: "playback.sleep.\(option.id)") {
             setSleepTimer(option)
-            closeSleepMenu()
+            closePortraitMore()
         } content: {
             menuTitle(option.title, selected: selected)
         }
@@ -3383,7 +3420,7 @@ struct PlaybackControlsView: View {
             cancelLockedBoost(silent: true)
         }
         popover = nil
-        showSleepMenu = false
+        showPortraitMore = false
         quickMenu = nil
         showList = false
         revealControls()
@@ -3396,23 +3433,23 @@ struct PlaybackControlsView: View {
     private func openList() {
         hideTask?.cancel()
         quickMenu = nil
-        showSleepMenu = false
+        showPortraitMore = false
         withAnimation(reduceMotion ? nil : Motion.smooth) { showList = true }
     }
     private func closeList() {
         withAnimation(reduceMotion ? nil : Motion.smooth) { showList = false }
         revealControls()
     }
-    /// 竖屏右上角「…」：只放定时关闭，从按钮下面展开
-    private func toggleSleepMenu() {
-        if showSleepMenu { closeSleepMenu(); return }
+    /// 竖屏右上角「…」从按钮下面展开
+    private func togglePortraitMore() {
+        if showPortraitMore { closePortraitMore(); return }
         hideTask?.cancel()
         quickMenu = nil
         showList = false
-        withAnimation(reduceMotion ? .easeOut(duration: 0.12) : Self.popoverSpring) { showSleepMenu = true }
+        withAnimation(reduceMotion ? .easeOut(duration: 0.12) : Self.popoverSpring) { showPortraitMore = true }
     }
-    private func closeSleepMenu() {
-        withAnimation(popoverCloseAnimation) { showSleepMenu = false }
+    private func closePortraitMore() {
+        withAnimation(popoverCloseAnimation) { showPortraitMore = false }
         revealControls()
     }
     /// 竖屏快捷入口：点一下在按钮旁边弹出菜单，再点（或点菜单以外的地方）收起
@@ -3420,7 +3457,7 @@ struct PlaybackControlsView: View {
         if quickMenu == menu { closeQuickMenu(); return }
         hideTask?.cancel()
         popoverCloseTask?.cancel()
-        showSleepMenu = false
+        showPortraitMore = false
         showList = false
         tracksSearching = false
         if menu == .tracks {
@@ -3512,7 +3549,7 @@ struct PlaybackControlsView: View {
                 guard !Task.isCancelled, controlsVisible else { return }
                 // VoiceOver 用户要逐个摸按钮，控制栏自动收起会让按钮在手指下消失；开着 VoiceOver 时一直显示，
                 // 想收起可以点一下画面。
-                let busy = showList || quickMenu != nil || showSleepMenu || popover != nil || dragging || boosting || composer != nil
+                let busy = showList || quickMenu != nil || showPortraitMore || popover != nil || dragging || boosting || composer != nil
                     || adjustment != nil || playback.buffering || UIAccessibility.isVoiceOverRunning
                 idle = busy ? 0 : idle + step
                 if idle >= 5_000_000_000 {
@@ -3609,7 +3646,7 @@ struct PlaybackControlsView: View {
 
     private func toggleControls() {
         if popover != nil { closePopover(); return }
-        if showSleepMenu { closeSleepMenu(); return }
+        if showPortraitMore { closePortraitMore(); return }
         if quickMenu != nil { closeQuickMenu(); return }
         if controlsVisible {
             hideTask?.cancel()
@@ -3962,7 +3999,7 @@ struct PlaybackControlsView: View {
     private func openCastPicker() {
         hideTask?.cancel()
         popover = nil
-        showSleepMenu = false
+        showPortraitMore = false
         quickMenu = nil
         withAnimation(Motion.snappy) {
             showCastPicker = true
@@ -3996,7 +4033,7 @@ struct PlaybackControlsView: View {
         popoverCloseTask?.cancel()
         showList = false
         quickMenu = nil
-        showSleepMenu = false
+        showPortraitMore = false
         showCastPicker = false
         castManager.stopCasting(resumeLocal: false)
         castManager.discovery.stopScan()

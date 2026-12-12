@@ -193,6 +193,7 @@ final class PlaybackController: ObservableObject {
     private(set) var avSync: Double?
     private(set) var boostAVSyncPeak: Double?
     @Published private(set) var decoding = VideoDecoding.saved
+    @Published private(set) var hdr = PlaybackHDR(displaySupportsHDR: UIScreen.main.potentialEDRHeadroom > 1)
     @Published private(set) var readahead = ReadaheadLevel.saved
     @Published private(set) var cacheStorageMode = CacheStorageMode.saved
     @Published private(set) var subtitleStyle = SubtitleStyle.saved
@@ -360,7 +361,6 @@ final class PlaybackController: ObservableObject {
     private var discardedPlaybackPosition = false
     private var videoWidth: Int64 = 0
     private var videoHeight: Int64 = 0
-    private var hdr = false
 
     /// 内核最近的警告和错误
     private var logLines: [String] = []
@@ -481,6 +481,8 @@ final class PlaybackController: ObservableObject {
             created.observe(name, format)
         }
         engine = created
+        // 内核在后台创建期间，用户可能已经更改开关，或画面已经移到另一块屏幕。
+        created.set("target-trc", hdr.targetTRC)
         applySubtitleStyle(created)
         logEvent("播放内核就绪（创建用了 \(Self.milliseconds(since: began)) 毫秒，距播放页创建 \(Self.milliseconds(since: createdAt)) 毫秒）")
         // 创建期间页面换了图层（很少见）：把现在的图层交给内核
@@ -492,9 +494,9 @@ final class PlaybackController: ObservableObject {
         Int(Date().timeIntervalSince(date) * 1000)
     }
 
-    /// 创建内核时的选项（要在主线程读屏幕信息，所以在这里先备好，再交给后台线程）
+    /// 创建内核时的选项，在主线程备好再交给后台线程。
     private func engineOptions() -> [(String, String)] {
-        var options: [(String, String)] = [
+        [
             ("config", "no"),
             ("load-scripts", "no"),
             ("ytdl", "no"),
@@ -528,6 +530,11 @@ final class PlaybackController: ObservableObject {
             ("linear-downscaling", "no"),
             ("sigmoid-upscaling", "no"),
             ("hdr-compute-peak", "no"),
+            // MPVKit 的色彩空间提示在初始化时固定。播放中只调整目标传递函数，
+            // 让 gpu-next 一起处理色调映射和 Metal 色彩空间，避免重新加载视频。
+            ("target-colorspace-hint", "yes"),
+            ("target-colorspace-hint-mode", "target"),
+            ("target-trc", hdr.targetTRC),
             ("video-rotate", "no"),
             ("audio-display", "no"),
             ("sub-auto", "fuzzy"),
@@ -553,10 +560,6 @@ final class PlaybackController: ObservableObject {
             ("demuxer-cache-dir", PlayerDiskCache.directory.path),
             ("demuxer-max-back-bytes", "\(cacheStorageMode.diskBackMiB)MiB"),
         ]
-        if UIScreen.main.potentialEDRHeadroom > 1 {
-            options.append(("target-colorspace-hint", "yes"))
-        }
-        return options
     }
 
     private static let observed: [(String, mpv_format)] = [
@@ -575,7 +578,9 @@ final class PlaybackController: ObservableObject {
         ("sid", MPV_FORMAT_STRING),
         ("video-params/h", MPV_FORMAT_INT64),
         ("video-params/w", MPV_FORMAT_INT64),
+        ("video-params/gamma", MPV_FORMAT_STRING),
         ("video-params/sig-peak", MPV_FORMAT_DOUBLE),
+        ("video-target-params/gamma", MPV_FORMAT_STRING),
         ("video-params/aspect", MPV_FORMAT_DOUBLE),
         ("video-format", MPV_FORMAT_STRING),
         ("audio-codec-name", MPV_FORMAT_STRING),
@@ -832,6 +837,11 @@ final class PlaybackController: ObservableObject {
         lastPublishedTime = -1
         notifiedEngineTime = -1
         activeHwdec = ""
+        // 保留进度换清晰度时也会从 HDR 原画切到 SDR 转码。
+        hdr.sourceGamma = nil
+        hdr.signalPeak = nil
+        hdr.outputGamma = nil
+        if keepDuration { updateBadges() }
         if !keepDuration {
             duration = 0
             currentTime = 0
@@ -844,7 +854,6 @@ final class PlaybackController: ObservableObject {
             videoBadges = []
             videoWidth = 0
             videoHeight = 0
-            hdr = false
             fileSize = 0
             videoCodecName = ""
             audioCodecName = ""
@@ -1326,6 +1335,20 @@ final class PlaybackController: ObservableObject {
     }
 
     // MARK: 设置
+
+    func setAutomaticHDR(_ enabled: Bool) {
+        guard hdr.automatic != enabled else { return }
+        hdr.automatic = enabled
+        UserDefaults.standard.set(enabled, forKey: PlaybackHDR.preferenceKey)
+        engine?.setAsync("target-trc", hdr.targetTRC)
+    }
+
+    func updateHDRDisplay(_ screen: UIScreen) {
+        let supported = screen.potentialEDRHeadroom > 1
+        guard supported != hdr.displaySupportsHDR else { return }
+        hdr.displaySupportsHDR = supported
+        engine?.setAsync("target-trc", hdr.targetTRC)
+    }
 
     func setDecoding(_ value: VideoDecoding) {
         guard value != decoding else { return }
@@ -2182,6 +2205,12 @@ final class PlaybackController: ObservableObject {
             if !loaded { logEvent("文件已加载（距播放页创建 \(Self.milliseconds(since: createdAt)) 毫秒）") }
             loaded = true
             opening = false
+            // 连续两集参数完全相同时，mpv 可以合并属性变化通知。
+            if let engine {
+                hdr.sourceGamma = engine.string("video-params/gamma")
+                hdr.signalPeak = engine.double("video-params/sig-peak")
+                updateBadges()
+            }
             if let engineSeekable = engine?.flag("seekable") { seekable = engineSeekable }
             if let engineDuration = engine?.double("duration"), engineDuration.isFinite, engineDuration > 0 {
                 duration = engineDuration
@@ -2190,6 +2219,9 @@ final class PlaybackController: ObservableObject {
             refreshTracks()
             handleFileLoadedForOnlineSubtitles()
         case .playbackRestart:
+            if !hasPlayed, let engine {
+                hdr.outputGamma = engine.string("video-target-params/gamma")
+            }
             if currentDirect115 {
                 guard loaded, recoveryTask == nil else { return }
                 openTimeoutTask?.cancel()
@@ -2353,9 +2385,22 @@ final class PlaybackController: ObservableObject {
         case ("video-params/w", .int(let value)):
             videoWidth = value
             updatePictureInPictureVideoSize()
-        case ("video-params/sig-peak", .double(let value)):
-            hdr = value > 1
+        case ("video-params/gamma", .string(let value)):
+            hdr.sourceGamma = value
             updateBadges()
+        case ("video-params/gamma", .none):
+            hdr.sourceGamma = nil
+            updateBadges()
+        case ("video-params/sig-peak", .double(let value)):
+            hdr.signalPeak = value
+            updateBadges()
+        case ("video-params/sig-peak", .none):
+            hdr.signalPeak = nil
+            updateBadges()
+        case ("video-target-params/gamma", .string(let value)):
+            hdr.outputGamma = value
+        case ("video-target-params/gamma", .none):
+            hdr.outputGamma = nil
         case ("video-params/aspect", .double(let value)):
             // 换文件、关画面时内核会报空值（不走这里），所以上一集的比例一直留到下一集出画面
             guard value.isFinite, value > 0.1, value < 10, abs(value - videoAspect) > 0.002 else { return }
@@ -2544,7 +2589,7 @@ final class PlaybackController: ObservableObject {
         if videoHeight >= 2000 { badges.append("4K") }
         else if videoHeight >= 1000 { badges.append("1080P") }
         else if videoHeight >= 700 { badges.append("720P") }
-        if hdr { badges.append("HDR") }
+        if hdr.isHDRSource { badges.append("HDR") }
         if badges != videoBadges { videoBadges = badges }
     }
 
@@ -2784,6 +2829,7 @@ final class PlaybackController: ObservableObject {
     var diagnostics: String {
         var lines = [
             "HPlayer 播放诊断",
+            "HDR：自动=\(hdr.automatic) 屏幕支持=\(hdr.displaySupportsHDR) 片源=\(hdr.sourceGamma ?? "未知") 目标=\(hdr.targetTRC) 输出=\(hdr.outputGamma ?? "未知") EDR=\(layer?.wantsExtendedDynamicRangeContent == true) 小窗=\(pictureInPictureActive)",
             "地址：\(currentURL.map { "\($0.scheme ?? "")://\($0.host ?? "")\($0.path.suffix(40))" } ?? "无")",
             "115：\(currentDirect115) 解码：\(decoding.rawValue)（实际：\(activeHwdec.isEmpty ? "未知" : activeHwdec)） 缓存：\(readahead.rawValue)s（\(cacheStorageMode.rawValue)）",
             "状态：loaded=\(loaded) opening=\(opening) playedOnce=\(hasPlayed) cache=\(pausedForCache) seeking=\(seeking) speed=\(Int(downloadSpeed)) cached=\(Int(cachedSeconds))s",
@@ -2877,8 +2923,11 @@ struct PlayerVideoSurface: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PlayerVideoViewController {
         let controller = PlayerVideoViewController()
         let playback = playback
-        controller.onGeometry = { [weak playback] picture, canvas in
+        controller.onGeometry = { [weak playback, weak controller] picture, canvas in
             playback?.notePictureGeometry(picture: picture, canvas: canvas)
+            if let screen = controller?.viewIfLoaded?.window?.screen {
+                playback?.updateHDRDisplay(screen)
+            }
         }
         playback.attach(layer: controller.metalLayer)
         playback.attachPictureInPicture(layer: controller.pictureInPictureLayer)

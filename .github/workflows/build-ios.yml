@@ -21,6 +21,7 @@ on:
           - navigation
           - navigation-details
           - playback-gestures
+          - playback-hdr
   push:
     branches: [main, 'feat/*']
 
@@ -208,6 +209,14 @@ jobs:
               -only-testing:HPlayerUITests/AnimeNavigationUITests
               -only-testing:HPlayerUITests/CloudNavigationUITests
               -only-testing:HPlayerUITests/TabBarUITests/testBackButtonReturnsEachTabWithItsNativeBar
+            )
+          elif [[ "$HPLAYER_TEST_SCOPE" == 'playback-hdr' ]]; then
+            test_filters=(
+              -only-testing:HPlayerTests/PlaybackHDRTests
+              -only-testing:HPlayerTests/PlaybackQualityTests
+              -only-testing:HPlayerUITests/PlaybackUITests/testAutomaticHDRInBothOrientations
+              -only-testing:HPlayerUITests/PlaybackUITests/testPlaybackControlsAndLandscape
+              -only-testing:HPlayerUITests/RedesignFlowUITests/testPlayerPanelsCloseBackToPlayback
             )
           elif [[ "$HPLAYER_TEST_SCOPE" == 'playback-gestures' ]]; then
             test_filters=(
