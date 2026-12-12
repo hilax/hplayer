@@ -58,10 +58,14 @@ final class CloudNavigationUITests: XCTestCase {
         let folder = app.buttons["library.file.100"]
         let menu = app.buttons["library.menu"].firstMatch
         var positions: [CGRect] = []
+        var rootActionsReady = true
         for visit in 1...2 {
             XCTAssertTrue(folder.waitForExistence(timeout: 25))
-            XCTAssertTrue(menu.isHittable && app.buttons["cloud.search"].isHittable)
-            positions.append(menu.frame)
+            if menu.exists && menu.isHittable && app.buttons["cloud.search"].isHittable {
+                positions.append(menu.frame)
+            } else {
+                rootActionsReady = false
+            }
             folder.tap()
             XCTAssertTrue(app.navigationBars["电影"].waitForExistence(timeout: 5))
             XCTAssertTrue(app.buttons["library.file.test-dir-1"].waitForExistence(timeout: 10))
@@ -83,6 +87,7 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["完成"].firstMatch.waitForExistence(timeout: 5))
         app.buttons["完成"].firstMatch.tap()
         XCTAssertTrue(menu.waitForExistence(timeout: 5) && menu.isHittable)
+        XCTAssertTrue(rootActionsReady, "进入和返回时根页的搜索与更多按钮都应可用")
         if #available(iOS 26.0, *) {
             for frame in positions {
                 XCTAssertEqual(frame.midX, menu.frame.midX, accuracy: 1, "进出文件夹时更多按钮应在同一位置")

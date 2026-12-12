@@ -434,8 +434,8 @@ extension View {
 final class RootNavigationBarState: ObservableObject {
     /// true：显示正常的系统导航栏（可点、内容让出导航栏高度）
     @Published var showsSystemBar = false
-    /// 网盘大标题仍在列表里，但右侧按钮由系统导航栏承载。
-    @Published var showsDirectoryActions = false
+    /// TabView 的内容页不能直接给外层 NavigationStack 提供工具栏。
+    @Published var directoryToolbar: DirectoryToolbar?
 
     /// 只用来做隐形导航栏、从不切换的导航栈（比如搜索页）共用这一个
     static let transparent = RootNavigationBarState()
@@ -482,14 +482,18 @@ private struct RootNavigationBarModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let system = state.showsSystemBar
+        let showsDirectoryActions = state.directoryToolbar != nil
         content
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
             .toolbarBackground(system ? .automatic : .hidden, for: .navigationBar)
-            .topScrollEdgeEffectHidden(!system && !state.showsDirectoryActions)
+            .toolbar {
+                if let directoryToolbar = state.directoryToolbar { directoryToolbar }
+            }
+            .topScrollEdgeEffectHidden(!system && !showsDirectoryActions)
             .background(RootNavigationBarHost(showsSystemBar: system,
-                                              showsDirectoryActions: state.showsDirectoryActions, depth: depth))
+                                              showsDirectoryActions: showsDirectoryActions, depth: depth))
     }
 }
 

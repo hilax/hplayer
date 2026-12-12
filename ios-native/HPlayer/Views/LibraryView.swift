@@ -112,6 +112,67 @@ enum ManagementPage: Hashable {
     case localVideos
 }
 
+/// 根目录从 TabView 外层提供，子目录由当前页面提供，二者使用相同的按钮标识和图片。
+struct DirectoryToolbar: ToolbarContent {
+    struct Selection {
+        let title: String
+        let allSelected: Bool
+        let toggleAll: () -> Void
+        let finish: () -> Void
+    }
+
+    let selection: Selection?
+    let folderTitle: String?
+    let onSearch: (() -> Void)?
+    let menuContent: AnyView
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some ToolbarContent {
+        if let selection {
+            ToolbarItem(placement: .principal) {
+                Text(selection.title)
+                    .font(.headline)
+                    .accessibilityIdentifier("library.selectionTitle")
+            }
+            ToolbarItem(placement: .topBarLeading) {
+                Button(selection.allSelected ? "全不选" : "全选", action: selection.toggleAll)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完成", action: selection.finish).fontWeight(.semibold)
+            }
+        } else {
+            if #available(iOS 26.0, *) {
+                if let folderTitle {
+                    ToolbarItem(id: "library.directory.title", placement: .principal) {
+                        Text(folderTitle)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("library.folderTitle")
+                    }
+                }
+                if let onSearch {
+                    ToolbarItem(id: "library.directory.search", placement: .primaryAction) {
+                        Button(action: onSearch) {
+                            NavigationIcon.menuImage(.search, scale: displayScale)
+                        }
+                        .accessibilityLabel("搜索网盘")
+                        .accessibilityIdentifier("cloud.search")
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                }
+            }
+            ToolbarItem(id: "library.directory.more", placement: .primaryAction) {
+                Menu { menuContent } label: {
+                    NavigationIcon.menuImage(.more, scale: displayScale)
+                }
+                .accessibilityLabel("更多")
+                .accessibilityIdentifier("library.menu")
+            }
+        }
+    }
+}
+
 struct DirectoryView: View {
     let cid: String
     /// 从网盘根目录到当前目录的路径，用来画面包屑；为空时不显示
@@ -142,7 +203,6 @@ struct DirectoryView: View {
     /// 旧系统的根页自绘标题栏，进入子页时同步收起它的菜单。
     private let showsRootMenu: Bool
     private let folderTitle: String?
-    @Environment(\.displayScale) private var displayScale
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var mediaLibrary: MediaLibraryStore
@@ -219,16 +279,19 @@ struct DirectoryView: View {
             .onAppear {
                 if isRoot {
                     rootBar?.showsSystemBar = selecting
-                    rootBar?.showsDirectoryActions = usesRootToolbar
+                    if usesRootToolbar { rootBar?.directoryToolbar = directoryToolbar }
                 }
             }
             .onDisappear {
                 if isRoot {
                     rootBar?.showsSystemBar = false
-                    rootBar?.showsDirectoryActions = false
+                    rootBar?.directoryToolbar = nil
                 }
             }
             .onChange(of: selecting) { value in if isRoot { rootBar?.showsSystemBar = value } }
+            .onChange(of: rootToolbarState) { _ in
+                if usesRootToolbar, rootBar?.directoryToolbar != nil { rootBar?.directoryToolbar = directoryToolbar }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarBackButtonHidden(selecting)
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -241,7 +304,9 @@ struct DirectoryView: View {
                     await load(silent: loadedSessionID == appState.sessionID)
                 }
             }
-            .toolbar { toolbarItems }
+            .toolbar {
+                if !isRoot || (!usesRootToolbar && selecting) { directoryToolbar }
+            }
             .onChange(of: sortKey) { _ in applySort() }
             .onChange(of: ascending) { _ in applySort() }
             .onChange(of: foldersFirst) { _ in applySort() }
@@ -692,64 +757,43 @@ struct DirectoryView: View {
 
     // MARK: 顶栏
 
-    @ToolbarContentBuilder
-    private var toolbarItems: some ToolbarContent {
-        if selecting {
-            ToolbarItem(placement: .principal) {
-                Text(selectionTitle)
-                    .font(.headline)
-                    .accessibilityIdentifier("library.selectionTitle")
-            }
-            ToolbarItem(placement: .topBarLeading) {
-                Button(allSelected ? "全不选" : "全选") { toggleSelectAll() }
-            }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("完成") { exitSelection() }
-                    .fontWeight(.semibold)
-            }
-        }
-        if #available(iOS 26.0, *), !selecting {
-            if let folderTitle {
-                // 保留 navigationTitle 的导航语义，单独显示居中标题，避免标题横穿右侧玻璃按钮。
-                ToolbarItem(id: "library.directory.title", placement: .principal) {
-                    Text(folderTitle)
-                        .font(.headline)
-                        .lineLimit(1)
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityIdentifier("library.folderTitle")
-                }
-            }
-            if usesRootToolbar, let onSearch {
-                ToolbarItem(id: "library.directory.search", placement: .primaryAction) {
-                    Button(action: onSearch) {
-                        NavigationIcon.menuImage(.search, scale: displayScale)
-                    }
-                    .accessibilityLabel("搜索网盘")
-                    .accessibilityIdentifier("cloud.search")
-                }
-                .sharedBackgroundVisibility(.hidden)
-            }
-        }
-        if !selecting && (!isRoot || usesRootToolbar) {
-            ToolbarItem(id: "library.directory.more", placement: .primaryAction) {
-                moreMenu
-            }
-        }
+    private var directoryToolbar: DirectoryToolbar {
+        let selection = selecting ? DirectoryToolbar.Selection(
+            title: selectionTitle, allSelected: allSelected, toggleAll: toggleSelectAll, finish: exitSelection
+        ) : nil
+        return DirectoryToolbar(selection: selection, folderTitle: folderTitle,
+                                onSearch: usesRootToolbar ? onSearch : nil, menuContent: AnyView(menuContent))
+    }
+
+    /// 只在外层按钮显示的内容或可用性变化时更新。滚动、缩略图加载不替换菜单。
+    private struct RootToolbarState: Equatable {
+        let loading: Bool
+        let ready: Bool
+        let empty: Bool
+        let hasVideo: Bool
+        let selection: String?
+        let allSelected: Bool
+        let sortKey: FileSortKey
+        let ascending: Bool
+        let foldersFirst: Bool
+        let showAllFiles: Bool
+    }
+
+    private var rootToolbarState: RootToolbarState? {
+        guard usesRootToolbar else { return nil }
+        return RootToolbarState(loading: loading, ready: currentAccountOwnsFiles, empty: items.isEmpty,
+                                hasVideo: hasImportableVideo, selection: selecting ? selectionTitle : nil,
+                                allSelected: selecting && allSelected, sortKey: sortKey, ascending: ascending,
+                                foldersFirst: foldersFirst, showAllFiles: showAllFiles)
+    }
+
+    private var hasImportableVideo: Bool {
+        files.contains { $0.isVideo && !$0.pickCode.isEmpty }
     }
 
     private var selectionTitle: String {
         if !management { return "选择视频" }
         return selection.isEmpty ? "选择项目" : "已选 \(selection.count) 项"
-    }
-
-    private var moreMenu: some View {
-        Menu {
-            menuContent
-        } label: {
-            NavigationIcon.menuImage(.more, scale: displayScale)
-        }
-        .accessibilityLabel("更多")
-        .accessibilityIdentifier("library.menu")
     }
 
     @ViewBuilder
@@ -803,7 +847,7 @@ struct DirectoryView: View {
             } label: {
                 Label(management ? "把此文件夹加入首页" : "加入首页", image: AppIcon.addToLibrary.name)
             }
-            .disabled(!directoryReady || !files.contains { $0.isVideo && !$0.pickCode.isEmpty })
+            .disabled(!directoryReady || !hasImportableVideo)
             if management {
                 Button {
                     Task { await load(silent: true) }
