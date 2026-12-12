@@ -520,7 +520,6 @@ struct DirectoryView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .disabled(loading)
             .accessibilityLabel("更多")
             .accessibilityIdentifier(compact ? "library.menu.compact" : "library.menu")
             .transition(.identity)
@@ -670,7 +669,8 @@ struct DirectoryView: View {
                     .fontWeight(.semibold)
             }
         }
-        if !selecting && !isRoot && isCurrentDirectory && !loading {
+        // 菜单随当前目录的导航栏出现，等待 115 返回时只禁用需要目录数据的操作。
+        if !selecting && !isRoot && isCurrentDirectory {
             ToolbarItem(placement: .primaryAction) {
                 moreMenu
             }
@@ -694,19 +694,21 @@ struct DirectoryView: View {
 
     @ViewBuilder
     private var menuContent: some View {
+        let directoryReady = !loading && currentAccountOwnsFiles
         if management {
             Button {
                 sheet = .newFolder
             } label: {
                 Label("新建文件夹", image: AppIcon.newFolder.name)
             }
+            .disabled(!directoryReady)
         }
         Button {
             startSelecting()
         } label: {
             Label("选择", image: AppIcon.success.name)
         }
-        .disabled(items.isEmpty)
+        .disabled(!directoryReady || items.isEmpty)
         if management {
             Menu {
                 sortOptions
@@ -741,13 +743,14 @@ struct DirectoryView: View {
             } label: {
                 Label(management ? "把此文件夹加入首页" : "加入首页", image: AppIcon.addToLibrary.name)
             }
-            .disabled(!files.contains { $0.isVideo && !$0.pickCode.isEmpty })
+            .disabled(!directoryReady || !files.contains { $0.isVideo && !$0.pickCode.isEmpty })
             if management {
                 Button {
                     Task { await load(silent: true) }
                 } label: {
                     Label("刷新", image: AppIcon.refresh.name)
                 }
+                .disabled(loading)
             }
         }
     }

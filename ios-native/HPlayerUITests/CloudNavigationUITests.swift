@@ -52,7 +52,7 @@ final class CloudNavigationUITests: XCTestCase {
         attach("CloudNavigation-returned")
     }
 
-    func testFolderLoadingDoesNotKeepPreviousMoreButton() {
+    func testCurrentFolderMenuIsUsableWhileItsFilesAreLoading() {
         let app = launchCloud(loadingFolder: "101")
         defer { app.terminate() }
         let movies = app.buttons["library.file.100"]
@@ -63,13 +63,40 @@ final class CloudNavigationUITests: XCTestCase {
         let menu = app.buttons["library.menu"].firstMatch
         XCTAssertTrue(menu.isHittable)
         child.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["library.loading"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertFalse(menu.exists)
+        let loading = app.descendants(matching: .any)["library.loading"].firstMatch
+        XCTAssertTrue(loading.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["科幻"].exists)
+        XCTAssertEqual(app.buttons.matching(identifier: "library.menu").count, 1)
+        XCTAssertTrue(menu.isHittable)
         XCTAssertFalse(app.buttons["library.menu.compact"].exists)
         attach("CloudNavigation-folder-loading")
+        menu.tap()
+        let offline = app.buttons["离线下载"].firstMatch
+        XCTAssertTrue(offline.waitForExistence(timeout: 5))
+        let actions = ["新建文件夹", "选择", "把此文件夹加入首页", "刷新"]
+        for title in actions {
+            let action = app.buttons[title].firstMatch
+            XCTAssertTrue(action.exists, title)
+            XCTAssertFalse(action.isEnabled, title)
+        }
+        XCTAssertTrue(offline.isEnabled)
+        XCTAssertTrue(app.buttons["回收站"].firstMatch.isEnabled)
+        attach("CloudNavigation-folder-loading-menu")
+        offline.tap()
+        XCTAssertTrue(app.navigationBars["离线下载"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(loading.waitForExistence(timeout: 5))
+        XCTAssertTrue(menu.isHittable)
+
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(child.waitForExistence(timeout: 5))
         XCTAssertTrue(menu.isHittable)
+        menu.tap()
+        XCTAssertTrue(app.buttons["选择"].firstMatch.waitForExistence(timeout: 5))
+        for title in actions {
+            XCTAssertTrue(app.buttons[title].firstMatch.isEnabled, title)
+        }
+        attach("CloudNavigation-folder-ready-menu")
     }
 
     /// 批量清理从网盘根页进入，支持进度条拖动调整阈值与空文件夹开关，返回后回到网盘根页
