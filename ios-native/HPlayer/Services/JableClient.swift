@@ -71,6 +71,7 @@ final class JableClient: NSObject, ObservableObject {
         let id: UUID
         let url: URL
         let extractorJS: String
+        let allowVerification: Bool
         let continuation: CheckedContinuation<String, Error>
     }
 
@@ -106,7 +107,7 @@ final class JableClient: NSObject, ObservableObject {
     // MARK: - 业务接口
 
     /// 获取分类列表
-    func list(category: JableCategory, page: Int = 1) async throws -> [JableVideoCard] {
+    func list(category: JableCategory, page: Int = 1, allowVerification: Bool = false) async throws -> [JableVideoCard] {
         let path: String
         if page <= 1 {
             path = "\(category.path)/"
@@ -114,12 +115,12 @@ final class JableClient: NSObject, ObservableObject {
             path = "\(category.path)/\(page)/"
         }
         guard let url = URL(string: "\(Self.baseURL)/\(path)") else { throw JableError.invalidURL }
-        let json = try await execute(url: url, extractorJS: Self.listExtractorScript)
+        let json = try await execute(url: url, extractorJS: Self.listExtractorScript, allowVerification: allowVerification)
         return try Self.parseVideoCards(json: json)
     }
 
     /// 搜索视频
-    func search(query: String, page: Int = 1) async throws -> [JableVideoCard] {
+    func search(query: String, page: Int = 1, allowVerification: Bool = false) async throws -> [JableVideoCard] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let resolved = PerformerName.remoteSearchKeyword(for: trimmed)
@@ -131,12 +132,12 @@ final class JableClient: NSObject, ObservableObject {
             path = "search/\(encoded)/\(page)/"
         }
         guard let url = URL(string: "\(Self.baseURL)/\(path)") else { throw JableError.invalidURL }
-        let json = try await execute(url: url, extractorJS: Self.listExtractorScript)
+        let json = try await execute(url: url, extractorJS: Self.listExtractorScript, allowVerification: allowVerification)
         return try Self.parseVideoCards(json: json)
     }
 
     /// 获取视频详情
-    func detail(videoId: String, pageUrl: String? = nil, useCache: Bool = true) async throws -> JableVideoDetail {
+    func detail(videoId: String, pageUrl: String? = nil, useCache: Bool = true, allowVerification: Bool = false) async throws -> JableVideoDetail {
         if useCache, let cached = detailCache[videoId],
            Date().timeIntervalSince(cached.at) < Self.detailCacheLifetime {
             return cached.detail
@@ -148,16 +149,16 @@ final class JableClient: NSObject, ObservableObject {
             targetString = "\(Self.baseURL)/videos/\(videoId)/"
         }
         guard let url = URL(string: targetString) else { throw JableError.invalidURL }
-        let json = try await execute(url: url, extractorJS: Self.detailExtractorScript)
+        let json = try await execute(url: url, extractorJS: Self.detailExtractorScript, allowVerification: allowVerification)
         let detail = try Self.parseVideoDetail(json: json, fallbackId: videoId)
         if !detail.hlsUrl.isEmpty { detailCache[videoId] = (detail, Date()) }
         return detail
     }
 
     /// 解析视频播放信息：详情页刚取过就直接用缓存里的地址
-    func resolvePlayback(videoId: String) async throws -> JablePlayback {
-        var detail = try await self.detail(videoId: videoId)
-        if detail.hlsUrl.isEmpty { detail = try await self.detail(videoId: videoId, useCache: false) }
+    func resolvePlayback(videoId: String, allowVerification: Bool = false) async throws -> JablePlayback {
+        var detail = try await self.detail(videoId: videoId, allowVerification: allowVerification)
+        if detail.hlsUrl.isEmpty { detail = try await self.detail(videoId: videoId, useCache: false, allowVerification: allowVerification) }
         guard let streamURL = URL(string: detail.hlsUrl), !detail.hlsUrl.isEmpty else {
             throw JableError.noStreamFound
         }
@@ -167,7 +168,7 @@ final class JableClient: NSObject, ObservableObject {
     // MARK: - 内部请求调度
 
     /// 请求串行复用会话；离开页面或换分类时，同时支持取消当前请求与排队请求。
-    private func execute(url: URL, extractorJS: String) async throws -> String {
+    private func execute(url: URL, extractorJS: String, allowVerification: Bool) async throws -> String {
         let id = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -175,7 +176,10 @@ final class JableClient: NSObject, ObservableObject {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                queue.append(QueuedTask(id: id, url: url, extractorJS: extractorJS, continuation: continuation))
+                let request = QueuedTask(id: id, url: url, extractorJS: extractorJS,
+                                         allowVerification: allowVerification, continuation: continuation)
+                // 主动重试不必等所有预加载分类依次超时。
+                if allowVerification { queue.insert(request, at: 0) } else { queue.append(request) }
                 processNextTaskIfNeeded()
             }
         } onCancel: {
@@ -378,11 +382,17 @@ final class JableClient: NSObject, ObservableObject {
 
     private func presentChallenge(for id: UUID) {
         startChallengePolling()
-        guard challengeController == nil else { return }
-        // 先不弹：轮询会继续检查，过了静默等待还在验证页才弹出来让用户点
+        guard let task = currentTask, task.id == id, challengeController == nil else { return }
         let seen = challengeSeenAt ?? Date()
         challengeSeenAt = seen
-        guard Date().timeIntervalSince(seen) >= CloudflareChallenge.silentWait else { return }
+        switch CloudflareChallenge.action(elapsed: Date().timeIntervalSince(seen),
+                                          allowPresentation: task.allowVerification) {
+        case .wait: return
+        case .showInline:
+            complete(id, with: .failure(WebsiteVerificationRequired()))
+            return
+        case .present: break
+        }
         guard let presenter = Self.topViewController() else {
             complete(id, with: .failure(JableError.challengeCancelled))
             return

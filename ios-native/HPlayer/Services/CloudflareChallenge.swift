@@ -1,6 +1,11 @@
 import Foundation
 import WebKit
 
+/// 自动加载只返回页内提示。只有用户主动重试的那一个请求可以展示网站验证页。
+struct WebsiteVerificationRequired: LocalizedError {
+    var errorDescription: String? { "网站需要安全验证，点按重试可打开验证页。" }
+}
+
 /// Jable、MissAV 后台网页共用的 Cloudflare 验证页识别。
 ///
 /// 只看和语言无关的特征：Cloudflare 按设备语言出验证页，中文系统下标题是「请稍候…」、正文是「正在进行安全验证」，
@@ -23,10 +28,15 @@ enum CloudflareChallenge {
     })()
     """
 
-    /// 检测到验证页后先在后台等这么久：很多验证是非交互式的，浏览器内核里跑几秒会自己放行，
-    /// 这期间不打扰用户；过了这段时间还在验证页，才弹出来让用户自己点
-    /// Jable、MissAV 的视频页每次都要手动点，等太久只是让用户干等，所以只留 3 秒
+    /// 给网站自行完成非交互检查的时间。
     static let silentWait: TimeInterval = 3
+
+    enum Action { case wait, showInline, present }
+
+    static func action(elapsed: TimeInterval, allowPresentation: Bool) -> Action {
+        if elapsed < silentWait { return .wait }
+        return allowPresentation ? .present : .showInline
+    }
 }
 
 // MARK: - 后台网页加速（Jable、MissAV 共用）

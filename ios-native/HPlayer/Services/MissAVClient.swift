@@ -71,6 +71,7 @@ final class MissAVClient: NSObject, ObservableObject {
         let id: UUID
         let url: URL
         let extractorJS: String
+        let allowVerification: Bool
         let continuation: CheckedContinuation<String, Error>
     }
 
@@ -124,7 +125,7 @@ final class MissAVClient: NSObject, ObservableObject {
     // MARK: - 业务接口
 
     /// 获取分类列表
-    func list(category: MissAVCategory, page: Int = 1) async throws -> [MissAVVideoCard] {
+    func list(category: MissAVCategory, page: Int = 1, allowVerification: Bool = false) async throws -> [MissAVVideoCard] {
         let urlString: String
         if page <= 1 {
             urlString = "\(Self.baseURL)/\(category.path)"
@@ -132,12 +133,12 @@ final class MissAVClient: NSObject, ObservableObject {
             urlString = "\(Self.baseURL)/\(category.path)?page=\(page)"
         }
         guard let url = URL(string: urlString) else { throw MissAVError.invalidURL }
-        let json = try await execute(url: url, extractorJS: Self.listExtractorScript)
+        let json = try await execute(url: url, extractorJS: Self.listExtractorScript, allowVerification: allowVerification)
         return try Self.parseVideoCards(json: json)
     }
 
     /// 搜索视频
-    func search(query: String, page: Int = 1) async throws -> [MissAVVideoCard] {
+    func search(query: String, page: Int = 1, allowVerification: Bool = false) async throws -> [MissAVVideoCard] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let resolved = PerformerName.remoteSearchKeyword(for: trimmed)
@@ -149,12 +150,12 @@ final class MissAVClient: NSObject, ObservableObject {
             urlString = "\(Self.baseURL)/search/\(encoded)?page=\(page)"
         }
         guard let url = URL(string: urlString) else { throw MissAVError.invalidURL }
-        let json = try await execute(url: url, extractorJS: Self.listExtractorScript)
+        let json = try await execute(url: url, extractorJS: Self.listExtractorScript, allowVerification: allowVerification)
         return try Self.parseVideoCards(json: json)
     }
 
     /// 获取视频详情
-    func detail(videoId: String, pageUrl: String? = nil, useCache: Bool = true) async throws -> MissAVVideoDetail {
+    func detail(videoId: String, pageUrl: String? = nil, useCache: Bool = true, allowVerification: Bool = false) async throws -> MissAVVideoDetail {
         if useCache, let cached = detailCache[videoId],
            Date().timeIntervalSince(cached.at) < Self.detailCacheLifetime {
             return cached.detail
@@ -166,15 +167,15 @@ final class MissAVClient: NSObject, ObservableObject {
             targetString = "\(Self.baseURL)/\(videoId)"
         }
         guard let url = URL(string: targetString) else { throw MissAVError.invalidURL }
-        let json = try await execute(url: url, extractorJS: Self.detailExtractorScript)
+        let json = try await execute(url: url, extractorJS: Self.detailExtractorScript, allowVerification: allowVerification)
         let detail = try Self.parseVideoDetail(json: json, fallbackId: videoId)
         if !detail.hlsUrl.isEmpty { detailCache[videoId] = (detail, Date()) }
         return detail
     }
 
     /// 解析视频播放信息：若详情页刚取过，直接使用缓存地址
-    func resolvePlayback(videoId: String) async throws -> MissAVPlayback {
-        let detail = try await self.detail(videoId: videoId)
+    func resolvePlayback(videoId: String, allowVerification: Bool = false) async throws -> MissAVPlayback {
+        let detail = try await self.detail(videoId: videoId, allowVerification: allowVerification)
         guard let streamURL = URL(string: detail.hlsUrl), !detail.hlsUrl.isEmpty else {
             throw MissAVError.noStreamFound
         }
@@ -183,7 +184,7 @@ final class MissAVClient: NSObject, ObservableObject {
 
     // MARK: - 内部请求调度
 
-    private func execute(url: URL, extractorJS: String) async throws -> String {
+    private func execute(url: URL, extractorJS: String, allowVerification: Bool) async throws -> String {
         let id = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -191,7 +192,10 @@ final class MissAVClient: NSObject, ObservableObject {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                queue.append(QueuedTask(id: id, url: url, extractorJS: extractorJS, continuation: continuation))
+                let request = QueuedTask(id: id, url: url, extractorJS: extractorJS,
+                                         allowVerification: allowVerification, continuation: continuation)
+                // 主动重试不必等所有预加载分类依次超时。
+                if allowVerification { queue.insert(request, at: 0) } else { queue.append(request) }
                 processNextTaskIfNeeded()
             }
         } onCancel: {
@@ -394,11 +398,17 @@ final class MissAVClient: NSObject, ObservableObject {
 
     private func presentChallenge(for id: UUID) {
         startChallengePolling()
-        guard challengeController == nil else { return }
-        // 先不弹：轮询会继续检查，过了静默等待还在验证页才弹出来让用户点
+        guard let task = currentTask, task.id == id, challengeController == nil else { return }
         let seen = challengeSeenAt ?? Date()
         challengeSeenAt = seen
-        guard Date().timeIntervalSince(seen) >= CloudflareChallenge.silentWait else { return }
+        switch CloudflareChallenge.action(elapsed: Date().timeIntervalSince(seen),
+                                          allowPresentation: task.allowVerification) {
+        case .wait: return
+        case .showInline:
+            complete(id, with: .failure(WebsiteVerificationRequired()))
+            return
+        case .present: break
+        }
         guard let presenter = Self.topViewController() else {
             complete(id, with: .failure(MissAVError.challengeCancelled))
             return

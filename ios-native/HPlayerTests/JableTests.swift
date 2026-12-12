@@ -4,6 +4,15 @@ import WebKit
 
 @MainActor
 final class JableTests: XCTestCase {
+    func testWebsiteVerificationOnlyPresentsForExplicitRequest() {
+        let delay = CloudflareChallenge.silentWait
+        XCTAssertEqual(CloudflareChallenge.action(elapsed: 0, allowPresentation: false), .wait)
+        XCTAssertEqual(CloudflareChallenge.action(elapsed: delay, allowPresentation: false), .showInline)
+        XCTAssertEqual(CloudflareChallenge.action(elapsed: delay, allowPresentation: true), .present)
+        XCTAssertEqual(CloudflareChallenge.action(elapsed: 30, allowPresentation: false), .showInline)
+        XCTAssertTrue(WebsiteVerificationRequired().userMessage.contains("验证"))
+    }
+
     func testVideoRefRoundTripsThroughRecordURL() {
         let ref = JableVideoRef(videoId: "ssis-123", title: "测试标题", coverUrl: "https://example.com/cover.jpg")
         XCTAssertEqual(ref.recordURL, "hpjable://video/ssis-123")

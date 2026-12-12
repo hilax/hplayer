@@ -21,6 +21,7 @@ final class JableFeed: ObservableObject {
         var hasMore = true
         var loading = false
         var error = ""
+        var needsVerification = false
     }
 
     @Published private(set) var shelves: [JableCategory: Shelf] = [:]
@@ -55,6 +56,7 @@ final class JableFeed: ObservableObject {
     func reload(_ category: JableCategory) async {
         var state = shelf(category)
         state.page = 0
+        state.needsVerification = false
         state.hasMore = true
         state.error = ""
         shelves[category] = state
@@ -63,16 +65,18 @@ final class JableFeed: ObservableObject {
 
     private static func cacheKey(_ category: JableCategory) -> String { "jable." + category.rawValue }
 
-    func loadMore(_ category: JableCategory) async {
+    func loadMore(_ category: JableCategory, allowVerification: Bool = false) async {
         var state = shelf(category)
         guard !state.loading, state.hasMore, !InterfacePreview.active else { return }
+        guard !state.needsVerification || allowVerification else { return }
+        state.needsVerification = false
         state.loading = true
         state.error = ""
         shelves[category] = state
 
         do {
             let nextPage = state.page + 1
-            let fresh = try await JableClient.shared.list(category: category, page: nextPage)
+            let fresh = try await JableClient.shared.list(category: category, page: nextPage, allowVerification: allowVerification)
             var updated = shelf(category)
             if nextPage == 1 {
                 // 第一页：整页替换（顶掉缓存里旧的那一页），并存成新的缓存
@@ -96,6 +100,7 @@ final class JableFeed: ObservableObject {
             var updated = shelf(category)
             updated.loading = false
             if !(error is CancellationError) {
+                updated.needsVerification = error is WebsiteVerificationRequired
                 updated.error = error.userMessage
             }
             shelves[category] = updated
@@ -267,7 +272,6 @@ struct JableTab: View {
                 await feed.loadFirstIfNeeded(category)
             }
         }
-        // 安全验证由 JableClient 自己弹在最上层，这里不再绑 sheet
     }
 
     // MARK: 轮播与快捷入口
@@ -353,16 +357,21 @@ struct JableTab: View {
                 .shelfScrolling()
                 .padding(.horizontal, -Theme.contentInset)
                 .scrollIndicators(.hidden)
+                if state.needsVerification {
+                    Button("验证后更新") { Task { await feed.loadMore(category, allowVerification: true) } }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Theme.accent)
+                }
             }
         } else if !state.error.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 shelfHeader(category, identifier: identifier)
                 Button {
-                    Task { await feed.reload(category) }
+                    Task { await feed.loadMore(category, allowVerification: state.needsVerification) }
                 } label: {
                     HStack(spacing: 8) {
                         Image(icon: .refresh).iconStyle(size: 13, color: Theme.accent)
-                        Text("没有加载出来，点按重试")
+                        Text(state.needsVerification ? "验证后加载" : "没有加载出来，点按重试")
                             .font(.scaled(13))
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -457,9 +466,9 @@ struct JableBrowseView: View {
                         icon: AppIcon.alert.name,
                         title: "视频列表加载失败",
                         message: shelf.error,
-                        actionTitle: "重新加载"
+                        actionTitle: shelf.needsVerification ? "验证后加载" : "重新加载"
                     ) {
-                        Task { await feed.reload(category) }
+                        Task { await feed.loadMore(category, allowVerification: shelf.needsVerification) }
                     }
                 } else if shelf.loading || shelf.page == 0 {
                     ProgressView()
@@ -495,7 +504,9 @@ struct JableBrowseView: View {
                 if shelf.loading {
                     ProgressView().tint(Theme.textSecondary)
                 } else if !shelf.error.isEmpty {
-                    Button("加载失败，点这里重试") { Task { await feed.loadMore(category) } }
+                    Button(shelf.needsVerification ? "验证后继续加载" : "加载失败，点这里重试") {
+                        Task { await feed.loadMore(category, allowVerification: shelf.needsVerification) }
+                    }
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(Theme.accent)
                 } else if !shelf.hasMore {
@@ -519,6 +530,7 @@ struct JableDetailView: View {
     @State private var detail: JableVideoDetail?
     @State private var loading = true
     @State private var error = ""
+    @State private var needsVerification = false
     @State private var playingQueue: PlaybackQueue?
 
     private let columns = [
@@ -677,11 +689,11 @@ struct JableDetailView: View {
             } else if !error.isEmpty {
                 EmptyStateView(
                     icon: AppIcon.alert.name,
-                    title: "详情加载失败",
+                    title: needsVerification ? "需要网站验证" : "详情加载失败",
                     message: error,
-                    actionTitle: "重新加载"
+                    actionTitle: needsVerification ? "验证后继续" : "重新加载"
                 ) {
-                    Task { await load() }
+                    Task { await load(allowVerification: needsVerification) }
                 }
             }
         }
@@ -712,14 +724,15 @@ struct JableDetailView: View {
         playingQueue = PlaybackQueue(source: source, items: [source])
     }
 
-    private func load() async {
+    private func load(allowVerification: Bool = false) async {
         guard detail == nil, !InterfacePreview.active else { loading = false; return }
         loading = true
         error = ""
         do {
-            detail = try await JableClient.shared.detail(videoId: route.id, pageUrl: route.url)
+            detail = try await JableClient.shared.detail(videoId: route.id, pageUrl: route.url, allowVerification: allowVerification)
         } catch {
             if !(error is CancellationError) {
+                needsVerification = error is WebsiteVerificationRequired
                 self.error = error.userMessage
             }
         }

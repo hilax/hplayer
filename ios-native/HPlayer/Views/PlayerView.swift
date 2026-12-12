@@ -70,7 +70,7 @@ struct PlayerView: View {
             onQuality: { id in requestQuality(id) },
             onRetry: {
                 let source = current
-                Task { await load(source) }
+                Task { await load(source, allowVerification: true) }
             },
             onResolveAirPlayStream: { await resolveAirPlayFallbackStream() },
             onClose: { if let dismissPlayerWindow { dismissPlayerWindow() } else { dismiss() } }
@@ -381,7 +381,7 @@ struct PlayerView: View {
         }
     }
 
-    private func load(_ source: PlaybackSource) async {
+    private func load(_ source: PlaybackSource, allowVerification: Bool = false) async {
         guard visible, !Task.isCancelled, current == source else { return }
         let request = UUID()
         requestID = request
@@ -474,7 +474,7 @@ struct PlayerView: View {
                 }
             case .jable(let ref):
                 ref.rememberAsLastWatched()
-                let jablePlayback = try await JableClient.shared.resolvePlayback(videoId: ref.videoId)
+                let jablePlayback = try await JableClient.shared.resolvePlayback(videoId: ref.videoId, allowVerification: allowVerification)
                 guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(jablePlayback.url, customHeaders: jablePlayback.headers, startTime: resume,
@@ -482,7 +482,7 @@ struct PlayerView: View {
                 }
             case .missav(let ref):
                 ref.rememberAsLastWatched()
-                let missavPlayback = try await MissAVClient.shared.resolvePlayback(videoId: ref.videoId)
+                let missavPlayback = try await MissAVClient.shared.resolvePlayback(videoId: ref.videoId, allowVerification: allowVerification)
                 guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(missavPlayback.url, customHeaders: missavPlayback.headers, startTime: resume,
