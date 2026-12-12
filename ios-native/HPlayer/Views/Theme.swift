@@ -435,7 +435,7 @@ final class RootNavigationBarState: ObservableObject {
     /// true：显示正常的系统导航栏（可点、内容让出导航栏高度）
     @Published var showsSystemBar = false
     /// TabView 的内容页不能直接给外层 NavigationStack 提供工具栏。
-    @Published var directoryToolbar: DirectoryToolbar?
+    @Published var directoryToolbars: [String: DirectoryToolbar] = [:]
 
     /// 只用来做隐形导航栏、从不切换的导航栈（比如搜索页）共用这一个
     static let transparent = RootNavigationBarState()
@@ -482,18 +482,16 @@ private struct RootNavigationBarModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let system = state.showsSystemBar
-        let showsDirectoryActions = state.directoryToolbar != nil
         content
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar)
             .toolbarBackground(system ? .automatic : .hidden, for: .navigationBar)
             .toolbar {
-                if let directoryToolbar = state.directoryToolbar { directoryToolbar }
+                if system, let selection = state.directoryToolbars["0"]?.selection { selection }
             }
-            .topScrollEdgeEffectHidden(!system && !showsDirectoryActions)
-            .background(RootNavigationBarHost(showsSystemBar: system,
-                                              showsDirectoryActions: showsDirectoryActions, depth: depth))
+            .topScrollEdgeEffectHidden(!system)
+            .background(RootNavigationBarHost(showsSystemBar: system, depth: depth))
     }
 }
 
@@ -501,7 +499,6 @@ private struct RootNavigationBarModifier: ViewModifier {
 /// 并始终关掉大标题（从根页推入时标题高度不跳）。
 private struct RootNavigationBarHost: UIViewControllerRepresentable {
     let showsSystemBar: Bool
-    let showsDirectoryActions: Bool
     let depth: Int
 
     func makeUIViewController(context: Context) -> Controller {
@@ -510,7 +507,6 @@ private struct RootNavigationBarHost: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.showsSystemBar = showsSystemBar
-        controller.showsDirectoryActions = showsDirectoryActions
         controller.apply()
         // 导航路径刚变时，导航控制器要到下一轮才真正推入 / 弹出；动画结束后再确认几次（apply 可以重复调用）
         DispatchQueue.main.async { [weak controller] in controller?.apply() }
@@ -524,7 +520,6 @@ private struct RootNavigationBarHost: UIViewControllerRepresentable {
 
     final class Controller: UIViewController {
         var showsSystemBar = false
-        var showsDirectoryActions = false
         var lastDepth = 0
         private var largeTitleObserver: NSKeyValueObservation?
         private weak var observedBar: UINavigationBar?
@@ -628,7 +623,7 @@ private struct RootNavigationBarHost: UIViewControllerRepresentable {
                 page.additionalSafeAreaInsets.top = inset
             }
             // 根页在最上面时，隐形导航栏盖在根页顶部的频道条、标题上：不接收点击，让点击落到下面的页面
-            let interactive = showsDirectoryActions || !(nav.topViewController === page && transparent)
+            let interactive = !(nav.topViewController === page && transparent)
             if bar.isUserInteractionEnabled != interactive {
                 bar.isUserInteractionEnabled = interactive
             }

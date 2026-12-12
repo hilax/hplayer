@@ -156,7 +156,7 @@ struct HomeView: View {
             HomeNavigationShell(navigation: stores.navigation, rootBar: stores.rootBar,
                                 librarySnapshots: stores.librarySnapshots,
                                 storeRefs: stores.storeRefs,
-                                searchOpen: searchOpen) {
+                                searchOpen: searchOpen, cloudSelected: selection == .cloud) {
                 tabPages
             }
             .accessibilityHidden(searchOpen)
@@ -264,7 +264,17 @@ private struct HomeNavigationShell<Content: View>: View {
     let librarySnapshots: LibrarySnapshotStore
     let storeRefs: LibraryStoreRefs
     let searchOpen: Bool
+    let cloudSelected: Bool
     @ViewBuilder var content: () -> Content
+
+    /// 只有网盘根页和文件夹共享右上角菜单，账号、离线、文件详情等页面使用自己的导航栏。
+    private var activeDirectory: Crumb? {
+        guard cloudSelected else { return nil }
+        if navigation.path.isEmpty { return Crumb(cid: "0", name: "网盘") }
+        let routes = navigation.cloudRoutes
+        guard routes.count == navigation.path.count, case .folder(let folder) = routes.last else { return nil }
+        return folder
+    }
 
     var body: some View {
         NavigationStack(path: $navigation.path) {
@@ -341,6 +351,7 @@ private struct HomeNavigationShell<Content: View>: View {
                 // 程序化路径的目标注册在整个 TabView 的外层，网盘根页退场后仍可解析。
                 .navigationDestination(for: CloudRoute.self) { route in
                     CloudTab(route: route)
+                        .environment(\.rootNavigationBarState, rootBar)
                 }
                 .navigationDestination(for: DirectoryPushRoute.self) { route in
                     route.destinationView
@@ -370,6 +381,11 @@ private struct HomeNavigationShell<Content: View>: View {
         }
         // 导航栏按键（返回键和右上角按钮）统一用主题的导航栏按键色
         .navigationButtonTint()
+        .overlay(alignment: .top) {
+            if #available(iOS 26.0, *), let activeDirectory {
+                DirectoryNavigationOverlay(state: rootBar, folder: activeDirectory)
+            }
+        }
         // 仅在根标签页或搜索浮层打开时忽略底部键盘避让，避免 TabView 跳动；
         // 推入的二级表单页（添加离线、登录/注册、凭证、匹配封面等）保留原生键盘避让。
         .ignoresSafeArea(searchOpen || navigation.path.isEmpty ? .keyboard : [], edges: .bottom)

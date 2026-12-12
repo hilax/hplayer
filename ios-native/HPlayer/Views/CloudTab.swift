@@ -334,7 +334,7 @@ struct CloudTab: View {
             play(file, files)
         }, management: true, onOpenPage: { openPage($0) },
                       onPushRoute: { navigation.path.append($0) },
-                      initialFiles: previewFiles(cid: crumb.cid), folderTitle: crumb.name)
+                      initialFiles: previewFiles(cid: crumb.cid))
         .navigationTitle(crumb.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)

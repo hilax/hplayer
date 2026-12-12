@@ -112,63 +112,92 @@ enum ManagementPage: Hashable {
     case localVideos
 }
 
-/// 根目录从 TabView 外层提供，子目录由当前页面提供，二者使用相同的按钮标识和图片。
-struct DirectoryToolbar: ToolbarContent {
-    struct Selection {
-        let title: String
-        let allSelected: Bool
-        let toggleAll: () -> Void
-        let finish: () -> Void
-    }
-
-    let selection: Selection?
-    let folderTitle: String?
-    let onSearch: (() -> Void)?
-    let menuContent: AnyView
-    @Environment(\.displayScale) private var displayScale
+/// 多选模式仍使用系统导航栏，保留原生全选和完成按钮。
+struct DirectorySelectionToolbar: ToolbarContent {
+    let title: String
+    let allSelected: Bool
+    let toggleAll: () -> Void
+    let finish: () -> Void
 
     var body: some ToolbarContent {
-        if let selection {
-            ToolbarItem(placement: .principal) {
-                Text(selection.title)
-                    .font(.headline)
-                    .accessibilityIdentifier("library.selectionTitle")
-            }
-            ToolbarItem(placement: .topBarLeading) {
-                Button(selection.allSelected ? "全不选" : "全选", action: selection.toggleAll)
-            }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("完成", action: selection.finish).fontWeight(.semibold)
-            }
-        } else {
-            if #available(iOS 26.0, *) {
-                if let folderTitle {
-                    ToolbarItem(id: "library.directory.title", placement: .principal) {
-                        Text(folderTitle)
+        ToolbarItem(placement: .principal) {
+            Text(title)
+                .font(.headline)
+                .accessibilityIdentifier("library.selectionTitle")
+        }
+        ToolbarItem(placement: .topBarLeading) {
+            Button(allSelected ? "全不选" : "全选", action: toggleAll)
+        }
+        ToolbarItem(placement: .confirmationAction) {
+            Button("完成", action: finish).fontWeight(.semibold)
+        }
+    }
+}
+
+/// 进出目录时两个页面会短暂共存，按目录取当前菜单，避免点到上一页的操作。
+struct DirectoryToolbar {
+    let owner: UUID
+    let selection: DirectorySelectionToolbar?
+    let onSearch: (() -> Void)?
+    let menuContent: AnyView
+}
+
+/// iOS 26 会在推入和弹出时分别模糊两页的菜单图标。只创建一个菜单，切换目录时只替换内容。
+@available(iOS 26.0, *)
+struct DirectoryNavigationOverlay: View {
+    @ObservedObject var state: RootNavigationBarState
+    let folder: Crumb
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        let toolbar = state.directoryToolbars[folder.cid]
+        if appState.isAuthenticated && toolbar?.selection == nil {
+            Color.clear
+                .frame(height: 44)
+                .allowsHitTesting(false)
+                .overlay {
+                    if folder.cid != "0" {
+                        Text(folder.name)
                             .font(.headline)
+                            .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
+                            .padding(.horizontal, 76)
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityIdentifier("library.folderTitle")
+                            .allowsHitTesting(false)
+                            .transition(.opacity)
                     }
                 }
-                if let onSearch {
-                    ToolbarItem(id: "library.directory.search", placement: .primaryAction) {
-                        Button(action: onSearch) {
-                            NavigationIcon.menuImage(.search, scale: displayScale)
+                .overlay(alignment: .trailing) {
+                    HStack(spacing: 0) {
+                        if let search = toolbar?.onSearch {
+                            Button(action: search) {
+                                NavigationIcon.menuImage(.search, scale: displayScale)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("搜索网盘")
+                            .accessibilityIdentifier("cloud.search")
                         }
-                        .accessibilityLabel("搜索网盘")
-                        .accessibilityIdentifier("cloud.search")
+                        Menu {
+                            toolbar?.menuContent
+                        } label: {
+                            NavigationIcon.menuImage(.more, scale: displayScale)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                        }
+                        .glassCircle()
+                        .allowsHitTesting(toolbar != nil)
+                        .accessibilityLabel("更多")
+                        .accessibilityIdentifier("library.menu")
                     }
-                    .sharedBackgroundVisibility(.hidden)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.navigationButton)
+                    .frame(width: 88, alignment: .trailing)
+                    .padding(.trailing, Theme.contentInset)
+                    .transaction { $0.animation = nil }
                 }
-            }
-            ToolbarItem(id: "library.directory.more", placement: .primaryAction) {
-                Menu { menuContent } label: {
-                    NavigationIcon.menuImage(.more, scale: displayScale)
-                }
-                .accessibilityLabel("更多")
-                .accessibilityIdentifier("library.menu")
-            }
         }
     }
 }
@@ -195,14 +224,15 @@ struct DirectoryView: View {
     var rootHeader: AnyView? = nil
     var onSearch: (() -> Void)? = nil
     private var isRoot: Bool { rootTitle != nil }
-    /// iOS 26 上把根页和子目录的「更多」交给同一个系统栏位，在进出目录时保持位置。
-    private var usesRootToolbar: Bool {
-        if #available(iOS 26.0, *) { return isRoot && rootBar != nil }
+    /// 只接管网盘标签的目录。导入选择器和独立预览仍用本页工具栏。
+    private var usesDirectoryOverlay: Bool {
+        if #available(iOS 26.0, *) { return management && rootBar != nil }
         return false
     }
+    @State private var toolbarOwner = UUID()
+    @Environment(\.displayScale) private var displayScale
     /// 旧系统的根页自绘标题栏，进入子页时同步收起它的菜单。
     private let showsRootMenu: Bool
-    private let folderTitle: String?
 
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var mediaLibrary: MediaLibraryStore
@@ -253,9 +283,8 @@ struct DirectoryView: View {
          initialFiles: [P115File]? = nil, initialSelection: Set<String>? = nil,
          initialSheet: DirectorySheet? = nil, initialInfo: Direct115FileInfo? = nil,
          rootTitle: String? = nil, rootHeader: AnyView? = nil, onSearch: (() -> Void)? = nil,
-         showsRootMenu: Bool = true, folderTitle: String? = nil) {
+         showsRootMenu: Bool = true) {
         self.showsRootMenu = showsRootMenu
-        self.folderTitle = folderTitle
         self.rootTitle = rootTitle; self.rootHeader = rootHeader; self.onSearch = onSearch
         self.cid = cid; self.trail = trail; self.onJump = onJump
         self.onOpenDir = onOpenDir; self.onPlay = onPlay; self.onImported = onImported
@@ -277,20 +306,20 @@ struct DirectoryView: View {
             // 根页用自己的标题栏，系统导航栏是隐形的（HomeView 统一处理）；进入选择模式时换回正常导航栏（全选 / 完成）
             .toolbar(.visible, for: .navigationBar)
             .onAppear {
-                if isRoot {
-                    rootBar?.showsSystemBar = selecting
-                    if usesRootToolbar { rootBar?.directoryToolbar = directoryToolbar }
-                }
+                if isRoot { rootBar?.showsSystemBar = selecting }
+                if usesDirectoryOverlay { rootBar?.directoryToolbars[cid] = directoryToolbar }
             }
             .onDisappear {
-                if isRoot {
-                    rootBar?.showsSystemBar = false
-                    rootBar?.directoryToolbar = nil
+                if isRoot { rootBar?.showsSystemBar = false }
+                if rootBar?.directoryToolbars[cid]?.owner == toolbarOwner {
+                    rootBar?.directoryToolbars[cid] = nil
                 }
             }
             .onChange(of: selecting) { value in if isRoot { rootBar?.showsSystemBar = value } }
-            .onChange(of: rootToolbarState) { _ in
-                if usesRootToolbar, rootBar?.directoryToolbar != nil { rootBar?.directoryToolbar = directoryToolbar }
+            .onChange(of: toolbarState) { _ in
+                if rootBar?.directoryToolbars[cid]?.owner == toolbarOwner {
+                    rootBar?.directoryToolbars[cid] = directoryToolbar
+                }
             }
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarBackButtonHidden(selecting)
@@ -304,9 +333,7 @@ struct DirectoryView: View {
                     await load(silent: loadedSessionID == appState.sessionID)
                 }
             }
-            .toolbar {
-                if !isRoot || (!usesRootToolbar && selecting) { directoryToolbar }
-            }
+            .toolbar { toolbarItems }
             .onChange(of: sortKey) { _ in applySort() }
             .onChange(of: ascending) { _ in applySort() }
             .onChange(of: foldersFirst) { _ in applySort() }
@@ -314,7 +341,7 @@ struct DirectoryView: View {
             .overlay(alignment: .top) {
                 if isRoot && !selecting, let rootTitle {
                     CompactTitleBar(title: rootTitle, visible: titleAway) {
-                        if !usesRootToolbar { rootActions(compact: true) }
+                        if !usesDirectoryOverlay { rootActions(compact: true) }
                     }
                 }
             }
@@ -597,14 +624,14 @@ struct DirectoryView: View {
     private var rootTitleBar: some View {
         if let rootTitle {
             ScreenTitleBar(title: rootTitle) {
-                if usesRootToolbar {
+                if usesDirectoryOverlay {
                     Color.clear.frame(width: 88, height: 44).allowsHitTesting(false)
                 } else {
                     rootActions(compact: false)
                 }
             }
-                .padding(.horizontal, -Theme.contentInset)
-                .scrolledAway($titleAway)
+            .padding(.horizontal, -Theme.contentInset)
+            .scrolledAway($titleAway)
         }
     }
 
@@ -757,16 +784,41 @@ struct DirectoryView: View {
 
     // MARK: 顶栏
 
-    private var directoryToolbar: DirectoryToolbar {
-        let selection = selecting ? DirectoryToolbar.Selection(
+    @ToolbarContentBuilder
+    private var toolbarItems: some ToolbarContent {
+        if selecting {
+            if !isRoot || !usesDirectoryOverlay { selectionToolbar }
+        } else if !isRoot {
+            if usesDirectoryOverlay {
+                // 保留系统返回键和 navigationTitle 的导航语义。标题在居中位置绘制，避免从玻璃圆钮下穿过。
+                ToolbarItem(placement: .principal) {
+                    Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
+                }
+            } else {
+                ToolbarItem(id: "library.directory.more", placement: .primaryAction) {
+                    Menu { menuContent } label: {
+                        NavigationIcon.menuImage(.more, scale: displayScale)
+                    }
+                    .accessibilityLabel("更多")
+                    .accessibilityIdentifier("library.menu")
+                }
+            }
+        }
+    }
+
+    private var selectionToolbar: DirectorySelectionToolbar {
+        DirectorySelectionToolbar(
             title: selectionTitle, allSelected: allSelected, toggleAll: toggleSelectAll, finish: exitSelection
-        ) : nil
-        return DirectoryToolbar(selection: selection, folderTitle: folderTitle,
-                                onSearch: usesRootToolbar ? onSearch : nil, menuContent: AnyView(menuContent))
+        )
+    }
+
+    private var directoryToolbar: DirectoryToolbar {
+        DirectoryToolbar(owner: toolbarOwner, selection: selecting ? selectionToolbar : nil,
+                         onSearch: isRoot ? onSearch : nil, menuContent: AnyView(menuContent))
     }
 
     /// 只在外层按钮显示的内容或可用性变化时更新。滚动、缩略图加载不替换菜单。
-    private struct RootToolbarState: Equatable {
+    private struct ToolbarState: Equatable {
         let loading: Bool
         let ready: Bool
         let empty: Bool
@@ -779,12 +831,12 @@ struct DirectoryView: View {
         let showAllFiles: Bool
     }
 
-    private var rootToolbarState: RootToolbarState? {
-        guard usesRootToolbar else { return nil }
-        return RootToolbarState(loading: loading, ready: currentAccountOwnsFiles, empty: items.isEmpty,
-                                hasVideo: hasImportableVideo, selection: selecting ? selectionTitle : nil,
-                                allSelected: selecting && allSelected, sortKey: sortKey, ascending: ascending,
-                                foldersFirst: foldersFirst, showAllFiles: showAllFiles)
+    private var toolbarState: ToolbarState? {
+        guard usesDirectoryOverlay else { return nil }
+        return ToolbarState(loading: loading, ready: currentAccountOwnsFiles, empty: items.isEmpty,
+                            hasVideo: hasImportableVideo, selection: selecting ? selectionTitle : nil,
+                            allSelected: selecting && allSelected, sortKey: sortKey, ascending: ascending,
+                            foldersFirst: foldersFirst, showAllFiles: showAllFiles)
     }
 
     private var hasImportableVideo: Bool {

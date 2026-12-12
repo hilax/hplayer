@@ -89,6 +89,9 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertTrue(menu.waitForExistence(timeout: 5) && menu.isHittable)
         XCTAssertTrue(rootActionsReady, "进入和返回时根页的搜索与更多按钮都应可用")
         if #available(iOS 26.0, *) {
+            let back = app.navigationBars.buttons.firstMatch
+            XCTAssertEqual(menu.frame.midY, back.frame.midY, accuracy: 2, "更多与原生返回键应垂直对齐")
+            XCTAssertEqual(app.staticTexts["library.folderTitle"].label, "电影")
             for frame in positions {
                 XCTAssertEqual(frame.midX, menu.frame.midX, accuracy: 1, "进出文件夹时更多按钮应在同一位置")
                 XCTAssertEqual(frame.midY, menu.frame.midY, accuracy: 1)
@@ -153,6 +156,7 @@ final class CloudNavigationUITests: XCTestCase {
         attach("CloudNavigation-folder-loading-menu")
         offline.tap()
         XCTAssertTrue(app.navigationBars["离线下载"].waitForExistence(timeout: 5))
+        XCTAssertFalse(menu.exists, "离开目录后不应覆盖离线下载的导航栏")
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(loading.waitForExistence(timeout: 5))
         XCTAssertTrue(menu.isHittable)
