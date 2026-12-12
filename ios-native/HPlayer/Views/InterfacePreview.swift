@@ -15,6 +15,8 @@ enum InterfacePreview {
     /// 通过实际网盘入口检查目录路由，沿用 DirectoryView 的初始文件接口。
     static func cloudFiles(cid: String) -> [P115File]? {
         guard active else { return nil }
+        // 固定在等待 115 返回目录的状态，UI 测试无需依赖网络延迟。
+        if ProcessInfo.processInfo.environment["HPLAYER_UI_TEST_LOADING_FOLDER"] == cid { return nil }
         func file(_ id: String, _ name: String, folder: Bool = true) -> P115File {
             P115File(id: id, parentId: cid, name: name, isDir: folder,
                      kind: folder ? "folder" : "video", size: folder ? 0 : 1_000_000,

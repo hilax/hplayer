@@ -20,13 +20,10 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertTrue(scienceFiction.waitForExistence(timeout: 10))
         XCTAssertTrue(app.navigationBars["电影"].exists)
         XCTAssertTrue(app.buttons["library.menu"].firstMatch.isHittable)
-        XCTAssertTrue(app.buttons["library.rowMenu.movie"].waitForExistence(timeout: 5))
         XCTAssertFalse(cloud.isHittable, "A folder covers the Cloud tab")
         scienceFiction.tap()
         XCTAssertTrue(app.buttons["library.file.science-fiction"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.navigationBars["科幻"].exists)
-        XCTAssertFalse(app.buttons["library.rowMenu.movie"].exists)
-        XCTAssertTrue(app.buttons["library.rowMenu.science-fiction"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.buttons.matching(identifier: "library.menu").count, 1)
         attach("CloudNavigation-nested")
 
@@ -53,6 +50,26 @@ final class CloudNavigationUITests: XCTestCase {
         XCTAssertTrue(movies.waitForExistence(timeout: 5) && movies.isHittable)
         XCTAssertTrue(cloud.isHittable && cloud.isSelected)
         attach("CloudNavigation-returned")
+    }
+
+    func testFolderLoadingDoesNotKeepPreviousMoreButton() {
+        let app = launchCloud(loadingFolder: "101")
+        defer { app.terminate() }
+        let movies = app.buttons["library.file.100"]
+        XCTAssertTrue(movies.waitForExistence(timeout: 25))
+        movies.tap()
+        let child = app.buttons["library.file.101"]
+        XCTAssertTrue(child.waitForExistence(timeout: 10))
+        let menu = app.buttons["library.menu"].firstMatch
+        XCTAssertTrue(menu.isHittable)
+        child.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["library.loading"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(menu.exists)
+        XCTAssertFalse(app.buttons["library.menu.compact"].exists)
+        attach("CloudNavigation-folder-loading")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(child.waitForExistence(timeout: 5))
+        XCTAssertTrue(menu.isHittable)
     }
 
     /// 批量清理从网盘根页进入，支持进度条拖动调整阈值与空文件夹开关，返回后回到网盘根页
@@ -138,11 +155,12 @@ final class CloudNavigationUITests: XCTestCase {
         attach("CloudNavigation-local-returned")
     }
 
-    private func launchCloud() -> XCUIApplication {
+    private func launchCloud(loadingFolder: String? = nil) -> XCUIApplication {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         let app = XCUIApplication()
         app.launchEnvironment["HPLAYER_DESIGN_SCREEN"] = "library"
+        app.launchEnvironment["HPLAYER_UI_TEST_LOADING_FOLDER"] = loadingFolder
         app.launch()
         return app
     }

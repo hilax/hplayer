@@ -327,6 +327,7 @@ struct DirectoryView: View {
     private var statusContent: some View {
         if loading {
             ProgressView()
+                .accessibilityIdentifier("library.loading")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if !error.isEmpty {
             EmptyStateView(
@@ -412,11 +413,7 @@ struct DirectoryView: View {
             .accessibilityIdentifier("library.file.\(file.id)")
             .accessibilityAddTraits(selected ? AccessibilityTraits.isSelected : AccessibilityTraits())
             if management && !selecting && !file.isDir {
-                if isCurrentDirectory {
-                    rowMenu(file).transition(.identity)
-                } else {
-                    Color.clear.frame(width: 44, height: 44)
-                }
+                rowMenu(file)
             }
         }
         .reveal(index, id: file.id)
