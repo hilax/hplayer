@@ -6,6 +6,8 @@ final class PlaybackUITests: XCTestCase {
         let app = XCUIApplication()
         // 合成的 10 位 HEVC 灰阶，BT.2020 / PQ，峰值 1000 尼特。
         app.launchEnvironment["HPLAYER_UI_TEST_URL"] = "http://127.0.0.1:8765/range/hdr-pq-fixture.mp4"
+        app.launchEnvironment["HPLAYER_UI_TEST_115_HEADERS"] = "1"
+        app.launchEnvironment["HPLAYER_UI_TEST_115_COOKIE"] = "UID=ui-test; CID=ui-test; SEID=ui-test; KID=ui-test"
         app.launchEnvironment["HPLAYER_UI_TEST_KEEP_CONTROLS_VISIBLE"] = "1"
         app.launch()
         let surface = app.otherElements["playback.surface"]
