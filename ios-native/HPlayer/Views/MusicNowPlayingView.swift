@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// 与首页共用 NavigationStack。横屏时封面和播控并排，歌词与封面使用同一块空间。
 struct MusicNowPlayingView: View {
     @ObservedObject private var player = MusicPlaybackEngine.shared
     @ObservedObject private var store = MusicLibraryStore.shared
@@ -23,11 +22,10 @@ struct MusicNowPlayingView: View {
     var body: some View {
         GeometryReader { proxy in
             if let track = player.currentTrack {
-                let wide = proxy.size.width > proxy.size.height && proxy.size.width >= 560
-                let compact = proxy.size.height < 640
-                let inset = compact ? Theme.Space.lg : Theme.Space.section
+                let compact = proxy.size.height < 620
+                let inset: CGFloat = compact ? 18 : 24
                 Group {
-                    if wide {
+                    if proxy.size.width > proxy.size.height && proxy.size.width >= 560 {
                         HStack(spacing: Theme.Space.section) {
                             stage(track)
                             ViewThatFits(in: .vertical) {
@@ -38,13 +36,13 @@ struct MusicNowPlayingView: View {
                         }
                     } else if typeSize.isAccessibilitySize || proxy.size.height < 480 {
                         ScrollView {
-                            VStack(spacing: Theme.Space.lg) {
-                                stage(track).frame(height: min(proxy.size.width - 2 * inset, 300))
+                            VStack(spacing: Theme.Space.md) {
+                                stage(track).frame(height: min(proxy.size.width - 2 * inset, 340))
                                 controls(track, compact: true)
                             }
                         }
                     } else {
-                        VStack(spacing: compact ? Theme.Space.md : Theme.Space.xl) {
+                        VStack(spacing: 0) {
                             stage(track)
                             controls(track, compact: compact)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -53,45 +51,43 @@ struct MusicNowPlayingView: View {
                     }
                 }
                 .padding(.horizontal, inset)
-                .padding(.vertical, compact ? Theme.Space.sm : Theme.Space.lg)
+                .padding(.top, Theme.Space.sm)
+                .padding(.bottom, compact ? 0 : Theme.Space.sm)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background { backdrop(track) }
             }
         }
-        .background(Theme.pageBackground.ignoresSafeArea())
-        .navigationTitle("正在播放")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.hidden, for: .navigationBar)
+        .foregroundStyle(Theme.paper)
+        .background(MusicBackdrop())
+        .musicNavigationBar("正在播放")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button { navigation.path.append(MusicRoute.options) } label: {
-                    NavigationIcon(.more)
-                }
-                .accessibilityLabel("歌曲选项")
-                .accessibilityIdentifier("music.player.more")
-            }
-        }
-    }
-
-    @ViewBuilder private func backdrop(_ track: MusicTrack) -> some View {
-        if let artwork = track.artworkURL, let url = URL(string: artwork) {
-            GeometryReader { proxy in
-                PipelineImage(url: url, maxPixel: ArtworkSize.poster) { phase in
-                    if case .loaded(let image) = phase {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: proxy.size.width, height: proxy.size.height)
-                            .clipped()
-                            .blur(radius: 64)
-                            .opacity(Theme.Opacity.soft)
-                            .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom))
+            if let track = player.currentTrack {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 2) {
+                        Text(track.title)
+                            .font(Theme.Typo.headline)
+                        Text(track.displayArtist)
+                            .font(Theme.Typo.meta)
+                            .foregroundStyle(Theme.textSecondaryOnArtwork)
                     }
+                    .lineLimit(1)
+                    .foregroundStyle(Theme.paper)
+                    .dynamicTypeSize(...DynamicTypeSize.large)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("music.player.title")
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    let liked = store.isFavorite(track.id)
+                    Button {
+                        Haptics.select()
+                        store.toggleFavorite(track: track)
+                    } label: {
+                        NavigationIcon(liked ? .heartFill : .heart)
+                            .foregroundStyle(liked ? Theme.HUD.playerAccent : Theme.paper)
+                    }
+                    .accessibilityLabel(liked ? "取消喜欢" : "喜欢这首歌")
+                    .accessibilityIdentifier("music.player.favorite")
                 }
             }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
         }
     }
 
@@ -102,7 +98,9 @@ struct MusicNowPlayingView: View {
 
     private func stage(_ track: MusicTrack) -> some View {
         GeometryReader { proxy in
-            let side = max(0, min(proxy.size.width, proxy.size.height, 440))
+            let height = proxy.size.height
+            let caption = height >= 270
+            let side = max(0, min(proxy.size.width * 0.91, height - (caption ? 86 : 0), 390))
             ZStack {
                 if showsLyrics {
                     MusicLyricsView(player: player, time: displayedTime)
@@ -110,11 +108,33 @@ struct MusicNowPlayingView: View {
                         .transition(.opacity)
                 } else {
                     Button(action: toggleLyrics) {
-                        MusicArtworkView(urlString: track.artworkURL, cornerRadius: Theme.Radius.sheet,
-                                         iconSize: 48, maxPixel: ArtworkSize.poster)
-                            .frame(width: side, height: side)
-                            .scaleEffect(player.isPlaying || reduceMotion ? 1 : 0.94)
-                            .animation(reduceMotion ? nil : Motion.smooth, value: player.isPlaying)
+                        VStack(spacing: 0) {
+                            Spacer(minLength: 0)
+                            MusicVinylView(track: track, playing: player.isPlaying && !player.isBuffering)
+                                .id(track.id)
+                                .frame(width: side, height: side)
+                            if caption {
+                                Spacer(minLength: Theme.Space.md)
+                                VStack(spacing: Theme.Space.sm) {
+                                    Text(currentLine ?? track.displayAlbum)
+                                        .font(Theme.Typo.body.weight(.medium))
+                                        .multilineTextAlignment(.center)
+                                        .lineLimit(2)
+                                        .minimumScaleFactor(0.85)
+                                    HStack(spacing: Theme.Space.xs) {
+                                        Image(icon: .lyrics)
+                                        Text("查看歌词")
+                                    }
+                                    .font(Theme.Typo.caption)
+                                    .foregroundStyle(Theme.textTertiaryOnArtwork)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.bottom, Theme.Space.sm)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("查看歌词")
@@ -126,90 +146,54 @@ struct MusicNowPlayingView: View {
         }
     }
 
+    private var currentLine: String? {
+        guard let index = MusicLRCParser.activeLineIndex(at: displayedTime, in: player.lyrics),
+              player.lyrics.indices.contains(index) else { return nil }
+        return player.lyrics[index].text
+    }
+
     private func controls(_ track: MusicTrack, compact: Bool) -> some View {
-        let gap = compact ? Theme.Space.sm : Theme.Space.xl
-        return VStack(spacing: 0) {
-            identity(track)
+        VStack(spacing: compact ? 8 : 22) {
             if !player.errorMessage.isEmpty {
-                errorBanner.padding(.top, Theme.Space.sm)
-            }
-            progressScrubber(track.id)
-                .padding(.top, compact ? 0 : Theme.Space.sm)
-            transportControls(compact: compact)
-                .padding(.top, gap)
-            utilities
-                .padding(.top, gap)
-        }
-    }
-
-    private func identity(_ track: MusicTrack) -> some View {
-        let favorite = store.isFavorite(track.id)
-        return VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(spacing: Theme.Space.md) {
-                VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text(track.title)
-                        .font(Theme.Typo.detailTitle)
-                        .foregroundStyle(Theme.textPrimary)
+                HStack(spacing: Theme.Space.sm) {
+                    Image(icon: .alert).foregroundStyle(Theme.HUD.playerAccent)
+                    Text(player.errorMessage)
+                        .font(Theme.Typo.caption)
                         .lineLimit(2)
-                    Text(track.displayArtist + (track.displayAlbum == "未知专辑" ? "" : " · \(track.displayAlbum)"))
-                        .font(Theme.Typo.row)
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("重试") { player.retryCurrentTrack() }
+                        .font(Theme.Typo.button)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
-                Spacer(minLength: 0)
-                Button {
-                    Haptics.select()
-                    store.toggleFavorite(track: track)
-                } label: {
-                    Image(icon: favorite ? .heartFill : .heart)
-                        .font(.scaled(21, weight: Theme.iconWeight))
-                        .foregroundStyle(favorite ? Theme.accent : Theme.textPrimary)
-                        .frame(width: 44, height: 44)
-                        .background(favorite ? Theme.accentWash : Theme.tileTint, in: Circle())
-                }
-                .buttonStyle(.pressable(scale: 0.9))
-                .accessibilityLabel(favorite ? "取消喜欢" : "喜欢这首歌")
-                .accessibilityIdentifier("music.player.favorite")
+                .padding(.horizontal, Theme.Space.md)
+                .background(Theme.paper.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.control))
             }
-            MusicQualityLabel(track: track, spec: player.liveAudioSpec ?? track.audioSpec)
+            progressScrubber(track)
+            transportControls(compact: compact)
+            utilities
         }
     }
 
-    private var errorBanner: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(icon: .alert).foregroundStyle(Theme.warning)
-            Text(player.errorMessage)
-                .font(Theme.Typo.caption)
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(2)
-            Spacer(minLength: 0)
-            Button("重试") { player.retryCurrentTrack() }
-                .font(Theme.Typo.button)
-                .frame(minWidth: 44, minHeight: 44)
-        }
-        .padding(.horizontal, Theme.Space.md)
-        .background(Theme.tileTint, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
-    }
-
-    private func progressScrubber(_ trackID: String) -> some View {
+    private func progressScrubber(_ track: MusicTrack) -> some View {
+        let trackID = track.id
         let total = max(0, player.duration)
         let current = max(0, min(total, displayedTime))
         let progress = total > 0 ? current / total : 0
         let buffered = total > 0 ? min(1, max(0, player.bufferedUntil / total)) : 0
         let dragging = scrub?.trackID == trackID
-        let diameter: CGFloat = dragging ? 16 : 10
-        return VStack(spacing: 0) {
+        let diameter: CGFloat = dragging ? 14 : 7
+        return VStack(spacing: -6) {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Theme.track)
-                    Capsule().fill(Theme.ruleStrong).frame(width: width * buffered)
-                    Capsule().fill(Theme.accent).frame(width: width * progress)
+                    Capsule().fill(Theme.paper.opacity(0.14))
+                    Capsule().fill(Theme.paper.opacity(0.15)).frame(width: width * buffered)
+                    Capsule().fill(Theme.paper).frame(width: width * progress)
                 }
-                .frame(height: dragging ? 6 : 4)
+                .frame(height: dragging ? 5 : 2)
                 .overlay(alignment: .leading) {
                     Circle()
-                        .fill(Theme.primaryAction)
+                        .fill(Theme.paper)
                         .frame(width: diameter, height: diameter)
                         .offset(x: (width - diameter) * progress)
                 }
@@ -227,17 +211,22 @@ struct MusicNowPlayingView: View {
                 )
             }
             .frame(height: 44)
-            HStack {
+            HStack(spacing: Theme.Space.sm) {
                 Text(MusicPlaybackEngine.formatClock(current))
-                Spacer()
+                Spacer(minLength: 0)
+                Text(track.qualitySummary(player.liveAudioSpec))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .accessibilityIdentifier("music.player.qualityBadge")
+                Spacer(minLength: 0)
                 Text(total > 0 ? MusicPlaybackEngine.formatClock(total) : "--:--")
             }
             .font(Theme.Typo.caption.monospacedDigit())
-            .foregroundStyle(dragging ? Theme.accentAlt : Theme.textSecondary)
+            .foregroundStyle(dragging ? Theme.paper : Theme.textSecondaryOnArtwork)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
-        .accessibilityValue("\(MusicPlaybackEngine.formatClock(current))，共 \(MusicPlaybackEngine.formatClock(total))")
+        .accessibilityValue("\(MusicPlaybackEngine.formatClock(current))，共 \(MusicPlaybackEngine.formatClock(total))，\(track.qualitySummary(player.liveAudioSpec))")
         .accessibilityAdjustableAction { direction in
             guard total > 0 else { return }
             player.seek(to: min(total, max(0, current + (direction == .increment ? 10 : -10))))
@@ -247,57 +236,81 @@ struct MusicNowPlayingView: View {
 
     private func transportControls(compact: Bool) -> some View {
         HStack(spacing: 0) {
-            BarIconButton(icon: player.repeatMode.icon, label: "切换播放模式",
-                          identifier: "music.player.mode") {
+            control(player.repeatMode.icon, "切换播放模式", "mode",
+                    active: player.repeatMode != .sequence) {
                 player.cycleRepeatMode()
                 HUD.show(player.repeatMode.title, .neutral)
             }
-            .foregroundStyle(player.repeatMode == .sequence ? Theme.textSecondary : Theme.accentAlt)
             .accessibilityValue(player.repeatMode.title)
             Spacer(minLength: 0)
-            transportButton(.previous, label: "上一首", id: "previous") { player.previous() }
+            control(.previous, "上一首", "previous", size: Theme.Music.skipIcon, bright: true) {
+                Haptics.tap()
+                player.previous()
+            }
             Spacer(minLength: 0)
             Button {
                 Haptics.tap()
                 player.togglePlayPause()
             } label: {
-                Circle()
-                    .fill(Theme.primaryAction)
-                    .frame(width: compact ? 60 : 72, height: compact ? 60 : 72)
-                    .overlay {
-                        if player.isLoading || player.isBuffering {
-                            ProgressView().tint(Theme.onPrimary)
-                        } else {
-                            Image(icon: player.isPlaying ? .pause : .play)
-                                .font(.scaled(27, weight: .semibold))
-                                .foregroundStyle(Theme.onPrimary)
-                        }
+                Group {
+                    if player.isLoading || player.isBuffering {
+                        ProgressView().tint(Theme.paper)
+                    } else {
+                        Image(icon: player.isPlaying ? .pause : .play)
+                            .font(compact ? Theme.Music.compactPlay : Theme.Music.play)
                     }
+                }
+                .frame(width: 64, height: compact ? 50 : 62)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.pressable(scale: 0.93))
+            .buttonStyle(.pressable(scale: 0.91))
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
             .accessibilityIdentifier("music.player.playPause")
             Spacer(minLength: 0)
-            transportButton(.next, label: "下一首", id: "next") { player.next() }
-            Spacer(minLength: 0)
-            BarIconButton(icon: .playlist, label: "待播列表",
-                          identifier: "music.player.queue") {
-                navigation.path.append(MusicRoute.queue)
+            control(.next, "下一首", "next", size: Theme.Music.skipIcon, bright: true) {
+                Haptics.tap()
+                player.next()
             }
-            .accessibilityValue("\(player.queue.count) 首")
-            .foregroundStyle(Theme.textSecondary)
+            Spacer(minLength: 0)
+            control(.playlist, "待播列表", "queue", size: Theme.Music.modeIcon) { navigation.path.append(MusicRoute.queue) }
+                .accessibilityValue("\(player.queue.count) 首")
         }
+        .padding(.horizontal, -8)
     }
 
-    private func transportButton(_ icon: AppIcon, label: String, id: String, action: @escaping () -> Void) -> some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
+    private var utilities: some View {
+        HStack(spacing: 0) {
+            control(.device, "播放设备", "devices", size: Theme.Music.smallIcon) { navigation.path.append(MusicRoute.devices) }
+            Spacer(minLength: 0)
+            control(showsLyrics ? .record : .lyrics, showsLyrics ? "返回唱片" : "查看歌词",
+                    "lyricsToggle", size: Theme.Music.smallIcon, active: showsLyrics, action: toggleLyrics)
+            Spacer(minLength: 0)
+            control(.sleepTimer, "定时关闭", "sleep", size: Theme.Music.smallIcon, active: player.sleepTimer != .off) {
+                navigation.path.append(MusicRoute.sleepTimer)
+            }
+            .overlay(alignment: .bottom) {
+                if player.sleepTimer != .off {
+                    Text(sleepText).font(Theme.Typo.badge.monospacedDigit())
+                        .foregroundStyle(Theme.HUD.playerAccent)
+                        .offset(y: 3)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityValue(player.sleepTimer.title)
+            Spacer(minLength: 0)
+            control(.more, "歌曲选项", "more") { navigation.path.append(MusicRoute.options) }
+        }
+        .padding(.horizontal, -8)
+    }
+
+    private func control(_ icon: AppIcon, _ label: String, _ id: String, size: CGFloat = Theme.Music.modeIcon,
+                         bright: Bool = false, active: Bool = false,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             Image(icon: icon)
-                .font(.scaled(26, weight: Theme.iconWeight))
-                .foregroundStyle(Theme.textPrimary)
-                .frame(width: 48, height: 48)
+                .font(.system(size: size, weight: Theme.iconWeight))
+                .foregroundStyle(active ? Theme.HUD.playerAccent : bright ? Theme.paper : Theme.textSecondaryOnArtwork)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable(scale: 0.92))
@@ -305,51 +318,26 @@ struct MusicNowPlayingView: View {
         .accessibilityIdentifier("music.player.\(id)")
     }
 
-    private var utilities: some View {
-        HStack(spacing: 0) {
-            Button(action: toggleLyrics) {
-                utilityLabel(.lyrics, title: showsLyrics ? "封面" : "歌词", active: showsLyrics)
-            }
-            .accessibilityIdentifier("music.player.lyricsToggle")
-            MusicAirPlayPicker(tintColor: Theme.textSecondaryUIColor)
-                .frame(width: 52, height: 44)
-                .accessibilityLabel("隔空播放")
-                .accessibilityIdentifier("music.player.airplay")
-            Button {
-                navigation.path.append(MusicRoute.sleepTimer)
-            } label: {
-                utilityLabel(.sleepTimer, title: sleepText, active: player.sleepTimer != .off)
-            }
-            .accessibilityLabel("定时关闭")
-            .accessibilityValue(player.sleepTimer.title)
-            .accessibilityIdentifier("music.player.sleep")
-        }
-        .buttonStyle(.pressable(scale: 0.94))
-        .padding(.vertical, Theme.Space.xs)
-        .background(Theme.tileTint, in: Capsule())
-    }
-
-    private func utilityLabel(_ icon: AppIcon, title: String, active: Bool) -> some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(icon: icon).font(.scaled(17, weight: Theme.iconWeight))
-                .accessibilityHidden(true)
-            Text(title).font(Theme.Typo.meta.weight(.medium).monospacedDigit()).lineLimit(1)
-        }
-        .foregroundStyle(active ? Theme.accentAlt : Theme.textSecondary)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .contentShape(Rectangle())
-    }
-
     private var sleepText: String {
         switch player.sleepTimer {
-        case .off: return "定时"
+        case .off: return ""
         case .endOfTrack: return "本曲后"
         case .minutes: return MusicPlaybackEngine.formatClock(Double(player.sleepRemainingSeconds ?? 0))
         }
     }
 }
 
-private extension MusicRepeatMode {
+extension MusicTrack {
+    func qualitySummary(_ live: MusicAudioSpec?, compact: Bool = false) -> String {
+        let spec = live ?? audioSpec
+        let tier = spec?.tierLabel ?? (isHiRes ? "Hi-Res" : isLossless ? "无损" : "")
+        let detail = compact ? "" : spec?.technicalSummary.components(separatedBy: " · ").first ?? ""
+        return [tier == formatBadge ? "" : tier, formatBadge, detail]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+extension MusicRepeatMode {
     var icon: AppIcon {
         switch self {
         case .sequence: return .repeatAll
@@ -390,7 +378,7 @@ private struct MusicLyricsView: View {
     var body: some View {
         let index = MusicLRCParser.activeLineIndex(at: time, in: player.lyrics)
         if player.isLoadingLyrics {
-            ProgressView("正在匹配歌词…").tint(Theme.accent)
+            ProgressView("正在匹配歌词…").tint(Theme.paper)
         } else if player.lyrics.isEmpty {
             ViewThatFits(in: .vertical) {
                 VStack(spacing: Theme.Space.md) {
@@ -398,51 +386,60 @@ private struct MusicLyricsView: View {
                     Text("暂无同步歌词").font(Theme.Typo.headline)
                     Text("可以在音频所在的网盘目录放入同名 .lrc 文件。")
                         .font(Theme.Typo.meta)
-                        .foregroundStyle(Theme.textSecondary)
+                        .foregroundStyle(Theme.textSecondaryOnArtwork)
                     retry
                 }
                 .multilineTextAlignment(.center)
-                .foregroundStyle(Theme.textPrimary)
                 retry
             }
         } else {
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: Theme.Space.sm) {
-                        ForEach(player.lyrics) { line in
-                            let active = line.id == index
-                            Button {
-                                Haptics.select()
-                                player.seek(to: line.time)
-                            } label: {
-                                VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                                    Text(line.text)
-                                        .font(Theme.Typo.detailTitle)
-                                        .foregroundStyle(active ? Theme.accentAlt : Theme.textSecondary)
-                                    if let translation = line.translation, !translation.isEmpty {
-                                        Text(translation)
-                                            .font(Theme.Typo.row)
-                                            .foregroundStyle(active ? Theme.textPrimary : Theme.textTertiary)
+            GeometryReader { geometry in
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(spacing: Theme.Space.xs) {
+                            ForEach(player.lyrics) { line in
+                                let active = line.id == index
+                                Button {
+                                    Haptics.select()
+                                    player.seek(to: line.time)
+                                    withAnimation(reduceMotion ? nil : Motion.smooth) {
+                                        proxy.scrollTo(line.id, anchor: .center)
                                     }
+                                } label: {
+                                    VStack(spacing: Theme.Space.xs) {
+                                        Text(line.text)
+                                            .font(Theme.Music.lyric.weight(active ? .semibold : .regular))
+                                            .foregroundStyle(active ? Theme.paper : Theme.textTertiaryOnArtwork)
+                                        if let translation = line.translation, !translation.isEmpty {
+                                            Text(translation)
+                                                .font(Theme.Typo.row)
+                                                .foregroundStyle(active ? Theme.textSecondaryOnArtwork : Theme.paper.opacity(0.45))
+                                        }
+                                    }
+                                    .multilineTextAlignment(.center)
+                                    .padding(.vertical, Theme.Space.sm)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                .contentShape(Rectangle())
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(active ? .isSelected : [])
+                                .accessibilityIdentifier("music.lyric.\(line.id)")
+                                .id(line.id)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(active ? .isSelected : [])
-                            .accessibilityIdentifier("music.lyric.\(line.id)")
-                            .id(line.id)
                         }
+                        // 给首尾两句也留出滚到中心的距离。
+                        .padding(.vertical, max(0, geometry.size.height / 2 - 22))
                     }
-                    .padding(.vertical, Theme.Space.section)
-                }
-                .onAppear {
-                    if let index { proxy.scrollTo(index, anchor: .center) }
-                }
-                .onChange(of: index) { next in
-                    withAnimation(reduceMotion ? nil : Motion.smooth) {
-                        proxy.scrollTo(next ?? 0, anchor: .center)
+                    .mask(LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                 .init(color: .black, location: 0.14),
+                                                 .init(color: .black, location: 0.86),
+                                                 .init(color: .clear, location: 1)],
+                                          startPoint: .top, endPoint: .bottom))
+                    .onAppear { proxy.scrollTo(index ?? 0, anchor: .center) }
+                    .onChange(of: index) { next in
+                        withAnimation(reduceMotion ? nil : Motion.smooth) {
+                            proxy.scrollTo(next ?? 0, anchor: .center)
+                        }
                     }
                 }
             }
@@ -452,7 +449,7 @@ private struct MusicLyricsView: View {
     private var retry: some View {
         Button("重新匹配歌词") { player.reloadLyricsAndArtwork() }
             .font(Theme.Typo.button)
-            .foregroundStyle(Theme.accentAlt)
+            .foregroundStyle(Theme.HUD.playerAccent)
             .frame(minHeight: 44)
     }
 }

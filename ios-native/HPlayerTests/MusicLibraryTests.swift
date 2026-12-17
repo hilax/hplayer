@@ -226,6 +226,25 @@ final class MusicLibraryTests: XCTestCase {
     }
 
     @MainActor
+    func testClearingPlaybackHistoryKeepsSongsAndFavorites() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MusicLibraryStore(directory: directory)
+        store.selectAccount("device:history")
+        let track = MusicTrack(pickCode: "song", fileID: "7", parentID: "0", folderName: "",
+                               fileName: "Rain.wav", title: "Rain", artist: "River", album: "Summer")
+        store.toggleFavorite(track: track)
+        store.recordRecentPlay(track.id)
+        XCTAssertEqual(store.recentTracks, [track])
+        store.clearRecentPlays()
+        store.selectAccount("device:other")
+        store.selectAccount("device:history")
+        XCTAssertTrue(store.recentTracks.isEmpty)
+        XCTAssertEqual(store.favoriteTracks, [track])
+        XCTAssertEqual(store.tracks, [track])
+    }
+
+    @MainActor
     func testFavoritesFromCloudAndFilteredQueueScope() {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

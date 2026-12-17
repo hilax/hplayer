@@ -4,7 +4,7 @@ import SwiftUI
 enum MusicRoute: Hashable {
     case folderPicker, search
     case collection(MusicCollection)
-    case nowPlaying, queue, sleepTimer, options
+    case nowPlaying, queue, devices, sleepTimer, options
 
     @MainActor @ViewBuilder var destination: some View {
         switch self {
@@ -13,6 +13,7 @@ enum MusicRoute: Hashable {
         case .collection(let collection): MusicCollectionView(collection: collection)
         case .nowPlaying: MusicNowPlayingView()
         case .queue: MusicQueueView()
+        case .devices: MusicDevicesView()
         case .sleepTimer: MusicSleepTimerView()
         case .options: MusicOptionsView()
         }

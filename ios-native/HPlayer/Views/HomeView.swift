@@ -266,6 +266,8 @@ struct HomeView: View {
 /// 独立导航壳：仅观察 `HomeNavigation`，路由以外的后台扫描/匹配状态变化绝不触发导航栈重算。
 private struct HomeNavigationShell<Content: View>: View {
     @ObservedObject var navigation: HomeNavigation
+    @Environment(\.colorScheme) private var scheme
+    @State private var musicContentScheme: ColorScheme?
     let rootBar: RootNavigationBarState
     let librarySnapshots: LibrarySnapshotStore
     let storeRefs: LibraryStoreRefs
@@ -390,6 +392,12 @@ private struct HomeNavigationShell<Content: View>: View {
         }
         // 导航栏按键（返回键和右上角按钮）统一用主题的导航栏按键色
         .navigationButtonTint()
+        // 播放页的深蓝顶栏需要浅色状态栏，曲库和推入的面板仍沿用进入时的外观。
+        .environment(\.colorScheme, musicContentScheme ?? scheme)
+        .preferredColorScheme(musicContentScheme == nil ? nil : .dark)
+        .onChange(of: navigation.showsMusicPlayer) { active in
+            musicContentScheme = active ? scheme : nil
+        }
         .overlay(alignment: .top) {
             if #available(iOS 26.0, *), let activeDirectory {
                 DirectoryNavigationOverlay(state: rootBar, folder: activeDirectory)

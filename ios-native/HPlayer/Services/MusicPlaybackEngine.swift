@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import Libmpv
 import MediaPlayer
+import SwiftUI
 import UIKit
 
 /// 115 无损音乐播放引擎：
@@ -146,6 +147,14 @@ final class MusicPlaybackEngine: ObservableObject {
         guard queue.indices.contains(index) else { return }
         currentIndex = index
         startCurrentTrack(forceRefreshURL: false)
+    }
+
+    /// 拖动排序只更新待播顺序，正在播放的音频及其进度保持不变。
+    func moveQueueItems(from offsets: IndexSet, to destination: Int) {
+        guard let track = currentTrack, !offsets.isEmpty,
+              offsets.allSatisfy(queue.indices.contains), (0...queue.count).contains(destination) else { return }
+        queue.move(fromOffsets: offsets, toOffset: destination)
+        currentIndex = queue.firstIndex { $0.id == track.id }
     }
 
     func removeFromQueue(at index: Int) {
@@ -391,6 +400,11 @@ final class MusicPlaybackEngine: ObservableObject {
                 [00:00.00]沿着银河缓慢航行
                 [00:30.00]星光落进海面
                 [01:00.00]远处传来回声
+                [01:10.00]月色静静铺开
+                [01:20.00]穿过无声的云层
+                [01:30.00]在黎明之前相遇
+                [01:40.00]看见远方的灯塔
+                [01:50.00]和归途的星光
                 """)
             if let url = InterfacePreview.musicURL, let mpv = ensureEngine() {
                 mpv.setAsync("pause", false)

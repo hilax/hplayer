@@ -297,6 +297,11 @@ final class MusicLibraryStore: ObservableObject {
         scheduleSave()
     }
 
+    func clearRecentPlays() {
+        recentPickCodes.removeAll()
+        scheduleSave()
+    }
+
     /// 播放过程中 mpv 解析出内嵌音频标签、时长和真实采样率/位深后写回曲库。
     func updatePlaybackMetadata(
         pickCode: String,

@@ -11,6 +11,7 @@ struct InterfaceCatalogHost: View {
     @State private var ready = false
 
     var body: some View {
+        let light = ProcessInfo.processInfo.environment["HPLAYER_DESIGN_STYLE"] == "light"
         Group {
             if ready {
                 destination
@@ -26,8 +27,10 @@ struct InterfaceCatalogHost: View {
         .environmentObject(fixture.scanner)
         .environmentObject(snapshots)
         .tint(Theme.accent)
-        .preferredColorScheme(ProcessInfo.processInfo.environment["HPLAYER_DESIGN_STYLE"] == "light" ? .light : .dark)
+        .preferredColorScheme(screen.hasPrefix("music") ? nil : (light ? .light : .dark))
         .task {
+            // 像正式环境一样设置窗口的外观，允许播放页独立控制状态栏。
+            if screen.hasPrefix("music") { AppearanceController.apply(light ? .light : .dark) }
             await fixture.prepare(empty: screen == "home-empty" || screen == "add")
             snapshots.seed(fixture.snapshot)
             ready = true

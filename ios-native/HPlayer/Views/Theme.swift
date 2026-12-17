@@ -291,6 +291,23 @@ enum Theme {
 
     static let playerBackground = Color(uiColor: UIColor(hex: 0x000000))
     static let playerSurface = Color(uiColor: UIColor(hex: 0x141416))
+
+    /// 固定的音乐播放背景。内容面板沿用页面的自适应颜色。
+    enum Music {
+        static let sky = Color(uiColor: UIColor(hex: 0x062344))
+        static let background = [sky, Color(uiColor: UIColor(hex: 0x031425)), Color(uiColor: UIColor(hex: 0x07111F))]
+        static let glow = Color(uiColor: UIColor(hex: 0x124675))
+        static let vinyl = Color(uiColor: UIColor(hex: 0x070F1D))
+        static let reflection = Color(uiColor: UIColor(hex: 0x93C6FF))
+        static let labelShadow = Color(uiColor: UIColor(hex: 0xA56326))
+        static let smallIcon: CGFloat = 20
+        static let modeIcon: CGFloat = 22
+        static let skipIcon: CGFloat = 26
+        static let play = Font.system(size: 40, weight: .semibold)
+        static let compactPlay = Font.system(size: 34, weight: .semibold)
+        static let lyric = Font.system(.title3)
+    }
+
     /// 自己发的弹幕外面那圈描边：画面上永远是深色，固定用深色模式的琥珀
     static let danmakuMine = Color(uiColor: UIColor(hex: 0xE9B061))
 
