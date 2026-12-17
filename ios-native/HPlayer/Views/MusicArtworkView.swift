@@ -16,41 +16,69 @@ struct MusicArtworkView: View {
     }
 
     var body: some View {
-        ZStack {
-            Theme.surfaceRaised
-            if let url {
-                PipelineImage(url: url, maxPixel: maxPixel) { phase in
-                    switch phase {
-                    case .loaded(let image):
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                    case .loading:
-                        placeholder
-                    case .failed:
-                        placeholder
+        Theme.surfaceRaised
+            .overlay {
+                if let url {
+                    PipelineImage(url: url, maxPixel: maxPixel) { phase in
+                        if case .loaded(let image) = phase {
+                            Image(uiImage: image).resizable().scaledToFill()
+                        } else {
+                            placeholder
+                        }
                     }
+                } else {
+                    placeholder
                 }
-            } else {
-                placeholder
             }
-        }
-        .clipped()
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Theme.hairline, lineWidth: Theme.Stroke.hairline)
-        }
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Theme.hairline, lineWidth: Theme.Stroke.hairline)
+            }
     }
 
-    private var placeholder: some View {
-        ZStack {
-            Theme.surfaceRaised
-            Image(icon: .audio)
+    @ViewBuilder private var placeholder: some View {
+        if iconSize >= 24 {
+            MusicRecord().scaleEffect(0.82)
+        } else {
+            Image(icon: .musicNote)
                 .font(.system(size: iconSize, weight: Theme.iconWeight))
                 .foregroundStyle(Theme.textTertiary)
+                .accessibilityHidden(true)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 扫描前和缺失封面时的唱片，随容器缩放，无需额外网络请求。
+struct MusicRecord: View {
+    var body: some View {
+        Canvas { context, size in
+            let side = min(size.width, size.height)
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            func disc(_ fraction: CGFloat) -> Path {
+                let radius = side * fraction / 2
+                return Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                              width: radius * 2, height: radius * 2))
+            }
+            context.fill(disc(1), with: .color(Theme.ink))
+            context.stroke(disc(0.99), with: .color(Theme.paper.opacity(Theme.Opacity.soft)), lineWidth: side * 0.006)
+            for n in 0..<24 {
+                let strong = n.isMultiple(of: 6)
+                let stroke = Theme.paper.opacity(strong ? Theme.Opacity.faint : Theme.Opacity.hint)
+                context.stroke(disc(0.93 - CGFloat(n) * 0.024), with: .color(stroke), lineWidth: side * 0.005)
+            }
+            for angle in [30.0, 210.0] {
+                var glint = Path()
+                glint.addArc(center: center, radius: side * 0.33,
+                             startAngle: .degrees(angle), endAngle: .degrees(angle + 18), clockwise: false)
+                context.stroke(glint, with: .color(Theme.paper.opacity(Theme.Opacity.hint)), lineWidth: side * 0.27)
+            }
+            context.fill(disc(0.32), with: .color(Theme.accentFill))
+            context.stroke(disc(0.27), with: .color(Theme.ink.opacity(Theme.Opacity.medium)), lineWidth: side * 0.005)
+            context.fill(disc(0.05), with: .color(Theme.ink))
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityHidden(true)
     }
 }
 
@@ -75,8 +103,9 @@ struct MusicAirPlayPicker: UIViewRepresentable {
 }
 
 /// 全局悬浮迷你音乐播放条：仅在存在当前播放曲目且搜索浮层未打开时显示。
-/// 顶部带 2pt 琥珀细进度线，点击卡片展开全屏「正在播放」页。
+/// 左侧的封面和播放进度环一起进入「正在播放」，右侧直接控制播放。
 struct MusicMiniPlayerBar: View {
+    @EnvironmentObject private var navigation: HomeNavigation
     @ObservedObject var player: MusicPlaybackEngine
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -86,7 +115,7 @@ struct MusicMiniPlayerBar: View {
             HStack(spacing: Theme.Space.md) {
                 Button {
                     Haptics.tap()
-                    player.nowPlayingPresented = true
+                    navigation.openMusicPlayer()
                 } label: {
                     HStack(spacing: Theme.Space.md) {
                         MusicArtworkView(
@@ -95,7 +124,16 @@ struct MusicMiniPlayerBar: View {
                             iconSize: 16,
                             maxPixel: 240
                         )
-                        .frame(width: 40, height: 40)
+                        .frame(width: 36, height: 36)
+                        .clipShape(Circle())
+                        .frame(width: 44, height: 44)
+                        .overlay {
+                            Circle().strokeBorder(Theme.track, lineWidth: 2)
+                            Circle().inset(by: 1).trim(from: 0, to: progress)
+                                .stroke(Theme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                                .animation(reduceMotion ? nil : .linear(duration: 0.25), value: progress)
+                        }
 
                         VStack(alignment: .leading, spacing: Theme.Space.hair) {
                             Text(track.title)
@@ -106,11 +144,11 @@ struct MusicMiniPlayerBar: View {
                                 if track.isHiRes {
                                     Text("Hi-Res")
                                         .font(Theme.Typo.badge)
-                                        .foregroundStyle(Theme.accent)
+                                        .foregroundStyle(Theme.accentAlt)
                                 } else if track.isLossless {
                                     Text(track.formatBadge)
                                         .font(Theme.Typo.badge)
-                                        .foregroundStyle(Theme.accent)
+                                        .foregroundStyle(Theme.accentAlt)
                                 }
                                 Text(track.displayArtist)
                                     .font(Theme.Typo.caption)
@@ -164,27 +202,13 @@ struct MusicMiniPlayerBar: View {
                     .accessibilityIdentifier("music.miniPlayer.next")
                 }
             }
-            .padding(.leading, Theme.Space.md)
-            .padding(.trailing, Theme.Space.xs)
-            .frame(height: 58)
-            .overlay(alignment: .top) {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Theme.track.opacity(0.6))
-                        Rectangle()
-                            .fill(Theme.accent)
-                            .frame(width: max(0, proxy.size.width * progress))
-                            .animation(reduceMotion ? nil : .linear(duration: 0.25), value: progress)
-                    }
-                }
-                .frame(height: 2)
-                .clipped()
-            }
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-            .floatingSurface(cornerRadius: Theme.Radius.card)
+            .padding(.leading, Theme.Space.sm)
+            .padding(.trailing, Theme.Space.md)
+            .frame(minHeight: 60)
+            .glassCapsule()
             .contextMenu {
                 Button {
-                    player.nowPlayingPresented = true
+                    navigation.openMusicPlayer()
                 } label: {
                     Label("打开正在播放", image: AppIcon.nowPlaying.name)
                 }

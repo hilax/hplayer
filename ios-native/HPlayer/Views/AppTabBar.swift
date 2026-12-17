@@ -44,7 +44,27 @@ enum HomeSection: Hashable, CaseIterable {
 /// TabView 是导航栈的根页面：内容和系统标签栏一起进出，不再分别恢复标签栏。
 /// 网盘仍保留有类型的目录路径，供面包屑和「在网盘中查看」使用。
 final class HomeNavigation: ObservableObject {
-    @Published var path = NavigationPath()
+    @Published var path = NavigationPath() {
+        didSet {
+            if let depth = musicReturnDepth, path.count <= depth { musicReturnDepth = nil }
+        }
+    }
+
+    // 播放器可能从首页、搜索、专辑或多级网盘目录进入。结束播放时只退回到入口。
+    private var musicReturnDepth: Int?
+    var showsMusicPlayer: Bool { musicReturnDepth != nil }
+
+    func openMusicPlayer() {
+        guard !showsMusicPlayer else { return }
+        musicReturnDepth = path.count
+        path.append(MusicRoute.nowPlaying)
+    }
+
+    func closeMusicPlayer() {
+        guard let depth = musicReturnDepth, path.count > depth else { return }
+        path.removeLast(path.count - depth)
+    }
+
     private var cloudHistory: [CloudRoute] = []
 
     var cloudRoutes: [CloudRoute] {
@@ -60,10 +80,10 @@ final class HomeNavigation: ObservableObject {
 
 // MARK: - 首页频道
 
-/// 首页顶部的频道：推荐（混合精选与货架）、动漫（在线番剧）、片库（115 + 本地，四行筛选海报墙）、橘汁（在线影视）、Jable、MissAV。
+/// 首页顶部的频道：推荐（混合精选与货架）、动漫（在线番剧）、音乐、片库（115 + 本地，四行筛选海报墙）、橘汁（在线影视）、Jable、MissAV。
 enum HomeChannel: String, Hashable, CaseIterable, Identifiable {
-    /// 顺序就是频道条从左到右：推荐、动漫、片库、橘汁、Jable、MissAV
-    case recommend, anime, library, juzhi, jable, missav
+    /// 顺序就是频道条从左到右：推荐、动漫、音乐、片库、橘汁、Jable、MissAV
+    case recommend, anime, music, library, juzhi, jable, missav
 
     var id: String { rawValue }
 
@@ -72,6 +92,7 @@ enum HomeChannel: String, Hashable, CaseIterable, Identifiable {
         case .recommend: return "推荐"
         case .library: return "片库"
         case .anime: return "动漫"
+        case .music: return "音乐"
         case .juzhi: return "橘汁"
         case .jable: return "Jable"
         case .missav: return "MissAV"
@@ -92,7 +113,7 @@ struct HomeChannelBar: View {
         // 频道多了一屏放不下：左右滑内容换频道时，频道条跟着把选中的那个滚到看得见的位置
         ScrollViewReader { reader in
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(spacing: viewportWidth >= 320 ? Theme.Space.md : Theme.Space.sm) {
                     ForEach(HomeChannel.allCases) { channel in
                         let selected = channel == selection
                         Button {
@@ -101,7 +122,7 @@ struct HomeChannelBar: View {
                             withAnimation(reduceMotion ? nil : Motion.snappy) { selection = channel }
                         } label: {
                             Text(channel.title)
-                                .font(.scaled(selected ? 19 : 15.5, weight: selected ? .heavy : .medium))
+                                .font(.scaled(selected ? 19 : 15, weight: selected ? .bold : .medium))
                                 .heroForeground(secondary: !selected)
                                 .frame(height: 40)
                                 .overlay(alignment: .bottom) {

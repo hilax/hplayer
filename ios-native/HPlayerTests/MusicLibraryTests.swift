@@ -200,4 +200,53 @@ final class MusicLibraryTests: XCTestCase {
         XCTAssertEqual(fukua?.album, "U87")
         XCTAssertEqual(fukua?.lrcPickCode, "pc-fk-lrc")
     }
+
+    @MainActor
+    func testMusicPlayerReturnsToEntryAfterNestedMenusAndInteractiveBack() {
+        let navigation = HomeNavigation()
+        navigation.path.append(MusicRoute.search)
+        navigation.path.append(MusicRoute.collection(.album("ambient")))
+        navigation.openMusicPlayer()
+        navigation.openMusicPlayer()
+        XCTAssertEqual(navigation.path.count, 3)
+        XCTAssertTrue(navigation.showsMusicPlayer)
+        navigation.path.append(MusicRoute.options)
+        navigation.path.append(MusicRoute.sleepTimer)
+        navigation.path.removeLast()
+        XCTAssertTrue(navigation.showsMusicPlayer)
+        navigation.closeMusicPlayer()
+        XCTAssertFalse(navigation.showsMusicPlayer)
+        XCTAssertEqual(navigation.path.count, 2)
+
+        navigation.openMusicPlayer()
+        navigation.path.removeLast()
+        XCTAssertFalse(navigation.showsMusicPlayer)
+        navigation.closeMusicPlayer()
+        XCTAssertEqual(navigation.path.count, 2)
+    }
+
+    @MainActor
+    func testFavoritesFromCloudAndFilteredQueueScope() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = MusicLibraryStore(directory: directory)
+        store.selectAccount("device:music")
+        let cloud = MusicTrack(pickCode: "from-cloud", fileID: "42", parentID: "0", folderName: "",
+                               fileName: "Morning.flac", title: "Morning", artist: "River", album: "Summer")
+        let other = MusicTrack(pickCode: "second", fileID: "43", parentID: "0", folderName: "",
+                               fileName: "Dawn.mp3", title: "Dawn", artist: "River", album: "Summer")
+        store.upsert([other])
+        store.recordRecentPlay(cloud.id)
+        store.toggleFavorite(track: cloud)
+        XCTAssertEqual(store.favoriteTracks, [cloud])
+        XCTAssertEqual(store.recentTracks, [cloud])
+        XCTAssertEqual(store.filteredTracks(query: " FLAC ", sort: .defaultOrder), [cloud])
+        XCTAssertEqual(store.filteredTracks(query: "River", sort: .title), [other, cloud])
+        XCTAssertTrue(store.filteredTracks(query: "mp3", sort: .defaultOrder, onlyFavorites: true).isEmpty)
+        store.toggleFavorite(track: cloud)
+        XCTAssertTrue(store.favoriteTracks.isEmpty)
+        XCTAssertEqual(store.tracks.count, 2)
+        store.remove(pickCodes: [cloud.id])
+        XCTAssertTrue(store.recentTracks.isEmpty)
+    }
 }

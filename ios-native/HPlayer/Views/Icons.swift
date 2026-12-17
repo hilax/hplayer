@@ -33,6 +33,7 @@ enum AppIcon: String, CaseIterable {
     case play, playCircle, pause, stop, previous, next, skip, seek, seekBack, fullscreen, exitFullscreen
     case lock, unlock, screenshot, subtitle, audio, aspect, aspectFit, aspectFill, aspectStretch
     case speed, playlist, decoder, sleepTimer, nowPlaying
+    case musicNote, record, lyrics, repeatAll, repeatOne, shuffle
     case brightnessLow, brightnessHigh
     case volumeMute, volumeLow, volumeMedium, volumeHigh
     case battery0, battery25, battery50, battery75, battery100, batteryCharging
@@ -148,6 +149,12 @@ enum AppIcon: String, CaseIterable {
         case .decoder: return "解码"
         case .sleepTimer: return "定时关闭"
         case .nowPlaying: return "正在播放"
+        case .musicNote: return "歌曲"
+        case .record: return "专辑"
+        case .lyrics: return "歌词"
+        case .repeatAll: return "列表循环"
+        case .repeatOne: return "单曲循环"
+        case .shuffle: return "随机播放"
         case .brightnessLow: return "亮度低"
         case .brightnessHigh: return "亮度高"
         case .volumeMute: return "静音"

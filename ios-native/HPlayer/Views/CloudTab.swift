@@ -53,7 +53,7 @@ struct CloudTab: View {
         if appState.isAuthenticated {
             DirectoryView(cid: "0", onOpenDir: { path.append(.folder($0)) }, onPlay: { file, files in
                 play(file, files)
-            }, management: true, onOpenPage: { openPage($0) },
+            }, management: true, onOpenPage: { openPage($0) }, onShowMusicPlayer: navigation.openMusicPlayer,
                           onPushRoute: { navigation.path.append($0) },
                           initialFiles: previewFiles(cid: "0"),
                           rootTitle: "网盘", rootHeader: AnyView(rootHeader), onSearch: onSearch,
@@ -132,17 +132,11 @@ struct CloudTab: View {
         .accessibilityIdentifier("library.account")
     }
 
-    /// 离线下载、音乐库、批量清理、回收站：一张卡片里的四格。本机视频在「我的」，下载进度也在那里看
+    /// 离线下载、批量清理、回收站：一张卡片里的三格。本机视频在「我的」，下载进度也在那里看
     private var quickEntries: some View {
         HStack(spacing: 0) {
             QuickEntryButton(icon: .cloudDownload, title: "离线下载", identifier: "cloud.offline") {
                 openPage(.offline)
-            }
-            Rectangle()
-                .fill(Theme.hairline)
-                .frame(width: Theme.Stroke.hairline, height: 22)
-            MusicLibraryQuickEntryButton {
-                openPage(.music)
             }
             Rectangle()
                 .fill(Theme.hairline)
@@ -338,7 +332,7 @@ struct CloudTab: View {
         DirectoryView(cid: crumb.cid, trail: trail(to: crumb), onJump: { jump(to: $0) },
                       onOpenDir: { path.append(.folder($0)) }, onPlay: { file, files in
             play(file, files)
-        }, management: true, onOpenPage: { openPage($0) },
+        }, management: true, onOpenPage: { openPage($0) }, onShowMusicPlayer: navigation.openMusicPlayer,
                       onPushRoute: { navigation.path.append($0) },
                       initialFiles: previewFiles(cid: crumb.cid))
         .navigationTitle(crumb.name)
@@ -366,8 +360,6 @@ struct CloudTab: View {
             OfflineTasksView(onShowFolder: { showFolder($0) })
         case .batchCleanup(let folder):
             CloudBatchCleanupView(initialFolder: folder, onOpenRecycleBin: { openPage(.recycleBin) })
-        case .music:
-            MusicLibraryView()
         case .recycleBin:
             RecycleBinView()
         case .downloads:
@@ -426,7 +418,7 @@ struct CloudTab: View {
     /// 打开二级页面；离线下载、批量清理、回收站要 115 登录，没登录时先去登录
     private func openPage(_ page: ManagementPage) {
         switch page {
-        case .offline, .batchCleanup, .music, .recycleBin:
+        case .offline, .batchCleanup, .recycleBin:
             guard appState.isAuthenticated, appState.directClient() != nil else {
                 path.append(.login)
                 return
@@ -496,31 +488,7 @@ private struct BatchCleanupQuickEntryButton: View {
     }
 }
 
-/// 单独订阅 115 音乐库与扫描状态的快捷入口，避免扫描或播放进度引起网盘文件列表重绘。
-private struct MusicLibraryQuickEntryButton: View {
-    @ObservedObject private var store = MusicLibraryStore.shared
-    @ObservedObject private var scanner = MusicCloudScanner.shared
-    let action: () -> Void
-
-    private var badgeText: String? {
-        if scanner.isRunning {
-            return "扫描 \(scanner.progress.discoveredTracks)"
-        }
-        return store.tracks.isEmpty ? nil : "\(store.tracks.count) 首"
-    }
-
-    var body: some View {
-        QuickEntryButton(
-            icon: .audio,
-            title: "音乐库",
-            badge: badgeText,
-            identifier: "cloud.music",
-            action: action
-        )
-    }
-}
-
-/// 网盘根页的快捷入口：单色线框图标在上、标题在下，支持 4 格并排在窄屏上也清晰不截断
+/// 网盘根页的快捷入口：单色线框图标在上、标题在下，支持 3 格并排在窄屏上也清晰不截断
 private struct QuickEntryButton: View {
     let icon: AppIcon
     let title: String

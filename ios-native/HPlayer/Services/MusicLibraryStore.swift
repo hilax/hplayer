@@ -31,7 +31,9 @@ enum MusicSortOrder: String, CaseIterable, Identifiable {
 /// 115 无损音乐库持久化存储：按 115 账号编号隔离，采用 Application Support 下的独立 JSON 落盘。
 @MainActor
 final class MusicLibraryStore: ObservableObject {
-    static let shared = MusicLibraryStore()
+    static let shared = MusicLibraryStore(directory: InterfacePreview.active
+        ? FileManager.default.temporaryDirectory.appendingPathComponent("InterfaceCatalogMusic", isDirectory: true)
+        : nil)
 
     private struct Snapshot: Codable {
         var tracks: [MusicTrack]
@@ -266,6 +268,12 @@ final class MusicLibraryStore: ObservableObject {
             scheduleSave()
         }
         return addedCount
+    }
+
+    /// 从网盘直接播放的歌曲可能尚未入库，收藏时一并保存曲目，否则「喜欢」里找不到。
+    func toggleFavorite(track: MusicTrack) {
+        if !contains(pickCode: track.id) { upsert([track]) }
+        toggleFavorite(track.id)
     }
 
     func toggleFavorite(_ pickCode: String) {

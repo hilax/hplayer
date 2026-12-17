@@ -1,4 +1,7 @@
 import Foundation
+#if DEBUG
+import AVFoundation
+#endif
 
 /// A launch-only switch for simulator screenshots. Fixture data is compiled only in Debug.
 enum InterfacePreview {
@@ -20,6 +23,22 @@ enum InterfacePreview {
     }
 
     #if DEBUG
+    static let musicURL: URL? = {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("music-preview.wav")
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100) else { return nil }
+        buffer.frameLength = buffer.frameCapacity
+        buffer.floatChannelData?[0].update(repeating: 0, count: Int(buffer.frameLength))
+        do {
+            let file = try AVAudioFile(forWriting: url, settings: [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false
+            ])
+            for _ in 0..<120 { try file.write(from: buffer) }
+            return url
+        } catch { return nil }
+    }()
+
     /// 模拟在导航动画中途返回的大目录，不连接真实账号。
     static func fastListing(_ cid: String) async throws -> [P115File] {
         try await Task.sleep(nanoseconds: 140_000_000)
@@ -34,10 +53,13 @@ enum InterfacePreview {
         guard active else { return nil }
         // 固定在等待 115 返回目录的状态，UI 测试无需依赖网络延迟。
         if simulatesFastListing(cid) || ProcessInfo.processInfo.environment["HPLAYER_UI_TEST_LOADING_FOLDER"] == cid { return nil }
-        func file(_ id: String, _ name: String, folder: Bool = true) -> P115File {
+        func file(_ id: String, _ name: String, folder: Bool = true, kind: String = "video") -> P115File {
             P115File(id: id, parentId: cid, name: name, isDir: folder,
-                     kind: folder ? "folder" : "video", size: folder ? 0 : 1_000_000,
+                     kind: folder ? "folder" : kind, size: folder ? 0 : 1_000_000,
                      pickCode: folder ? "" : "preview-" + id, sha1: "", updatedAt: "", thumbUrl: "")
+        }
+        if screen == "music-empty", cid == "0" {
+            return [file("audio", "River - Morning.wav", folder: false, kind: "audio")]
         }
         switch cid {
         case "0": return [file("100", "电影"), file("200", "剧集")]

@@ -28,6 +28,8 @@ final class MusicCloudScanner: ObservableObject {
     @Published private(set) var currentFolderName = ""
     @Published private(set) var scopeName = ""
     @Published private(set) var lastError = ""
+    @Published private(set) var matchingArtworks = false
+    private var artworkMatchTask: Task<Void, Never>?
 
     private let minimumRequestInterval: TimeInterval
     private let maximumAttempts: Int
@@ -58,11 +60,43 @@ final class MusicCloudScanner: ObservableObject {
 
     func reset() {
         cancel()
+        artworkMatchTask?.cancel()
+        artworkMatchTask = nil
+        matchingArtworks = false
         phase = .idle
         progress = Progress()
         currentFolderName = ""
         scopeName = ""
         lastError = ""
+    }
+
+    /// 文件夹扫描结束后即使选择页已退出，也能继续补全专辑封面。
+    func matchMissingArtworks(in store: MusicLibraryStore,
+                              completion: ((Int) -> Void)? = nil) {
+        guard !matchingArtworks, let account = store.accountID else { return }
+        let candidates = store.albums.lazy.filter { $0.artworkURL == nil }.compactMap { $0.tracks.first }
+        let batch = Array(candidates.prefix(40))
+        guard !batch.isEmpty else { completion?(0); return }
+        matchingArtworks = true
+        artworkMatchTask = Task { [weak self] in
+            var matched = 0
+            for track in batch {
+                guard !Task.isCancelled, store.accountID == account else { break }
+                guard let item = store.track(for: track.id), item.artworkURL?.isEmpty != false else { continue }
+                let url = await MusicMetadataService.shared.fetchArtworkURL(for: track)
+                guard !Task.isCancelled, store.accountID == account else { break }
+                if let url, let current = store.track(for: track.id),
+                   current.albumGroupID == track.albumGroupID, current.artworkURL?.isEmpty != false {
+                    store.applyArtwork(url, toTrackPickCode: track.id)
+                    matched += 1
+                }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            self?.matchingArtworks = false
+            self?.artworkMatchTask = nil
+            if store.accountID == account { completion?(matched) }
+        }
     }
 
     /// 开始扫描指定 115 文件夹列表（传空数组或包含 `"0"` 时扫描整个网盘）。
@@ -161,6 +195,8 @@ final class MusicCloudScanner: ObservableObject {
                 let page: Direct115FilePage
                 do {
                     page = try await fetchWithRetry(cid: folder.id, offset: offset, token: token, fetchPage: fetchPage)
+                    // 切换账号或取消扫描后，迟到的网络响应不能再写入当前曲库。
+                    guard generation == token, !Task.isCancelled else { return }
                     lastRequestAt = Date()
                 } catch is CancellationError {
                     return

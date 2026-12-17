@@ -245,11 +245,6 @@ struct SettingsView: View {
             }
             .buttonStyle(.pressable(scale: 0.985))
             .accessibilityIdentifier("mine.local")
-            NavigationLink(value: MineRoute.page(.music)) {
-                MineMusicLibraryRow()
-            }
-            .buttonStyle(.pressable(scale: 0.985))
-            .accessibilityIdentifier("mine.music")
         }
     }
 
@@ -929,23 +924,6 @@ private struct AppearancePreview: View {
                 .padding(.horizontal, unit)
             }
         }
-    }
-}
-
-/// 「我的」页独立观察 115 音乐库曲目数与播放态，避免整页随播放进度重绘。
-private struct MineMusicLibraryRow: View {
-    @ObservedObject private var store = MusicLibraryStore.shared
-    @ObservedObject private var player = MusicPlaybackEngine.shared
-
-    var body: some View {
-        let playing = player.isPlaying
-        let value = playing ? "正在播放" : (store.tracks.isEmpty ? "" : "\(store.tracks.count) 首")
-        LibraryActionRow(
-            symbol: AppIcon.audio.name,
-            title: "115 无损音乐",
-            value: value,
-            valueHighlighted: playing
-        )
     }
 }
 

@@ -1,0 +1,125 @@
+import XCTest
+
+final class MusicChannelUITests: XCTestCase {
+    private func launch(_ screen: String = "music", light: Bool = false) -> XCUIApplication {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launchEnvironment["HPLAYER_DESIGN_SCREEN"] = screen
+        app.launchEnvironment["HPLAYER_DESIGN_STYLE"] = light ? "light" : "dark"
+        app.launch()
+        XCTAssertTrue(app.buttons["home.channel.music"].waitForExistence(timeout: 25))
+        return app
+    }
+
+    private func waitForButton(_ identifier: String, in app: XCUIApplication,
+                               file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let button = app.buttons[identifier].firstMatch
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            button.exists && button.isHittable
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, identifier, file: file, line: line)
+        return button
+    }
+
+    private func capture(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.lifetime = .keepAlways
+        shot.name = name
+        add(shot)
+    }
+
+    func testMusicChannelSearchAndCategories() {
+        let app = launch(light: true)
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["home.channel.music"].isSelected)
+        let search = waitForButton("music.search", in: app)
+        capture("Music Library")
+        search.tap()
+        let query = app.textFields["music.searchField"]
+        XCTAssertTrue(query.waitForExistence(timeout: 10))
+        query.tap()
+        query.typeText("First Step")
+        _ = waitForButton("music.track.interstellar-0", in: app)
+        XCTAssertFalse(app.buttons["music.track.interstellar-1"].exists)
+        XCTAssertFalse(app.textFields["search.query"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        waitForButton("music.segment.favorites", in: app).tap()
+        _ = waitForButton("music.track.dune-1", in: app)
+        XCTAssertFalse(app.buttons["music.track.interstellar-0"].exists)
+        waitForButton("music.segment.albums", in: app).tap()
+        let album = waitForButton("music.album.dir:interstellar|星际穿越", in: app)
+        capture("Music Albums")
+        album.tap()
+        _ = waitForButton("music.track.interstellar-0", in: app)
+        XCTAssertFalse(app.buttons["music.track.dune-1"].exists)
+    }
+
+    func testPlayerAndMenusPushAndReturnToChannel() {
+        let app = launch()
+        defer { app.terminate() }
+        waitForButton("music.playAll", in: app).tap()
+        let pause = waitForButton("music.player.playPause", in: app)
+        XCTAssertTrue(app.navigationBars["正在播放"].exists)
+        XCTAssertFalse(app.sheets.firstMatch.exists)
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in pause.label == "暂停" }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 12), .completed)
+        capture("Music Player")
+        pause.tap()
+        waitForButton("music.player.favorite", in: app).tap()
+        waitForButton("music.player.lyricsToggle", in: app).tap()
+        let lyric = waitForButton("music.lyric.1", in: app)
+        lyric.tap()
+        XCTAssertTrue(lyric.exists)
+        let progress = app.descendants(matching: .any)["music.player.progress"].firstMatch
+        XCTAssertTrue((progress.value as? String)?.contains("0:30") == true)
+        waitForButton("music.player.lyricsToggle", in: app).tap()
+        waitForButton("music.player.sleep", in: app).tap()
+        XCTAssertTrue(app.navigationBars["定时关闭"].waitForExistence(timeout: 6))
+        XCTAssertFalse(app.sheets.firstMatch.exists)
+        waitForButton("music.sleep.min-15", in: app).tap()
+        waitForButton("music.player.queue", in: app).tap()
+        XCTAssertFalse(app.sheets.firstMatch.exists)
+        let next = waitForButton("music.queue.track.interstellar-1", in: app)
+        capture("Music Queue")
+        next.tap()
+        waitForButton("music.player.more", in: app).tap()
+        _ = waitForButton("music.options.stop", in: app)
+        XCTAssertTrue(app.navigationBars["歌曲选项"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        _ = waitForButton("music.player.playPause", in: app)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let open = waitForButton("music.miniPlayer.open", in: app)
+        XCTAssertTrue(app.buttons["home.channel.music"].isSelected)
+        capture("Music Mini Player")
+        open.tap()
+        waitForButton("music.player.queue", in: app).tap()
+        waitForButton("music.queue.clear", in: app).tap()
+        app.alerts.buttons["清空"].tap()
+        _ = waitForButton("music.playAll", in: app)
+        XCTAssertFalse(app.buttons["music.miniPlayer.open"].exists)
+    }
+
+    func testMusicLivesOnHomeWithoutDuplicateEntrances() {
+        let app = launch("music-empty")
+        defer { app.terminate() }
+        waitForButton("home.channel.music", in: app).tap()
+        _ = waitForButton("music.empty.pickFolders", in: app)
+        _ = waitForButton("music.empty.scanAll", in: app)
+        app.tabBars.buttons["网盘"].tap()
+        _ = waitForButton("cloud.offline", in: app)
+        XCTAssertFalse(app.buttons["cloud.music"].exists)
+        app.tabBars.buttons["我的"].tap()
+        _ = waitForButton("mine.local", in: app)
+        XCTAssertFalse(app.buttons["mine.music"].exists)
+        XCTAssertFalse(app.staticTexts["115 无损音乐"].exists)
+        app.tabBars.buttons["网盘"].tap()
+        waitForButton("library.file.audio", in: app).tap()
+        waitForButton("music.player.favorite", in: app).tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        _ = waitForButton("library.file.audio", in: app)
+        app.tabBars.buttons["首页"].tap()
+        waitForButton("music.segment.favorites", in: app).tap()
+        _ = waitForButton("music.track.preview-audio", in: app)
+    }
+}

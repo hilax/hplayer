@@ -41,6 +41,8 @@ struct InterfaceCatalogHost: View {
             tabs(.home)
         case "library", "library-empty": tabs(.cloud)
         case "catalog": tabs(.home, channel: .library)
+        case "music", "music-login": tabs(.home, channel: .music)
+        case "music-empty": tabs(.home)
         case "magnet-tab": tabs(.magnet)
         case "settings": tabs(.mine)
         case "search", "search-results", "search-empty": tabs(.search)
@@ -230,7 +232,7 @@ private final class InterfaceCatalogData: ObservableObject {
         downloads = DownloadManager(storeURL: downloadsRoot.appendingPathComponent("downloads.json"),
                                     partsDirectory: downloadsRoot.appendingPathComponent("parts", isDirectory: true),
                                     looseDirectory: downloadsRoot.appendingPathComponent("loose", isDirectory: true))
-        account = AppState(cookieLoader: { InterfacePreview.screen == "library-empty" ? nil : "UID=999_fixture; CID=fixture; SEID=fixture; KID=fixture" })
+        account = AppState(cookieLoader: { (InterfacePreview.screen == "library-empty" || InterfacePreview.screen == "music-login") ? nil : "UID=999_fixture; CID=fixture; SEID=fixture; KID=fixture" })
         library = MediaLibraryStore(defaults: defaults)
         metadata = MediaMetadataStore(defaults: defaults, lookup: { _ in nil })
         recents = RecentStore(defaults: defaults)
@@ -356,7 +358,32 @@ private final class InterfaceCatalogData: ObservableObject {
         MagnetCatalog(cloudVideos: (1...9).map { Direct115CloudVideo(file: file("episode-\($0)", "Severance.S01E\(String(format: "%02d", $0)).mkv", size: 1_420_000_000), folder: "") }, name: "人生切割术 · 第 1 季", totalSize: 12_800_000_000)
     }
 
+    private func prepareMusic() {
+        let store = MusicLibraryStore.shared
+        store.selectAccount(account.libraryAccountID)
+        store.clearLibrary()
+        guard InterfacePreview.screen == "music" else { return }
+        let albums = [
+            ("星际穿越", "Hans Zimmer", "interstellar", ["First Step", "Cornfield Chase", "Stay"]),
+            ("降临", "Jóhann Jóhannsson", "arrival", ["Heptapod B", "One of Twelve", "Arrival"]),
+            ("沙丘", "Hans Zimmer", "dune", ["Dream of Arrakis", "Leaving Caladan", "The Fall"]),
+            ("银翼杀手 2049", "Benjamin Wallfisch", "blade", ["Mesa", "Memory", "Sea Wall"])
+        ]
+        for (album, artist, key, songs) in albums {
+            let tracks = songs.enumerated().map { index, title in
+                MusicTrack(pickCode: "\(key)-\(index)", fileID: "\(index)", parentID: key,
+                           folderName: album, fileName: "\(title).wav", size: 10_584_044,
+                           title: title, artist: artist, album: album, trackNumber: index + 1, duration: 120,
+                           artworkURL: base + key + "-background.jpg")
+            }
+            store.upsert(tracks)
+            store.recordRecentPlay(tracks[1].id)
+        }
+        store.toggleFavorite("dune-1")
+    }
+
     func prepare(empty: Bool) async {
+        if InterfacePreview.screen?.hasPrefix("music") == true { prepareMusic() }
         UserDefaults.standard.set("system", forKey: AppearanceMode.storageKey)
         UserDefaults.standard.set(InterfacePreview.screen == "manage" || InterfacePreview.screen == "metadata", forKey: AdultMetadataSettings.enabledKey)
         for file in local.files { local.delete(file) }

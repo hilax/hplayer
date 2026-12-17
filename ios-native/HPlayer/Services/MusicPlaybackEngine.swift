@@ -34,7 +34,6 @@ final class MusicPlaybackEngine: ObservableObject {
     }
     @Published private(set) var sleepTimer: MusicSleepTimerOption = .off
     @Published private(set) var sleepRemainingSeconds: Int?
-    @Published var nowPlayingPresented = false
 
     private weak var appState: AppState?
     private let libraryStore: MusicLibraryStore
@@ -64,8 +63,8 @@ final class MusicPlaybackEngine: ObservableObject {
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var nowPlayingArtworkURL: String?
 
-    init(libraryStore: MusicLibraryStore = .shared) {
-        self.libraryStore = libraryStore
+    init(libraryStore: MusicLibraryStore? = nil) {
+        self.libraryStore = libraryStore ?? .shared
         let savedMode = UserDefaults.standard.string(forKey: Self.repeatModeKey)
             .flatMap(MusicRepeatMode.init(rawValue:)) ?? .sequence
         self.repeatMode = savedMode
@@ -106,7 +105,7 @@ final class MusicPlaybackEngine: ObservableObject {
             queue = tracks
             currentIndex = randomIndex
         } else {
-            if repeatMode == .shuffle { repeatMode = .sequence }
+            if repeatMode != .sequence { repeatMode = .sequence }
             queue = tracks
             currentIndex = 0
         }
@@ -232,7 +231,6 @@ final class MusicPlaybackEngine: ObservableObject {
         errorMessage = ""
         nowPlayingArtwork = nil
         nowPlayingArtworkURL = nil
-        nowPlayingPresented = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -386,6 +384,26 @@ final class MusicPlaybackEngine: ObservableObject {
         installRemoteCommandsIfNeeded()
         activateAudioSession()
         updateNowPlayingInfo()
+        #if DEBUG
+        if InterfacePreview.active {
+            // 用本地静音 WAV 验证真实解码、拖动和切歌，界面测试不向 115 发送模拟账号。
+            lyrics = MusicLRCParser.parse("""
+                [00:00.00]沿着银河缓慢航行
+                [00:30.00]星光落进海面
+                [01:00.00]远处传来回声
+                """)
+            if let url = InterfacePreview.musicURL, let mpv = ensureEngine() {
+                mpv.setAsync("pause", false)
+                isPausedInEngine = false
+                mpv.postCommand(["loadfile", url.path, "replace"])
+            } else {
+                isLoading = false
+                isBuffering = false
+                errorMessage = "无法打开测试音频"
+            }
+            return
+        }
+        #endif
         loadLyricsAndArtwork(for: track, generation: gen, force: false)
 
         loadTask = Task { [weak self] in
@@ -464,6 +482,7 @@ final class MusicPlaybackEngine: ObservableObject {
             if nextTrack.artworkURL == nil,
                let artwork = await MusicMetadataService.shared.fetchArtworkURL(for: nextTrack) {
                 await MainActor.run {
+                    guard self.playbackGeneration == generation, !Task.isCancelled else { return }
                     self.libraryStore.applyArtwork(artwork, toTrackPickCode: nextTrack.pickCode)
                 }
             }

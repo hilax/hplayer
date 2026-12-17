@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 不触发 SwiftUI 订阅的共享 Store 引用：供首页、片库等页面在用户点击删除、匹配、导入时调用，
-/// 避免扫描或匹配高频更新底层 Store 时，把整个首页和 5 个频道反复整页重绘。
+/// 避免扫描或匹配高频更新底层 Store 时，把整个首页和各频道反复整页重绘。
 struct LibraryStoreRefs {
     let mediaLibrary: MediaLibraryStore
     let localStore: LocalMediaStore
@@ -86,7 +86,7 @@ struct HomeView: View {
     private let searchInitiallyVisible: Bool
     /// 首页分类入口带过来的筛选；片库读取后会清空。
     @State private var catalogPreset: CatalogPreset?
-    /// 首页当前频道：推荐 / 动漫 / 片库 / 橘汁 / Jable / MissAV。
+    /// 首页当前频道：推荐 / 动漫 / 音乐 / 片库 / 橘汁 / Jable / MissAV。
     @State private var channel: HomeChannel = .recommend
 
     /// init 会在上层页面每次刷新时被重新调用，这里不做任何读盘或联网，
@@ -248,7 +248,7 @@ struct HomeView: View {
     private func page(for section: HomeSection) -> some View {
         switch section {
         case .home:
-            // 推荐 / 动漫 / 片库 / 橘汁 / Jable / MissAV：左右滑动切换，频道条和搜索框是固定头部（见 HomeChannelsView）
+            // 推荐 / 动漫 / 音乐 / 片库 / 橘汁 / Jable / MissAV：左右滑动切换，频道条和搜索框是固定头部（见 HomeChannelsView）
             HomeChannelsView(channel: $channel, catalogPreset: $catalogPreset,
                              onSearch: { openSearch() }, onBrowseLibrary: { selection = .cloud })
         case .magnet:
@@ -275,7 +275,7 @@ private struct HomeNavigationShell<Content: View>: View {
 
     /// 只有网盘根页和文件夹共享右上角菜单，账号、离线、文件详情等页面使用自己的导航栏。
     private var activeDirectory: Crumb? {
-        guard cloudSelected else { return nil }
+        guard cloudSelected, !navigation.showsMusicPlayer else { return nil }
         if navigation.path.isEmpty { return Crumb(cid: "0", name: "网盘") }
         let routes = navigation.cloudRoutes
         guard routes.count == navigation.path.count, case .folder(let folder) = routes.last else { return nil }
@@ -363,14 +363,7 @@ private struct HomeNavigationShell<Content: View>: View {
                     route.destinationView
                 }
                 .navigationDestination(for: MusicRoute.self) { route in
-                    switch route {
-                    case .folderPicker:
-                        MusicFolderPickerView()
-                    case .album(let albumID):
-                        MusicAlbumDetailView(albumID: albumID)
-                    case .artist(let artistID):
-                        MusicArtistDetailView(artistID: artistID)
-                    }
+                    route.destination
                 }
                 .navigationDestination(for: MineRoute.self) { route in
                     switch route {
@@ -386,8 +379,6 @@ private struct HomeNavigationShell<Content: View>: View {
                         OfflineTasksView()
                     case .page(.batchCleanup(let folder)):
                         CloudBatchCleanupView(initialFolder: folder)
-                    case .page(.music):
-                        MusicLibraryView()
                     case .page(.downloads):
                         DownloadsView()
                     case .page(.recycleBin):
@@ -453,7 +444,7 @@ private struct HomeSearchShell: View {
 }
 
 /// 零尺寸后台协调视图：集中订阅扫描、入库、封面匹配、播放记录与场景切换，驱动快照重建和元数据同步。
-/// 因为它的 body 只是 Color.clear，高频状态变化只会局部触发这里，绝不连带重绘 TabView 和首页 5 个频道。
+/// 因为它的 body 只是 Color.clear，高频状态变化只会局部触发这里，绝不连带重绘 TabView 和首页各频道。
 private struct HomeLibraryCoordinator: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(SukebeiSettings.enabledKey) private var sukebeiEnabled = false
@@ -491,7 +482,11 @@ private struct HomeLibraryCoordinator: View {
             }
             .task(id: appState.sessionID) {
                 batchCleanup.syncSession()
-                MusicLibraryStore.shared.selectAccount(appState.libraryAccountID)
+                if MusicLibraryStore.shared.accountID != appState.libraryAccountID {
+                    MusicCloudScanner.shared.reset()
+                    if MusicPlaybackEngine.shared.currentTrack != nil { MusicPlaybackEngine.shared.stop() }
+                    MusicLibraryStore.shared.selectAccount(appState.libraryAccountID)
+                }
                 MusicPlaybackEngine.shared.bind(appState: appState)
                 await refreshAccountInfo()
             }
@@ -652,18 +647,17 @@ private struct CatalogEntriesKey: Equatable {
     let recents: [String]
 }
 
-/// 独立的音乐迷你播放条与全屏播放页宿主：仅在局部订阅 `MusicPlaybackEngine`，
+/// 独立的音乐迷你播放条：仅在局部订阅 `MusicPlaybackEngine`，
 /// 避免音频进度每 0.25s 更新时连带触发整个 `HomeView` 和 4 个主标签重绘。
 private struct MusicPlayerOverlayHost: View {
     @ObservedObject var navigation: HomeNavigation
     let hidden: Bool
     @ObservedObject private var player = MusicPlaybackEngine.shared
-    @ObservedObject private var store = MusicLibraryStore.shared
 
     var body: some View {
         VStack {
             Spacer(minLength: 0)
-            if !hidden, player.currentTrack != nil {
+            if !hidden, !navigation.showsMusicPlayer, player.currentTrack != nil {
                 MusicMiniPlayerBar(player: player)
                     .padding(.horizontal, Theme.contentInset)
                     .padding(.bottom, navigation.path.isEmpty ? 64 : 12)
@@ -671,8 +665,8 @@ private struct MusicPlayerOverlayHost: View {
             }
         }
         .animation(Motion.snappy, value: player.currentTrack?.pickCode)
-        .sheet(isPresented: $player.nowPlayingPresented) {
-            MusicNowPlayingView(player: player, libraryStore: store)
+        .onChange(of: player.currentTrack?.pickCode) { code in
+            if code == nil { navigation.closeMusicPlayer() }
         }
     }
 }

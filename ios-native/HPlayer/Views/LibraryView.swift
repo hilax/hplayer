@@ -106,7 +106,6 @@ struct DirectoryPushRoute: Identifiable, Hashable {
 enum ManagementPage: Hashable {
     case offline
     case batchCleanup(Crumb? = nil)
-    case music
     case recycleBin
     case downloads
     /// 本机视频（「我的」页入口，含正在下载）
@@ -217,6 +216,7 @@ struct DirectoryView: View {
     var management = false
     /// 菜单里的离线下载、回收站、下载管理由上一层的导航栈打开
     var onOpenPage: ((ManagementPage) -> Void)? = nil
+    var onShowMusicPlayer: (() -> Void)?
     /// 文件信息 / 移动复制由外层公共导航栈推入（避免 TabView 根页内 `navigationDestination(isPresented:)` 失效）
     var onPushRoute: ((DirectoryPushRoute) -> Void)? = nil
     /// 网盘标签根页：不显示导航栏，列表顶上是页面标题、rootHeader（账号条、快捷入口）和「全部文件」，
@@ -279,13 +279,14 @@ struct DirectoryView: View {
     init(cid: String, trail: [Crumb] = [], onJump: ((Int) -> Void)? = nil,
          onOpenDir: @escaping (Crumb) -> Void, onPlay: @escaping (P115File, [P115File]) -> Void,
          onImported: (() -> Void)? = nil, management: Bool = false,
-         onOpenPage: ((ManagementPage) -> Void)? = nil,
+         onOpenPage: ((ManagementPage) -> Void)? = nil, onShowMusicPlayer: (() -> Void)? = nil,
          onPushRoute: ((DirectoryPushRoute) -> Void)? = nil,
          initialFiles: [P115File]? = nil, initialSelection: Set<String>? = nil,
          initialSheet: DirectorySheet? = nil, initialInfo: Direct115FileInfo? = nil,
          rootTitle: String? = nil, rootHeader: AnyView? = nil, onSearch: (() -> Void)? = nil,
          showsRootMenu: Bool = true) {
         self.showsRootMenu = showsRootMenu
+        self.onShowMusicPlayer = onShowMusicPlayer
         self.rootTitle = rootTitle; self.rootHeader = rootHeader; self.onSearch = onSearch
         self.cid = cid; self.trail = trail; self.onJump = onJump
         self.onOpenDir = onOpenDir; self.onPlay = onPlay; self.onImported = onImported
@@ -826,7 +827,7 @@ struct DirectoryView: View {
         guard let target = directoryTracks.first(where: { $0.pickCode == file.pickCode }) else { return }
         MusicLibraryStore.shared.selectAccount(appState.libraryAccountID)
         MusicPlaybackEngine.shared.play(track: target, in: directoryTracks, appState: appState)
-        MusicPlaybackEngine.shared.nowPlayingPresented = true
+        onShowMusicPlayer?()
     }
 
     private func addToMusicLibrary(_ audioFiles: [P115File]) {
@@ -945,11 +946,6 @@ struct DirectoryView: View {
                     onOpenPage?(.batchCleanup(currentFolder))
                 } label: {
                     Label("批量清理", image: AppIcon.sparkles.name)
-                }
-                Button {
-                    onOpenPage?(.music)
-                } label: {
-                    Label("115 音乐库", image: AppIcon.audio.name)
                 }
                 Button {
                     onOpenPage?(.recycleBin)

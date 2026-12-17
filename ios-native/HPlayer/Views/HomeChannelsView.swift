@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// 首页标签：推荐 / 动漫 / 片库 / 橘汁 / Jable / MissAV 频道左右滑动切换（PagedHeaderContainer）。
+/// 首页标签：推荐 / 动漫 / 音乐 / 片库 / 橘汁 / Jable / MissAV 频道左右滑动切换（PagedHeaderContainer）。
 /// 第一行频道栏始终固定在顶端；往上滑时第二行大搜索栏向上收起，右上角渐显紧凑搜索键。
 /// 详情页走 HomeView 的公共导航栈，盖住频道区和底部胶囊栏。
 struct HomeChannelsView: View {
+    @EnvironmentObject private var navigation: HomeNavigation
     @Binding var channel: HomeChannel
     @Binding var catalogPreset: CatalogPreset?
     var onSearch: () -> Void
@@ -33,7 +34,7 @@ struct HomeChannelsView: View {
                         .padding(.trailing, Theme.contentInset + compactProgress * 34)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if compactProgress > 0.02 {
-                        Button(action: onSearch) {
+                        Button(action: searchCurrentChannel) {
                             Image(appIconNamed: AppIcon.search.name)
                                 .font(.scaled(19, weight: Theme.iconWeight))
                                 .heroForeground()
@@ -53,7 +54,7 @@ struct HomeChannelsView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("home.heroBar")
             } secondRow: {
-                ChannelSearchField(placeholder: searchPlaceholder, identifier: searchIdentifier, onSearch: onSearch,
+                ChannelSearchField(placeholder: searchPlaceholder, identifier: searchIdentifier, onSearch: searchCurrentChannel,
                                    onFilter: filterAction, filterIdentifier: channel == .library ? "catalog.filter" : "home.filter")
                     .padding(.horizontal, Theme.contentInset)
             } content: { page in
@@ -65,6 +66,8 @@ struct HomeChannelsView: View {
                     }, channel: $channel)
                 case .anime:
                     AnimeCatalogView()
+                case .music:
+                    MusicLibraryView()
                 case .library:
                     CatalogTab(onSearch: onSearch, preset: $catalogPreset, filterRequest: filterRequest)
                 case .juzhi:
@@ -83,10 +86,19 @@ struct HomeChannelsView: View {
 
     // MARK: 头部随频道变化的部分
 
+    private func searchCurrentChannel() {
+        if channel == .music {
+            navigation.path.append(MusicRoute.search)
+        } else {
+            onSearch()
+        }
+    }
+
     private var searchPlaceholder: String {
         switch channel {
         case .recommend: return "搜索片库、动漫、影视、网盘"
         case .anime: return "搜索动漫"
+        case .music: return "搜索歌曲、歌手、专辑或格式"
         case .library: return "搜索片库"
         case .juzhi: return "搜索影视剧、电影、综艺"
         case .jable: return "搜索片库、动漫、网盘"
@@ -99,6 +111,7 @@ struct HomeChannelsView: View {
         switch channel {
         case .recommend: return "home.search"
         case .anime: return "anime.search"
+        case .music: return "music.search"
         case .library: return "catalog.search"
         case .juzhi: return "juzhi.search"
         case .jable: return "jable.search"
@@ -111,7 +124,7 @@ struct HomeChannelsView: View {
         switch channel {
         case .recommend: return { withAnimation(Motion.smooth) { channel = .library } }
         case .library: return { filterRequest += 1 }
-        case .anime, .juzhi, .jable, .missav: return nil
+        case .anime, .music, .juzhi, .jable, .missav: return nil
         }
     }
 }
