@@ -13,6 +13,46 @@ struct P115File: Identifiable, Codable, Hashable {
     let thumbUrl: String
 
     var isVideo: Bool { kind == "video" }
+
+    /// 常见无损与有损音频扩展名（115 无损音乐库全格式支持，mpv/FFmpeg 原生解码）。
+    static let losslessAudioExtensions: Set<String> = [
+        "flac", "ape", "wav", "alac", "aiff", "aif", "dsf", "dff", "wv", "tta", "tak"
+    ]
+
+    static let lossyAudioExtensions: Set<String> = [
+        "mp3", "m4a", "aac", "ogg", "opus", "wma", "mka", "ac3", "dts"
+    ]
+
+    static let audioExtensions: Set<String> = losslessAudioExtensions.union(lossyAudioExtensions)
+
+    var isAudio: Bool {
+        guard !isDir, !isVideo else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        if Self.audioExtensions.contains(ext) { return true }
+        return kind.lowercased() == "audio"
+    }
+
+    var isLosslessAudio: Bool {
+        guard isAudio else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return Self.losslessAudioExtensions.contains(ext)
+    }
+
+    var isLyricsFile: Bool {
+        guard !isDir else { return false }
+        return (name as NSString).pathExtension.lowercased() == "lrc"
+    }
+
+    /// 规范化音频格式徽标（如 FLAC、APE、DSD、WAV、ALAC、MP3）。
+    var audioFormatBadge: String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "dsf", "dff": return "DSD"
+        case "aif", "aiff": return "AIFF"
+        case "": return isAudio ? "AUDIO" : ""
+        default: return ext.uppercased()
+        }
+    }
 }
 
 extension P115File {

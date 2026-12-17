@@ -613,6 +613,7 @@ final class PlaybackController: ObservableObject {
         deferAutoPlay: Bool = false
     ) {
         guard !closingPlayback else { return }
+        NotificationCenter.default.post(name: .hplayerVideoPlaybackWillStart, object: nil)
         session += 1
         currentTorrentStream = isTorrentStream
         awaitingReveal = deferAutoPlay

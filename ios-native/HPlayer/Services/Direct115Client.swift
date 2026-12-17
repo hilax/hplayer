@@ -500,7 +500,9 @@ struct Direct115Client: @unchecked Sendable {
         let name = string(raw["n"])
         let ext = (name as NSString).pathExtension.lowercased()
         let video = integer(raw["isv"]) == 1 || string(raw["ico"]) == "video" || ["mp4", "mkv", "mov", "m4v", "avi", "ts", "webm", "wmv", "flv", "m2ts", "mpg", "mpeg"].contains(ext)
-        return P115File(id: isDir ? string(raw["cid"]) : fid, parentId: string(raw["pid"]).isEmpty ? parent : string(raw["pid"]), name: name, isDir: isDir, kind: isDir ? "folder" : (video ? "video" : string(raw["ico"])), size: integer(raw["s"]), pickCode: string(raw["pc"]), sha1: string(raw["sha"]), updatedAt: string(raw["t"]), thumbUrl: string(raw["u"]))
+        let audio = !isDir && !video && (string(raw["ico"]).lowercased() == "audio" || P115File.audioExtensions.contains(ext))
+        let kind = isDir ? "folder" : (video ? "video" : (audio ? "audio" : string(raw["ico"])))
+        return P115File(id: isDir ? string(raw["cid"]) : fid, parentId: string(raw["pid"]).isEmpty ? parent : string(raw["pid"]), name: name, isDir: isDir, kind: kind, size: integer(raw["s"]), pickCode: string(raw["pc"]), sha1: string(raw["sha"]), updatedAt: string(raw["t"]), thumbUrl: string(raw["u"]))
     }
 
     private static func string(_ value: Any?) -> String {

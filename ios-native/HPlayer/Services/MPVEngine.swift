@@ -63,6 +63,28 @@ final class MPVEngine {
         }, context)
     }
 
+    /// 纯音频模式构造器：不绑定 Metal 图层也不初始化 GPU 渲染器，适合无损音乐后台持续播放。
+    init?(audioOptions: [(String, String)]) {
+        queue.setSpecific(key: queueIdentity, value: true)
+        guard let mpv = mpv_create() else { return nil }
+        handle = mpv
+        mpv_request_log_messages(mpv, "warn")
+        for (name, value) in audioOptions {
+            mpv_set_option_string(mpv, name, value)
+        }
+        guard mpv_initialize(mpv) >= 0 else {
+            mpv_terminate_destroy(mpv)
+            handle = nil
+            return nil
+        }
+        let context = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        mpv_set_wakeup_callback(mpv, { context in
+            guard let context else { return }
+            let engine = Unmanaged<MPVEngine>.fromOpaque(context).takeUnretainedValue()
+            engine.drainEvents()
+        }, context)
+    }
+
     deinit {
         destroy()
     }

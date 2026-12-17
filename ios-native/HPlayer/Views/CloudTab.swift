@@ -132,7 +132,7 @@ struct CloudTab: View {
         .accessibilityIdentifier("library.account")
     }
 
-    /// 离线下载、批量清理、回收站：一张卡片里的三格。本机视频在「我的」，下载进度也在那里看
+    /// 离线下载、音乐库、批量清理、回收站：一张卡片里的四格。本机视频在「我的」，下载进度也在那里看
     private var quickEntries: some View {
         HStack(spacing: 0) {
             QuickEntryButton(icon: .cloudDownload, title: "离线下载", identifier: "cloud.offline") {
@@ -140,7 +140,13 @@ struct CloudTab: View {
             }
             Rectangle()
                 .fill(Theme.hairline)
-                .frame(width: Theme.Stroke.hairline, height: 20)
+                .frame(width: Theme.Stroke.hairline, height: 22)
+            MusicLibraryQuickEntryButton {
+                openPage(.music)
+            }
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(width: Theme.Stroke.hairline, height: 22)
             if let cleanup = storeRefs?.batchCleanup {
                 BatchCleanupQuickEntryButton(cleanup: cleanup) {
                     openPage(.batchCleanup(nil))
@@ -152,7 +158,7 @@ struct CloudTab: View {
             }
             Rectangle()
                 .fill(Theme.hairline)
-                .frame(width: Theme.Stroke.hairline, height: 20)
+                .frame(width: Theme.Stroke.hairline, height: 22)
             QuickEntryButton(icon: .recycleBin, title: "回收站", identifier: "cloud.recycleBin") {
                 openPage(.recycleBin)
             }
@@ -360,6 +366,8 @@ struct CloudTab: View {
             OfflineTasksView(onShowFolder: { showFolder($0) })
         case .batchCleanup(let folder):
             CloudBatchCleanupView(initialFolder: folder, onOpenRecycleBin: { openPage(.recycleBin) })
+        case .music:
+            MusicLibraryView()
         case .recycleBin:
             RecycleBinView()
         case .downloads:
@@ -418,7 +426,7 @@ struct CloudTab: View {
     /// 打开二级页面；离线下载、批量清理、回收站要 115 登录，没登录时先去登录
     private func openPage(_ page: ManagementPage) {
         switch page {
-        case .offline, .batchCleanup, .recycleBin:
+        case .offline, .batchCleanup, .music, .recycleBin:
             guard appState.isAuthenticated, appState.directClient() != nil else {
                 path.append(.login)
                 return
@@ -488,7 +496,31 @@ private struct BatchCleanupQuickEntryButton: View {
     }
 }
 
-/// 网盘根页的快捷入口：线框图标、标题，下面可选一行小字（有后台清理进度时用琥珀色）
+/// 单独订阅 115 音乐库与扫描状态的快捷入口，避免扫描或播放进度引起网盘文件列表重绘。
+private struct MusicLibraryQuickEntryButton: View {
+    @ObservedObject private var store = MusicLibraryStore.shared
+    @ObservedObject private var scanner = MusicCloudScanner.shared
+    let action: () -> Void
+
+    private var badgeText: String? {
+        if scanner.isRunning {
+            return "扫描 \(scanner.progress.discoveredTracks)"
+        }
+        return store.tracks.isEmpty ? nil : "\(store.tracks.count) 首"
+    }
+
+    var body: some View {
+        QuickEntryButton(
+            icon: .audio,
+            title: "音乐库",
+            badge: badgeText,
+            identifier: "cloud.music",
+            action: action
+        )
+    }
+}
+
+/// 网盘根页的快捷入口：单色线框图标在上、标题在下，支持 4 格并排在窄屏上也清晰不截断
 private struct QuickEntryButton: View {
     let icon: AppIcon
     let title: String
@@ -498,18 +530,16 @@ private struct QuickEntryButton: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: Theme.Space.hair) {
-                HStack(spacing: Theme.Space.xs + 2) {
-                    Image(appIconNamed: icon.name)
-                        .font(.scaled(16, weight: Theme.iconWeight))
-                        .foregroundStyle(badge != nil ? Theme.accent : Theme.textPrimary)
-                        .frame(width: 20)
-                    Text(title)
-                        .font(Theme.Typo.row.weight(.medium))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
+            VStack(spacing: Theme.Space.xs) {
+                Image(appIconNamed: icon.name)
+                    .font(.scaled(18, weight: Theme.iconWeight))
+                    .foregroundStyle(badge != nil ? Theme.accent : Theme.textPrimary)
+                    .frame(height: 20)
+                Text(title)
+                    .font(Theme.Typo.caption.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 if let badge, !badge.isEmpty {
                     Text(badge)
                         .font(Theme.Typo.badge.monospacedDigit())
@@ -518,7 +548,8 @@ private struct QuickEntryButton: View {
                 }
             }
             .padding(.horizontal, Theme.Space.xs)
-            .frame(maxWidth: .infinity, minHeight: 52)
+            .padding(.vertical, Theme.Space.sm)
+            .frame(maxWidth: .infinity, minHeight: 60)
             .contentShape(Rectangle())
         }
         .buttonStyle(.pressable(scale: 0.96))

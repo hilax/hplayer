@@ -35,6 +35,19 @@ struct ScanFolderPicker: View {
             actionIcon: .check,
             selectedRowSubtitle: "已加入清理范围 · 点按进入子文件夹"
         )
+
+        static let musicScan = Copy(
+            navigationTitle: "选择音乐文件夹",
+            pageTitle: "选择 115 音乐目录",
+            multiSubtitle: "可勾选一个或多个存放无损音乐的文件夹，自动识别 FLAC、APE、WAV、DSD 与 MP3。",
+            singleSubtitle: "选择存放音乐的文件夹，自动读取其中的音频与同名 .lrc 歌词。",
+            multiRootNotice: "建议勾选专门存放无损音乐的文件夹，扫描更快；不勾选直接确认将扫描整个网盘。",
+            multiSubNotice: "会扫描所选文件夹及全部子目录中的音频文件，并自动匹配高清专辑封面与歌词。",
+            singleRootNotice: "整个网盘文件较多时扫描较慢，建议进入并选择存放音乐的具体文件夹。",
+            actionVerb: "扫描",
+            actionIcon: .scan,
+            selectedRowSubtitle: "已加入音乐扫描 · 点按进入子文件夹"
+        )
     }
 
     private let allowsMultipleSelection: Bool

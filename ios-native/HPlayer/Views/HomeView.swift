@@ -175,6 +175,12 @@ struct HomeView: View {
                 .accessibilityHidden(!searchOpen)
                 .zIndex(1)
             }
+
+            MusicPlayerOverlayHost(
+                navigation: stores.navigation,
+                hidden: searchOpen
+            )
+            .zIndex(2)
         }
         .background(Theme.pageBackground.ignoresSafeArea())
         // 全应用的 HUD 提示（包括磁力「后台继续」准备好的提示）出现在这里
@@ -356,6 +362,16 @@ private struct HomeNavigationShell<Content: View>: View {
                 .navigationDestination(for: DirectoryPushRoute.self) { route in
                     route.destinationView
                 }
+                .navigationDestination(for: MusicRoute.self) { route in
+                    switch route {
+                    case .folderPicker:
+                        MusicFolderPickerView()
+                    case .album(let albumID):
+                        MusicAlbumDetailView(albumID: albumID)
+                    case .artist(let artistID):
+                        MusicArtistDetailView(artistID: artistID)
+                    }
+                }
                 .navigationDestination(for: MineRoute.self) { route in
                     switch route {
                     case .watchlist:
@@ -370,6 +386,8 @@ private struct HomeNavigationShell<Content: View>: View {
                         OfflineTasksView()
                     case .page(.batchCleanup(let folder)):
                         CloudBatchCleanupView(initialFolder: folder)
+                    case .page(.music):
+                        MusicLibraryView()
                     case .page(.downloads):
                         DownloadsView()
                     case .page(.recycleBin):
@@ -473,6 +491,8 @@ private struct HomeLibraryCoordinator: View {
             }
             .task(id: appState.sessionID) {
                 batchCleanup.syncSession()
+                MusicLibraryStore.shared.selectAccount(appState.libraryAccountID)
+                MusicPlaybackEngine.shared.bind(appState: appState)
                 await refreshAccountInfo()
             }
             .onChange(of: selection) { section in
@@ -630,4 +650,29 @@ private struct LibrarySnapshotKey: Equatable {
 private struct CatalogEntriesKey: Equatable {
     let revision: Int
     let recents: [String]
+}
+
+/// 独立的音乐迷你播放条与全屏播放页宿主：仅在局部订阅 `MusicPlaybackEngine`，
+/// 避免音频进度每 0.25s 更新时连带触发整个 `HomeView` 和 4 个主标签重绘。
+private struct MusicPlayerOverlayHost: View {
+    @ObservedObject var navigation: HomeNavigation
+    let hidden: Bool
+    @ObservedObject private var player = MusicPlaybackEngine.shared
+    @ObservedObject private var store = MusicLibraryStore.shared
+
+    var body: some View {
+        VStack {
+            Spacer(minLength: 0)
+            if !hidden, player.currentTrack != nil {
+                MusicMiniPlayerBar(player: player)
+                    .padding(.horizontal, Theme.contentInset)
+                    .padding(.bottom, navigation.path.isEmpty ? 64 : 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(Motion.snappy, value: player.currentTrack?.pickCode)
+        .sheet(isPresented: $player.nowPlayingPresented) {
+            MusicNowPlayingView(player: player, libraryStore: store)
+        }
+    }
 }

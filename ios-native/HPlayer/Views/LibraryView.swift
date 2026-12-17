@@ -106,6 +106,7 @@ struct DirectoryPushRoute: Identifiable, Hashable {
 enum ManagementPage: Hashable {
     case offline
     case batchCleanup(Crumb? = nil)
+    case music
     case recycleBin
     case downloads
     /// 本机视频（「我的」页入口，含正在下载）
@@ -597,6 +598,18 @@ struct DirectoryView: View {
                 Label("加入首页", image: AppIcon.addToLibrary.name)
             }
         }
+        if file.isAudio && !file.pickCode.isEmpty {
+            Button {
+                playAudio(file)
+            } label: {
+                Label("播放音乐", image: AppIcon.play.name)
+            }
+            Button {
+                addToMusicLibrary([file])
+            } label: {
+                Label("加入 115 音乐库", image: AppIcon.audio.name)
+            }
+        }
         Button {
             sheet = .info(file)
         } label: {
@@ -676,8 +689,10 @@ struct DirectoryView: View {
     private var summaryText: String {
         let folders = items.filter { $0.isDir }.count
         let videos = items.filter { $0.isVideo }.count
-        let others = items.count - folders - videos
+        let audios = items.filter { $0.isAudio }.count
+        let others = items.count - folders - videos - audios
         var parts = ["\(folders) 个文件夹", "\(videos) 个视频"]
+        if audios > 0 { parts.append("\(audios) 个音频") }
         if others > 0 { parts.append("\(others) 个其他文件") }
         return "\(items.count) 项 · " + parts.joined(separator: "，")
     }
@@ -777,9 +792,51 @@ struct DirectoryView: View {
             onOpenDir(Crumb(cid: file.id, name: file.name))
         } else if file.isVideo {
             onPlay(file, items.filter { !$0.isDir && $0.isVideo && !$0.pickCode.isEmpty })
+        } else if file.isAudio && !file.pickCode.isEmpty {
+            playAudio(file)
         } else {
             sheet = .info(file)
         }
+    }
+
+    private var currentFolderTitle: String {
+        if cid == "0" { return "115 网盘" }
+        return trail.last?.name ?? ""
+    }
+
+    private func audioTracks(from sourceFiles: [P115File]) -> [MusicTrack] {
+        var lrcByBase: [String: String] = [:]
+        for entry in listed where entry.isLyricsFile && !entry.pickCode.isEmpty {
+            let base = MusicFileNameParser.stripExtension(entry.name)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !base.isEmpty { lrcByBase[base] = entry.pickCode }
+        }
+        let folder = currentFolderTitle
+        return sourceFiles.filter { $0.isAudio && !$0.pickCode.isEmpty }.map { audio in
+            let base = MusicFileNameParser.stripExtension(audio.name)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            return MusicTrack(file: audio, folderName: folder, lrcPickCode: lrcByBase[base])
+        }
+    }
+
+    private func playAudio(_ file: P115File) {
+        let directoryTracks = audioTracks(from: items)
+        guard let target = directoryTracks.first(where: { $0.pickCode == file.pickCode }) else { return }
+        MusicLibraryStore.shared.selectAccount(appState.libraryAccountID)
+        MusicPlaybackEngine.shared.play(track: target, in: directoryTracks, appState: appState)
+        MusicPlaybackEngine.shared.nowPlayingPresented = true
+    }
+
+    private func addToMusicLibrary(_ audioFiles: [P115File]) {
+        guard currentAccountOwnsFiles else { return }
+        let tracks = audioTracks(from: audioFiles)
+        guard !tracks.isEmpty else { return }
+        MusicLibraryStore.shared.selectAccount(appState.libraryAccountID)
+        let savedFolder = cid == "0" ? nil : [MusicSavedFolder(id: cid, name: currentFolderTitle)]
+        let added = MusicLibraryStore.shared.upsert(tracks, replacingFolders: savedFolder)
+        HUD.show(added > 0 ? "已把 \(added) 首音频加入 115 音乐库" : "这些音频已在 115 音乐库中", .success)
     }
 
     // MARK: 顶栏
@@ -823,6 +880,7 @@ struct DirectoryView: View {
         let ready: Bool
         let empty: Bool
         let hasVideo: Bool
+        let hasAudio: Bool
         let selection: String?
         let allSelected: Bool
         let sortKey: FileSortKey
@@ -834,13 +892,18 @@ struct DirectoryView: View {
     private var toolbarState: ToolbarState? {
         guard usesDirectoryOverlay else { return nil }
         return ToolbarState(loading: loading, ready: currentAccountOwnsFiles, empty: items.isEmpty,
-                            hasVideo: hasImportableVideo, selection: selecting ? selectionTitle : nil,
+                            hasVideo: hasImportableVideo, hasAudio: hasImportableAudio,
+                            selection: selecting ? selectionTitle : nil,
                             allSelected: selecting && allSelected, sortKey: sortKey, ascending: ascending,
                             foldersFirst: foldersFirst, showAllFiles: showAllFiles)
     }
 
     private var hasImportableVideo: Bool {
         files.contains { $0.isVideo && !$0.pickCode.isEmpty }
+    }
+
+    private var hasImportableAudio: Bool {
+        files.contains { $0.isAudio && !$0.pickCode.isEmpty }
     }
 
     private var selectionTitle: String {
@@ -884,6 +947,11 @@ struct DirectoryView: View {
                     Label("批量清理", image: AppIcon.sparkles.name)
                 }
                 Button {
+                    onOpenPage?(.music)
+                } label: {
+                    Label("115 音乐库", image: AppIcon.audio.name)
+                }
+                Button {
                     onOpenPage?(.recycleBin)
                 } label: {
                     Label("回收站", image: AppIcon.recycleBin.name)
@@ -900,6 +968,14 @@ struct DirectoryView: View {
                 Label(management ? "把此文件夹加入首页" : "加入首页", image: AppIcon.addToLibrary.name)
             }
             .disabled(!directoryReady || !hasImportableVideo)
+            if management && hasImportableAudio {
+                Button {
+                    addToMusicLibrary(files)
+                } label: {
+                    Label("把此文件夹音频加入音乐库", image: AppIcon.audio.name)
+                }
+                .disabled(!directoryReady)
+            }
             if management {
                 Button {
                     Task { await load(silent: true) }
@@ -1175,6 +1251,10 @@ struct DirectoryView: View {
             try await client.moveToRecycleBin(chosen.map { $0.id })
             let removed = LibraryFileSync.didDelete(chosen, removeFromLibrary: alsoLibrary, library: mediaLibrary,
                                                     recents: RecentStore.shared, scanner: storeRefs?.scanner, appState: appState)
+            let deletedAudioCodes = Set(chosen.filter { $0.isAudio && !$0.pickCode.isEmpty }.map(\.pickCode))
+            if !deletedAudioCodes.isEmpty {
+                MusicLibraryStore.shared.remove(pickCodes: deletedAudioCodes)
+            }
             if removed > 0 { return "已移入回收站，并从资料库移除 \(removed) 个视频" }
             return "已移入回收站"
         }
@@ -1209,10 +1289,16 @@ struct DirectoryView: View {
         items = sortedFiles(files)
     }
 
-    /// 管理模式可以显示全部类型的文件，其余情况只留文件夹和视频
+    /// 管理模式默认显示文件夹、视频与音频；开启「显示全部文件类型」时显示所有文件；导入流程只留文件夹和视频
     private func applyVisibility() {
         let showEverything = management && showAllFiles
-        files = showEverything ? listed : listed.filter { $0.isDir || $0.isVideo }
+        if showEverything {
+            files = listed
+        } else if management {
+            files = listed.filter { $0.isDir || $0.isVideo || $0.isAudio }
+        } else {
+            files = listed.filter { $0.isDir || $0.isVideo }
+        }
         items = sortedFiles(files)
         selection = selection.intersection(Set(items.map { $0.id }))
     }
@@ -1396,10 +1482,18 @@ struct FileRow: View {
     }
 
     private var placeholder: some View {
-        Image(appIconNamed: file.isVideo ? AppIcon.video.name : AppIcon.file.name)
-            .font(.scaled(18, weight: Theme.iconWeight))
-            .foregroundStyle(Theme.textSecondary)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.surfaceRaised)
+        ZStack {
+            Theme.surfaceRaised
+            Image(appIconNamed: file.isVideo ? AppIcon.video.name : (file.isAudio ? AppIcon.audio.name : AppIcon.file.name))
+                .font(.scaled(18, weight: Theme.iconWeight))
+                .foregroundStyle(file.isLosslessAudio ? Theme.accent : Theme.textSecondary)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if file.isAudio && !file.audioFormatBadge.isEmpty {
+                TagBadge(text: file.audioFormatBadge, style: file.isLosslessAudio ? .accent : .onArtwork)
+                    .padding(Theme.Space.xs)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
