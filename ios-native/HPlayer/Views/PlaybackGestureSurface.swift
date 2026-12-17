@@ -955,8 +955,12 @@ struct PlaybackGestureSurface: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ view: UIView, coordinator: Coordinator) {
-        coordinator.parent.onBoost(false)
-        view.gestureRecognizers?.forEach(view.removeGestureRecognizer)
+        // SwiftUI 正在销毁视图，手势取消回调不能再写入 @State。
+        // 倍速由 PlaybackControlsView 在暂停或离开播放页时复位。
+        view.gestureRecognizers?.forEach { recognizer in
+            recognizer.removeTarget(coordinator, action: nil)
+            view.removeGestureRecognizer(recognizer)
+        }
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
