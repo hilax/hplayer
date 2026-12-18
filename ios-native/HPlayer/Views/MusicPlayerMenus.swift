@@ -1,6 +1,31 @@
 import SwiftUI
 
-struct MusicQueueView: View {
+/// 播放页和歌曲选项共用系统底部面板，沿用打开它的页面的内容外观。
+struct MusicQueueSheet: ViewModifier {
+    @Binding var isPresented: Bool
+    @Environment(\.colorScheme) private var scheme
+    @State private var clearWhenDismissed = false
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $isPresented, onDismiss: {
+            // 清空队列会弹出整个播放器，等面板收起后再触发导航返回。
+            guard clearWhenDismissed else { return }
+            clearWhenDismissed = false
+            MusicPlaybackEngine.shared.clearQueue()
+        }) {
+            MusicQueueView {
+                clearWhenDismissed = true
+                isPresented = false
+            }
+            .preferredColorScheme(scheme)
+            .presentationDetents([.fraction(0.78), .large])
+            .designSheet()
+        }
+    }
+}
+
+private struct MusicQueueView: View {
+    let onClearQueue: () -> Void
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var player = MusicPlaybackEngine.shared
     @ObservedObject private var store = MusicLibraryStore.shared
@@ -9,45 +34,45 @@ struct MusicQueueView: View {
     @State private var confirmClear = false
 
     var body: some View {
-        MusicPlayerPanel(title: "播放列表", track: player.currentTrack) {
-            VStack(spacing: 0) {
-                HStack(spacing: Theme.Space.lg) {
-                    tab("当前播放", recent: false)
-                    tab("历史播放", recent: true)
-                    Spacer(minLength: 0)
-                    Button { confirmClear = true } label: {
-                        Image(icon: .trash)
-                            .font(.system(size: Theme.Music.smallIcon, weight: Theme.iconWeight))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .disabled(history && store.recentTracks.isEmpty)
-                    .accessibilityLabel(history ? "清空播放历史" : "清空待播列表")
-                    .accessibilityIdentifier(history ? "music.history.clear" : "music.queue.clear")
+        VStack(spacing: 0) {
+            HStack(spacing: Theme.Space.lg) {
+                tab("当前播放", recent: false)
+                tab("历史播放", recent: true)
+                Spacer(minLength: 0)
+                Button { confirmClear = true } label: {
+                    Image(icon: .trash)
+                        .font(.system(size: Theme.Music.smallIcon, weight: Theme.iconWeight))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .padding(.leading, Theme.contentInset)
-                .padding(.trailing, Theme.Space.xs)
-                .padding(.top, Theme.Space.md)
-                .padding(.bottom, Theme.Space.sm)
-                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-
-                if history && store.recentTracks.isEmpty {
-                    Spacer()
-                    Text("暂无播放历史").font(Theme.Typo.row).foregroundStyle(Theme.textSecondary)
-                    Spacer()
-                } else {
-                    tracks
-                }
-                if !history {
-                    actions
-                }
+                .disabled(history && store.recentTracks.isEmpty)
+                .accessibilityLabel(history ? "清空播放历史" : "清空待播列表")
+                .accessibilityIdentifier(history ? "music.history.clear" : "music.queue.clear")
             }
-            .foregroundStyle(Theme.textPrimary)
+            .buttonStyle(.plain)
+            .padding(.leading, Theme.contentInset)
+            .padding(.trailing, Theme.Space.xs)
+            .padding(.top, Theme.Space.xl)
+            .padding(.bottom, Theme.Space.sm)
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+
+            if history && store.recentTracks.isEmpty {
+                Spacer()
+                Text("暂无播放历史").font(Theme.Typo.row).foregroundStyle(Theme.textSecondary)
+                Spacer()
+            } else {
+                tracks
+            }
+            if !history {
+                actions
+            }
         }
+        .foregroundStyle(Theme.textPrimary)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Theme.pageBackground.ignoresSafeArea())
         .alert(history ? "清空播放历史？" : "停止播放并清空待播列表？", isPresented: $confirmClear) {
             Button("清空", role: .destructive) {
-                if history { store.clearRecentPlays() } else { player.clearQueue() }
+                if history { store.clearRecentPlays() } else { onClearQueue() }
             }
             Button("取消", role: .cancel) {}
         } message: {
@@ -250,6 +275,7 @@ struct MusicOptionsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var player = MusicPlaybackEngine.shared
     @State private var confirmStop = false
+    @State private var showsQueue = false
 
     var body: some View {
         MusicPlayerPanel(title: "歌曲选项", track: player.currentTrack) {
@@ -267,9 +293,10 @@ struct MusicOptionsView: View {
                             .lineLimit(1)
                         }
                         SettingsSection(title: "播放") {
-                            NavigationLink(value: MusicRoute.queue) {
-                                LibraryActionRow(symbol: AppIcon.playlist.name, title: "待播列表", value: "\(player.queue.count) 首")
+                            Button { showsQueue = true } label: {
+                                LibraryActionRow(symbol: AppIcon.playlist.name, title: "待播列表", value: "\(player.queue.count) 首", showsChevron: false)
                             }
+                            .accessibilityIdentifier("music.options.queue")
                             NavigationLink(value: MusicRoute.sleepTimer) {
                                 LibraryActionRow(symbol: AppIcon.sleepTimer.name, title: "定时关闭", value: player.sleepTimer.title)
                             }
@@ -295,6 +322,7 @@ struct MusicOptionsView: View {
                 }
             }
         }
+        .modifier(MusicQueueSheet(isPresented: $showsQueue))
         .alert("停止播放并清空队列？", isPresented: $confirmStop) {
             Button("停止播放", role: .destructive) { player.stop() }
             Button("取消", role: .cancel) {}

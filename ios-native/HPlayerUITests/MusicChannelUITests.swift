@@ -55,7 +55,63 @@ final class MusicChannelUITests: XCTestCase {
         XCTAssertFalse(app.buttons["music.track.dune-1"].exists)
     }
 
-    func testPlayerAndMenusPushAndReturnToChannel() {
+    private func checkQueueSheet(_ app: XCUIApplication) {
+        let current = waitForButton("music.queue.current", in: app)
+        XCTAssertGreaterThan(current.frame.minY, app.frame.height * 0.2)
+        XCTAssertFalse(app.navigationBars["播放列表"].exists)
+    }
+
+    private func dragQueueSheet(_ app: XCUIApplication, to fraction: CGFloat) {
+        let current = waitForButton("music.queue.current", in: app)
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let grabber = origin.withOffset(CGVector(dx: app.frame.midX, dy: current.frame.minY - 12))
+        grabber.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: fraction)))
+    }
+
+    private func dismissQueueSheet(_ app: XCUIApplication) {
+        dragQueueSheet(app, to: 0.94)
+        XCTAssertTrue(app.buttons["music.queue.current"].waitForNonExistence(timeout: 6))
+    }
+
+    func testQueueExpandsAndReordersWithoutRestartingPlayback() {
+        let app = launch(light: true)
+        defer { app.terminate() }
+        waitForButton("music.playAll", in: app).tap()
+        let toggle = waitForButton("music.player.playPause", in: app)
+        let playing = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in toggle.label == "暂停" }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [playing], timeout: 12), .completed)
+        toggle.tap()
+        waitForButton("music.player.artwork", in: app).tap()
+        waitForButton("music.lyric.1", in: app).tap()
+        waitForButton("music.player.queue", in: app).tap()
+        checkQueueSheet(app)
+        dragQueueSheet(app, to: 0.04)
+        let tab = waitForButton("music.queue.current", in: app)
+        XCTAssertLessThan(tab.frame.minY, app.frame.height * 0.2)
+        capture("Music Queue Expanded")
+
+        let sort = waitForButton("music.queue.sort", in: app)
+        sort.tap()
+        let current = app.buttons["music.queue.track.interstellar-0"].firstMatch
+        let next = app.buttons["music.queue.track.interstellar-1"].firstMatch
+        XCTAssertTrue(current.waitForExistence(timeout: 5))
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        // 拖动列表最右侧的系统排序手柄，不能触发面板下滑。
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let start = origin.withOffset(CGVector(dx: app.frame.width - 29, dy: current.frame.midY))
+        let end = origin.withOffset(CGVector(dx: app.frame.width - 29, dy: next.frame.maxY + 14))
+        start.press(forDuration: 0.65, thenDragTo: end)
+        sort.tap()
+        XCTAssertTrue(current.isSelected)
+        XCTAssertGreaterThan(current.frame.midY, next.frame.midY)
+        current.tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 6))
+        XCTAssertEqual(toggle.label, "播放")
+        let progress = app.descendants(matching: .any)["music.player.progress"].firstMatch
+        XCTAssertTrue((progress.value as? String)?.contains("0:30") == true)
+    }
+
+    func testPlayerAndMenusReturnToChannel() {
         let app = launch()
         defer { app.terminate() }
         waitForButton("music.playAll", in: app).tap()
@@ -81,12 +137,16 @@ final class MusicChannelUITests: XCTestCase {
         XCTAssertFalse(app.sheets.firstMatch.exists)
         waitForButton("music.sleep.min-15", in: app).tap()
         waitForButton("music.player.queue", in: app).tap()
-        XCTAssertFalse(app.sheets.firstMatch.exists)
+        checkQueueSheet(app)
         let next = waitForButton("music.queue.track.interstellar-1", in: app)
         capture("Music Queue")
         next.tap()
         waitForButton("music.player.more", in: app).tap()
         _ = waitForButton("music.options.stop", in: app)
+        XCTAssertTrue(app.navigationBars["歌曲选项"].exists)
+        waitForButton("music.options.queue", in: app).tap()
+        checkQueueSheet(app)
+        dismissQueueSheet(app)
         XCTAssertTrue(app.navigationBars["歌曲选项"].exists)
         app.navigationBars.buttons.element(boundBy: 0).tap()
         _ = waitForButton("music.player.playPause", in: app)
@@ -102,7 +162,7 @@ final class MusicChannelUITests: XCTestCase {
         XCTAssertFalse(app.buttons["music.miniPlayer.open"].exists)
     }
 
-    func testDevicesAndPlaybackHistoryUsePushedPages() {
+    func testDevicesPushAndQueueSheetPreservesPlaybackHistory() {
         let app = launch(light: true)
         defer { app.terminate() }
         waitForButton("music.playAll", in: app).tap()
@@ -117,6 +177,7 @@ final class MusicChannelUITests: XCTestCase {
         _ = waitForButton("music.devices.quality", in: app)
         app.navigationBars.buttons.element(boundBy: 0).tap()
         waitForButton("music.player.queue", in: app).tap()
+        checkQueueSheet(app)
         let sort = waitForButton("music.queue.sort", in: app)
         capture("Music Current")
         sort.tap()
@@ -136,7 +197,7 @@ final class MusicChannelUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["暂无播放历史"].waitForExistence(timeout: 6))
         waitForButton("music.queue.current", in: app).tap()
         _ = waitForButton("music.queue.track.interstellar-1", in: app)
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        dismissQueueSheet(app)
         _ = waitForButton("music.player.playPause", in: app)
         app.navigationBars.buttons.element(boundBy: 0).tap()
         _ = waitForButton("music.miniPlayer.open", in: app)

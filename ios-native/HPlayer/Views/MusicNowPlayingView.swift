@@ -7,6 +7,7 @@ struct MusicNowPlayingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showsLyrics = false
+    @State private var showsQueue = false
     @GestureState private var scrub: Scrub?
 
     private struct Scrub {
@@ -59,6 +60,7 @@ struct MusicNowPlayingView: View {
         .foregroundStyle(Theme.paper)
         .background(MusicBackdrop())
         .musicNavigationBar("正在播放")
+        .modifier(MusicQueueSheet(isPresented: $showsQueue))
         .toolbar {
             if let track = player.currentTrack {
                 ToolbarItem(placement: .principal) {
@@ -272,7 +274,7 @@ struct MusicNowPlayingView: View {
                 player.next()
             }
             Spacer(minLength: 0)
-            control(.playlist, "待播列表", "queue", size: Theme.Music.modeIcon) { navigation.path.append(MusicRoute.queue) }
+            control(.playlist, "待播列表", "queue", size: Theme.Music.modeIcon) { showsQueue = true }
                 .accessibilityValue("\(player.queue.count) 首")
         }
         .padding(.horizontal, -8)
