@@ -130,19 +130,91 @@ struct AnimeSignInDay: Identifiable, Equatable {
     }
 }
 
+/// 新版 ZhuQue v1 签到里程碑项。
+struct AnimeSignInMilestone: Identifiable, Equatable {
+    let day: Int
+    let rewardType: String
+    let amount: Double
+    let durationMinutes: Int?
+
+    var id: Int { day }
+
+    init(day: Int, rewardType: String, amount: Double, durationMinutes: Int? = nil) {
+        self.day = day
+        self.rewardType = rewardType
+        self.amount = amount
+        self.durationMinutes = durationMinutes
+    }
+
+    init?(json: [String: Any]) {
+        guard let day = AnimeJSON.int(json, ["day"]), day > 0 else { return nil }
+        self.day = day
+        rewardType = AnimeJSON.string(json, ["rewardType"]) ?? ""
+        amount = AnimeJSON.double(json["amount"]) ?? 0
+        durationMinutes = AnimeJSON.int(json, ["durationMinutes"])
+    }
+
+    var rewardLabel: String {
+        let lower = rewardType.lowercased()
+        let formatted: String
+        if amount.rounded() == amount {
+            formatted = "\(Int(amount.rounded()))"
+        } else {
+            formatted = String(format: "%.1f", amount)
+        }
+        if lower.contains("svip") {
+            return amount > 0 ? "+\(formatted) 小时 SVIP" : "SVIP 奖励"
+        }
+        if lower.contains("vip") {
+            return amount > 0 ? "+\(formatted) 小时会员" : "会员奖励"
+        }
+        if let minutes = durationMinutes, minutes > 0 {
+            if minutes >= 60, minutes % 60 == 0 {
+                return "+\(minutes / 60) 小时"
+            }
+            return "+\(minutes) 分钟"
+        }
+        return amount > 0 ? "+\(formatted) 金币" : "里程碑奖励"
+    }
+}
+
 /// 新版 ZhuQue v1 签到日历 / 奖励预览（`signIn/calendar` 与 `signIn/rewardPreview`）。
 struct AnimeSignInCalendar: Equatable {
     let todaySigned: Bool
     let continuousSignDays: Int
     let currentDay: Int
     let nextReward: Int
+    let cycleDays: Int
+    let ladderMode: String
+    let pendingBreak: Bool
+    let nextMilestoneRemainDays: Int?
+    let makeupTargetDay: Int?
+    let milestones: [AnimeSignInMilestone]
     let days: [AnimeSignInDay]
 
-    init(todaySigned: Bool, continuousSignDays: Int, currentDay: Int, nextReward: Int, days: [AnimeSignInDay]) {
+    init(
+        todaySigned: Bool,
+        continuousSignDays: Int,
+        currentDay: Int,
+        nextReward: Int,
+        days: [AnimeSignInDay],
+        cycleDays: Int = 7,
+        ladderMode: String = "cycle",
+        pendingBreak: Bool = false,
+        nextMilestoneRemainDays: Int? = nil,
+        makeupTargetDay: Int? = nil,
+        milestones: [AnimeSignInMilestone] = []
+    ) {
         self.todaySigned = todaySigned
         self.continuousSignDays = continuousSignDays
         self.currentDay = currentDay
         self.nextReward = nextReward
+        self.cycleDays = cycleDays
+        self.ladderMode = ladderMode
+        self.pendingBreak = pendingBreak
+        self.nextMilestoneRemainDays = nextMilestoneRemainDays
+        self.makeupTargetDay = makeupTargetDay
+        self.milestones = milestones
         self.days = days
     }
 
@@ -153,6 +225,13 @@ struct AnimeSignInCalendar: Equatable {
         nextReward = AnimeJSON.int(json, ["nextReward"]) ?? 0
         let rawDays = json["days"] as? [[String: Any]] ?? []
         days = rawDays.compactMap(AnimeSignInDay.init(json:))
+        cycleDays = AnimeJSON.int(json, ["cycleDays"]) ?? max(days.count, 7)
+        ladderMode = AnimeJSON.string(json, ["ladderMode"]) ?? "cycle"
+        pendingBreak = AnimeJSON.bool(json["pendingBreak"])
+        nextMilestoneRemainDays = AnimeJSON.int(json, ["nextMilestoneRemainDays"])
+        makeupTargetDay = AnimeJSON.int(json, ["makeupTargetDay"])
+        let rawMilestones = json["milestones"] as? [[String: Any]] ?? []
+        milestones = rawMilestones.compactMap(AnimeSignInMilestone.init(json:))
     }
 }
 
@@ -162,12 +241,34 @@ struct AnimeSignInResult: Equatable {
     let message: String
     let rewardAmount: Int
     let newSignDays: Int
+    let doubleCoin: Int
+    let milestoneRewardText: String
 
     init(json: [String: Any]) {
         success = json["success"].map { AnimeJSON.bool($0) } ?? true
         message = AnimeJSON.string(json, ["message", "msg"]) ?? ""
         rewardAmount = AnimeJSON.int(json, ["rewardAmount"]) ?? 0
         newSignDays = AnimeJSON.int(json, ["newSignDays"]) ?? 0
+        if let dc = json["doubleCoin"] as? [String: Any] {
+            doubleCoin = AnimeJSON.int(dc, ["coins"]) ?? 0
+        } else {
+            doubleCoin = AnimeJSON.int(json, ["doubleCoin"]) ?? 0
+        }
+        if let mr = json["milestoneReward"] as? [String: Any] {
+            let level = AnimeJSON.string(mr, ["levelName"]) ?? ""
+            let day = AnimeJSON.int(mr, ["day"]) ?? 0
+            let amt = AnimeJSON.double(mr["amount"]) ?? 0
+            if !level.isEmpty {
+                milestoneRewardText = day > 0 ? "第 \(day) 天里程碑：\(level)" : "里程碑：\(level)"
+            } else if amt > 0 {
+                let text = amt.rounded() == amt ? "\(Int(amt.rounded()))" : String(format: "%.1f", amt)
+                milestoneRewardText = "里程碑奖励 +\(text)"
+            } else {
+                milestoneRewardText = ""
+            }
+        } else {
+            milestoneRewardText = ""
+        }
     }
 }
 
@@ -400,6 +501,11 @@ final class AnimeAccount: ObservableObject {
     @Published private(set) var signCoin = 30
     @Published private(set) var wallet: AnimeWalletInfo?
     @Published private(set) var signCalendar: AnimeSignInCalendar?
+    @Published private(set) var signInDoubleStatus: AnimeSignInDoubleStatus?
+    @Published private(set) var vipInfo: AnimeVipCenterInfo?
+    @Published private(set) var vipPlans: AnimeVipPlansResponse?
+    @Published private(set) var welfareActivities: [AnimeWelfareActivity] = []
+    @Published private(set) var inviteInfo: AnimeInviteInfo?
     @Published private(set) var redeemTargetLabel = ""
     @Published private(set) var v1NeedsRelogin = false
     /// 各类消息的未读数（汇总接口给的话）
@@ -433,7 +539,18 @@ final class AnimeAccount: ObservableObject {
     var totalUnread: Int { unread.values.reduce(0, +) }
 
     var displayCoin: Int {
-        wallet?.coinBalance ?? v1CoinBalance ?? user?.coin ?? 0
+        wallet?.coinBalance ?? vipInfo?.coinBalance ?? v1CoinBalance ?? user?.coin ?? 0
+    }
+
+    var displayIsVip: Bool {
+        vipInfo?.isVip ?? user?.isVip ?? false
+    }
+
+    var displayVipName: String {
+        if let vipInfo, vipInfo.isVip {
+            return vipInfo.displayTierName
+        }
+        return user?.isVip == true ? "VIP" : ""
     }
 
     var displaySignDays: Int {
@@ -620,6 +737,11 @@ final class AnimeAccount: ObservableObject {
         tasks = []
         wallet = nil
         signCalendar = nil
+        signInDoubleStatus = nil
+        vipInfo = nil
+        vipPlans = nil
+        welfareActivities = []
+        inviteInfo = nil
         redeemTargetLabel = ""
         v1NeedsRelogin = false
         v1TodaySigned = nil
@@ -725,18 +847,43 @@ final class AnimeAccount: ObservableObject {
         let previewHandle = Task<AnimeSignInCalendar?, Never> {
             hasV1Token ? nil : (try? await AnimeZhuqueClient.shared.fetchSignInRewardPreview())
         }
+        let doubleHandle = Task<AnimeSignInDoubleStatus?, Never> {
+            hasV1Token ? (try? await AnimeZhuqueClient.shared.fetchSignInDoubleStatus()) : nil
+        }
+        let welfareHandle = Task<AnimeWelfareHub?, Never> {
+            hasV1Token ? (try? await AnimeZhuqueClient.shared.fetchWelfareHub()) : nil
+        }
+        let inviteHandle = Task<AnimeInviteInfo?, Never> {
+            hasV1Token ? (try? await AnimeZhuqueClient.shared.fetchInviteInfo()) : nil
+        }
 
-        let (taskList, fetchedWallet, fetchedCalendar, fetchedPreview) = await withTaskCancellationHandler {
+        let (taskList, fetchedWallet, fetchedCalendar, fetchedPreview, fetchedDouble, fetchedWelfare, fetchedInvite) = await withTaskCancellationHandler {
             let list = await taskListHandle.value
             let walletInfo = await walletHandle.value
             let calendar = await calendarHandle.value
             let preview = await previewHandle.value
-            return (list, walletInfo, calendar, preview)
+            let doubleStatus = await doubleHandle.value
+            let welfare = await welfareHandle.value
+            let invite = await inviteHandle.value
+            return (list, walletInfo, calendar, preview, doubleStatus, welfare, invite)
         } onCancel: {
             taskListHandle.cancel()
             walletHandle.cancel()
             calendarHandle.cancel()
             previewHandle.cancel()
+            doubleHandle.cancel()
+            welfareHandle.cancel()
+            inviteHandle.cancel()
+        }
+
+        if let fetchedDouble {
+            signInDoubleStatus = fetchedDouble
+        }
+        if let fetchedWelfare {
+            welfareActivities = fetchedWelfare.activities
+        }
+        if let fetchedInvite {
+            inviteInfo = fetchedInvite
         }
 
         var effectiveCalendar = fetchedCalendar ?? fetchedPreview
@@ -879,6 +1026,142 @@ final class AnimeAccount: ObservableObject {
             v1NeedsRelogin = false
             await loadTasks()
             return result
+        } catch AnimeZhuqueError.authRequired {
+            v1NeedsRelogin = true
+            throw AnimeZhuqueError.authRequired
+        }
+    }
+
+    // MARK: 会员中心、兑换 VIP、金币流水、卡密、福利、补签与邀请
+
+    func loadVipCenter() async {
+        guard isSignedIn, !InterfacePreview.active else { return }
+        if !AnimeZhuqueClient.shared.hasUserToken {
+            let recovered = await AnimeZhuqueClient.shared.ensureV1SessionFromLegacyIfNeeded()
+            v1NeedsRelogin = !recovered
+            guard recovered else { return }
+        }
+        let infoTask = Task<AnimeVipCenterInfo?, Never> { try? await AnimeZhuqueClient.shared.fetchVipCenterInfo() }
+        let plansTask = Task<AnimeVipPlansResponse?, Never> { try? await AnimeZhuqueClient.shared.fetchVipPlans() }
+        let walletTask = Task<AnimeWalletInfo?, Never> { try? await AnimeZhuqueClient.shared.fetchWalletInfo() }
+        let (fetchedInfo, fetchedPlans, fetchedWallet) = await withTaskCancellationHandler {
+            let info = await infoTask.value
+            let plans = await plansTask.value
+            let walletInfo = await walletTask.value
+            return (info, plans, walletInfo)
+        } onCancel: {
+            infoTask.cancel()
+            plansTask.cancel()
+            walletTask.cancel()
+        }
+        if let fetchedInfo {
+            vipInfo = fetchedInfo
+            v1CoinBalance = fetchedInfo.coinBalance
+            v1NeedsRelogin = false
+            if let existing = user {
+                let updated = existing.updating(coin: fetchedInfo.coinBalance, isVip: fetchedInfo.isVip)
+                if updated != existing {
+                    user = updated
+                    Self.saveCachedUser(updated)
+                }
+            }
+        }
+        if let fetchedPlans {
+            vipPlans = fetchedPlans
+        }
+        if let fetchedWallet {
+            wallet = fetchedWallet
+            v1CoinBalance = fetchedWallet.coinBalance
+        }
+    }
+
+    /// 使用金币兑换 VIP 套餐（`payMethod = 3` + 客户端幂等键）。
+    @discardableResult
+    func redeemVipPlan(_ plan: AnimeVipPlan, idempotencyKey: String) async throws -> AnimeSubscribeResult {
+        do {
+            let result = try await AnimeZhuqueClient.shared.subscribeVipWithCoins(planId: plan.id, idempotencyKey: idempotencyKey)
+            Haptics.success()
+            v1NeedsRelogin = false
+            if !result.vipGranted && !result.orderId.isEmpty {
+                _ = try? await AnimeZhuqueClient.shared.fetchSubscribeStatus(orderId: result.orderId)
+            }
+            await loadVipCenter()
+            return result
+        } catch AnimeZhuqueError.authRequired {
+            v1NeedsRelogin = true
+            throw AnimeZhuqueError.authRequired
+        }
+    }
+
+    func checkSubscribeStatus(orderId: String, idempotencyKey: String? = nil) async throws -> AnimeSubscribeStatusResult {
+        try await AnimeZhuqueClient.shared.fetchSubscribeStatus(orderId: orderId, idempotencyKey: idempotencyKey)
+    }
+
+    func loadCoinRecords(flow: String = "", page: Int = 1, pageSize: Int = 20) async throws -> AnimeCoinRecordPage {
+        do {
+            return try await AnimeZhuqueClient.shared.fetchCoinRecords(flow: flow, page: page, pageSize: pageSize)
+        } catch AnimeZhuqueError.authRequired {
+            v1NeedsRelogin = true
+            throw AnimeZhuqueError.authRequired
+        }
+    }
+
+    func fetchCardInfo(cardKey: String, cardNo: String = "") async throws -> AnimeCardRedeemInfo {
+        do {
+            return try await AnimeZhuqueClient.shared.fetchCardRedeemInfo(cardKey: cardKey, cardNo: cardNo)
+        } catch AnimeZhuqueError.authRequired {
+            v1NeedsRelogin = true
+            throw AnimeZhuqueError.authRequired
+        }
+    }
+
+    @discardableResult
+    func redeemCard(cardKey: String, cardNo: String = "") async throws -> AnimeCardRedeemResult {
+        do {
+            let result = try await AnimeZhuqueClient.shared.redeemCard(cardKey: cardKey, cardNo: cardNo)
+            Haptics.success()
+            v1NeedsRelogin = false
+            await loadVipCenter()
+            return result
+        } catch AnimeZhuqueError.authRequired {
+            v1NeedsRelogin = true
+            throw AnimeZhuqueError.authRequired
+        }
+    }
+
+    @discardableResult
+    func makeupSignIn(targetDay: Int, adToken: String = "") async throws -> AnimeMakeupSignInResult {
+        do {
+            let result = try await AnimeZhuqueClient.shared.makeupSignIn(targetDay: targetDay, adToken: adToken)
+            Haptics.success()
+            await loadTasks()
+            return result
+        } catch AnimeZhuqueError.authRequired {
+            v1NeedsRelogin = true
+            throw AnimeZhuqueError.authRequired
+        }
+    }
+
+    @discardableResult
+    func claimWelfare(activityId: String, promoCode: String = "") async throws -> AnimeWelfareClaimResult {
+        do {
+            let result = try await AnimeZhuqueClient.shared.claimWelfareActivity(activityId: activityId, promoCode: promoCode)
+            Haptics.success()
+            await loadTasks()
+            return result
+        } catch AnimeZhuqueError.authRequired {
+            v1NeedsRelogin = true
+            throw AnimeZhuqueError.authRequired
+        }
+    }
+
+    @discardableResult
+    func bindInviteCode(_ code: String) async throws -> String {
+        do {
+            let message = try await AnimeZhuqueClient.shared.bindInviteCode(code)
+            Haptics.success()
+            await loadTasks()
+            return message
         } catch AnimeZhuqueError.authRequired {
             v1NeedsRelogin = true
             throw AnimeZhuqueError.authRequired

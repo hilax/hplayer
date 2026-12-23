@@ -170,6 +170,12 @@ struct AnimeCatalogView: View {
             .buttonStyle(.pressable(scale: 0.92))
             .accessibilityIdentifier("anime.shortcut.hot")
 
+            NavigationLink(value: AnimeScheduleRoute()) {
+                ChannelShortcutLabel(title: "追番日历", icon: .clock, tint: ShortcutTint.blue)
+            }
+            .buttonStyle(.pressable(scale: 0.92))
+            .accessibilityIdentifier("anime.shortcut.schedule")
+
             NavigationLink(value: MineRoute.watchlist) {
                 ChannelShortcutLabel(title: "我的追番", icon: .follow, tint: ShortcutTint.purple)
             }

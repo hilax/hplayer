@@ -40,7 +40,12 @@ final class HomeOnlineFeed: ObservableObject {
         }
         loading = true
         defer { loading = false }
-        let hotTask = Task { try? await AnimeClient.shared.fetchVideoList(sort: "hits", limit: 12, page: 1) }
+        let hotTask = Task<AnimeVideoListResult?, Never> {
+            if let v1Hot = try? await AnimeZhuqueClient.shared.fetchV1HomeHot(), !v1Hot.isEmpty {
+                return AnimeVideoListResult(total: v1Hot.count, items: v1Hot)
+            }
+            return try? await AnimeClient.shared.fetchVideoList(sort: "hits", limit: 12, page: 1)
+        }
         let freshTask = Task { try? await AnimeClient.shared.fetchVideoList(sort: "addtime", limit: 12, page: 1) }
         let heroesTask = Task { try? await AnimeClient.shared.fetchBanners() }
         let hotResult = await hotTask.value

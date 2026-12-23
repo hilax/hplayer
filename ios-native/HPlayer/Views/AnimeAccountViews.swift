@@ -366,6 +366,13 @@ struct AnimeTasksView: View {
     @ObservedObject private var account = AnimeAccount.shared
     @State private var signing = false
     @State private var claimingTaskID: String?
+    @State private var claimingWelfareID: String?
+    @State private var inviteInput = ""
+    @State private var bindingInvite = false
+    @State private var welfareNotice = ""
+    @State private var welfareError = ""
+    @State private var inviteNotice = ""
+    @State private var inviteError = ""
     @State private var error = ""
     @State private var taskError = ""
 
@@ -374,6 +381,9 @@ struct AnimeTasksView: View {
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 coinCard.reveal(0)
                 signCard.reveal(1)
+                if !account.welfareActivities.isEmpty {
+                    welfareSection.reveal(2)
+                }
                 if !otherTasks.isEmpty {
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
                         if !taskError.isEmpty {
@@ -386,7 +396,10 @@ struct AnimeTasksView: View {
                             }
                         }
                     }
-                    .reveal(2)
+                    .reveal(3)
+                }
+                if let invite = account.inviteInfo, (!invite.myInviteCode.isEmpty || invite.hasInviteActivity) {
+                    inviteSection(invite).reveal(4)
                 }
             }
             .frame(maxWidth: 620)
@@ -407,36 +420,60 @@ struct AnimeTasksView: View {
     private var otherTasks: [AnimeTask] { account.tasks.filter { !$0.isSign && $0.entryVisible } }
 
     private var coinCard: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("我的金币")
-                    .font(Theme.Typo.meta)
-                    .foregroundStyle(Theme.textSecondary)
-                Text("\(account.displayCoin)")
-                    .font(.display(40))
-                    .monospacedDigit()
-                    .foregroundStyle(Theme.textPrimary)
-                    .rollingNumber()
-                if let wallet = account.wallet, wallet.totalEarned > 0 {
-                    Text("累计获得 \(wallet.totalEarned)")
-                        .font(Theme.Typo.meta.monospacedDigit())
-                        .foregroundStyle(Theme.textTertiary)
-                }
-                if !account.redeemTargetLabel.isEmpty {
-                    Text(account.redeemTargetLabel)
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("我的金币")
                         .font(Theme.Typo.meta)
-                        .foregroundStyle(Theme.textTertiary)
+                        .foregroundStyle(Theme.textSecondary)
+                    Text("\(account.displayCoin)")
+                        .font(.display(40))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.textPrimary)
+                        .rollingNumber()
+                    if let wallet = account.wallet, wallet.totalEarned > 0 {
+                        Text("累计获得 \(wallet.totalEarned)")
+                            .font(Theme.Typo.meta.monospacedDigit())
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                    if !account.redeemTargetLabel.isEmpty {
+                        Text(account.redeemTargetLabel)
+                            .font(Theme.Typo.meta)
+                            .foregroundStyle(Theme.textTertiary)
+                    }
                 }
+                Spacer()
+                Image(icon: .coin)
+                    .font(.scaled(36, weight: .light))
+                    .foregroundStyle(Theme.textTertiary)
+                    .accessibilityHidden(true)
             }
-            Spacer()
-            Image(icon: .coin)
-                .font(.scaled(36, weight: .light))
-                .foregroundStyle(Theme.textTertiary)
-                .accessibilityHidden(true)
+            HStack(spacing: Theme.Space.sm) {
+                NavigationLink(value: MineRoute.vipCenter) {
+                    Text("兑换 VIP")
+                        .font(Theme.Typo.meta.weight(.semibold))
+                        .foregroundStyle(Theme.onPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Theme.primaryAction, in: Capsule())
+                }
+                .buttonStyle(.pressable(scale: 0.95))
+                .accessibilityIdentifier("tasks.exchangeVip")
+
+                NavigationLink(value: MineRoute.coinRecords) {
+                    Text("金币明细")
+                        .font(Theme.Typo.meta.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Theme.surfaceHigh, in: Capsule())
+                }
+                .buttonStyle(.pressable(scale: 0.95))
+                .accessibilityIdentifier("tasks.coinRecords")
+            }
         }
         .padding(Theme.Space.lg)
         .surfaceCard()
-        .accessibilityElement(children: .combine)
     }
 
     /// 连续签到天数映射到 7 天格子：优先用新版 signIn/calendar 真实数据，缺失时回退按 streak 推算
@@ -455,6 +492,13 @@ struct AnimeTasksView: View {
                 Text(streak > 0 ? "已连续 \(streak) 天" : "每天 +\(account.signCoin) 金币")
                     .font(Theme.Typo.meta.monospacedDigit())
                     .foregroundStyle(Theme.textTertiary)
+                NavigationLink(value: MineRoute.signCalendar) {
+                    Text("完整日历")
+                        .font(Theme.Typo.meta.weight(.medium))
+                        .foregroundStyle(Theme.accent)
+                }
+                .buttonStyle(.pressable(scale: 0.95))
+                .accessibilityIdentifier("tasks.calendar")
             }
             HStack(spacing: 0) {
                 if !calendarDays.isEmpty {
@@ -473,6 +517,11 @@ struct AnimeTasksView: View {
                             .frame(maxWidth: .infinity)
                     }
                 }
+            }
+            if let remain = account.signCalendar?.nextMilestoneRemainDays, remain > 0 {
+                Text("再连续签到 \(remain) 天可领取里程碑奖励")
+                    .font(Theme.Typo.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
             }
             if account.v1NeedsRelogin {
                 DesignNotice(symbol: AppIcon.alert.name, text: "积分与签到已切换新版接口，请退出后重新登录账号", warning: true)
@@ -588,6 +637,117 @@ struct AnimeTasksView: View {
         }
     }
 
+    private var welfareSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            if !welfareError.isEmpty {
+                DesignNotice(symbol: AppIcon.alert.name, text: welfareError, warning: true)
+            }
+            if !welfareNotice.isEmpty {
+                DesignNotice(symbol: AppIcon.success.name, text: welfareNotice)
+            }
+            SettingsSection(title: "福利活动") {
+                ForEach(Array(account.welfareActivities.enumerated()), id: \.element.id) { index, activity in
+                    if index > 0 { RowDivider(leading: Theme.Space.lg) }
+                    let isClaiming = claimingWelfareID == activity.id
+                    HStack(spacing: Theme.Space.md) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(activity.title)
+                                .font(Theme.Typo.row)
+                                .foregroundStyle(Theme.textPrimary)
+                            let meta = [activity.subtitle, activity.rewardLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+                            if !meta.isEmpty {
+                                Text(meta)
+                                    .font(Theme.Typo.meta)
+                                    .foregroundStyle(Theme.textTertiary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: Theme.Space.sm)
+                        if activity.claimed {
+                            Label("已领取", image: AppIcon.success.name)
+                                .font(Theme.Typo.meta)
+                                .foregroundStyle(Theme.textTertiary)
+                        } else {
+                            Button { claimWelfare(activity) } label: {
+                                HStack(spacing: 4) {
+                                    if isClaiming { ProgressView().controlSize(.mini).tint(Theme.onPrimary) }
+                                    Text(isClaiming ? "领取中" : "领取")
+                                }
+                                .font(Theme.Typo.meta.weight(.semibold))
+                                .foregroundStyle(Theme.onPrimary)
+                                .padding(.horizontal, 14)
+                                .frame(height: 32)
+                                .background(Theme.primaryAction, in: Capsule())
+                            }
+                            .buttonStyle(.pressable(scale: 0.95))
+                            .disabled(claimingWelfareID != nil)
+                        }
+                    }
+                    .padding(.horizontal, Theme.Space.lg)
+                    .padding(.vertical, Theme.Space.md)
+                    .frame(minHeight: 60)
+                }
+            }
+        }
+    }
+
+    private func inviteSection(_ invite: AnimeInviteInfo) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            GroupLabel(title: invite.activityTitle.isEmpty ? "邀请好友" : invite.activityTitle)
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                if !invite.myInviteCode.isEmpty {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("我的邀请码")
+                                .font(Theme.Typo.caption)
+                                .foregroundStyle(Theme.textTertiary)
+                            Text(invite.myInviteCode)
+                                .font(Theme.Typo.headline.monospaced())
+                                .foregroundStyle(Theme.textPrimary)
+                        }
+                        Spacer()
+                        Button("复制") {
+                            UIPasteboard.general.string = invite.myInviteCode
+                            inviteNotice = "已复制邀请码"
+                            Haptics.success()
+                        }
+                        .font(Theme.Typo.meta.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(Theme.surfaceHigh, in: Capsule())
+                    }
+                }
+                if !invite.hasBoundInviteCode {
+                    AccountField(
+                        label: "绑定好友邀请码",
+                        placeholder: "输入邀请码",
+                        text: $inviteInput,
+                        identifier: "tasks.inviteCode"
+                    ) {
+                        Button(action: bindInvite) {
+                            Text(bindingInvite ? "提交中" : "绑定")
+                                .font(Theme.Typo.meta.weight(.semibold))
+                                .foregroundStyle(Theme.onPrimary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 34)
+                                .background(Theme.primaryAction, in: Capsule())
+                        }
+                        .disabled(inviteInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || bindingInvite)
+                    }
+                }
+                if !inviteError.isEmpty {
+                    DesignNotice(symbol: AppIcon.alert.name, text: inviteError, warning: true)
+                }
+                if !inviteNotice.isEmpty {
+                    DesignNotice(symbol: AppIcon.success.name, text: inviteNotice)
+                }
+            }
+            .padding(Theme.Space.lg)
+            .surfaceCard()
+        }
+    }
+
     private func claim(_ task: AnimeTask) {
         taskError = ""
         claimingTaskID = task.id
@@ -597,6 +757,37 @@ struct AnimeTasksView: View {
                 _ = try await account.completeTask(task)
             } catch {
                 self.taskError = error.userMessage
+            }
+        }
+    }
+
+    private func claimWelfare(_ activity: AnimeWelfareActivity) {
+        welfareError = ""
+        welfareNotice = ""
+        claimingWelfareID = activity.id
+        Task {
+            defer { claimingWelfareID = nil }
+            do {
+                let result = try await account.claimWelfare(activityId: activity.id)
+                welfareNotice = result.message.isEmpty ? "领取成功" : result.message
+            } catch {
+                welfareError = error.userMessage
+            }
+        }
+    }
+
+    private func bindInvite() {
+        inviteError = ""
+        inviteNotice = ""
+        bindingInvite = true
+        Task {
+            defer { bindingInvite = false }
+            do {
+                let msg = try await account.bindInviteCode(inviteInput)
+                inviteNotice = msg
+                inviteInput = ""
+            } catch {
+                inviteError = error.userMessage
             }
         }
     }
@@ -829,6 +1020,15 @@ struct AnimeDiagnosticsView: View {
         "v1:/api/v1/app/client/vipCenter/wallet/info",
         "v1:/api/v1/app/client/vipCenter/signIn/calendar",
         "v1:/api/v1/app/client/vipCenter/signIn/rewardPreview",
+        "v1:/api/v1/app/client/vipCenter/signIn/doubleStatus",
+        "v1:/api/v1/app/client/vipCenter/info",
+        "v1:/api/v1/app/client/vipCenter/plans",
+        #"v1:/api/v1/app/client/vipCenter/coin/records|{"pageIndex":1,"pageSize":10}"#,
+        "v1:/api/v1/app/client/welfare/hub",
+        "v1:/api/v1/app/client/welfare/inviteInfo",
+        "v1:/api/v1/app/client/home/hot",
+        "v1:/api/v1/app/client/video/searchConfig",
+        #"v1:/api/v1/app/client/schedule/calendar|{"playDate":"2026-12-23","pageIndex":1,"pageSize":10}"#,
         #"v1:/api/v1/app/client/video/detail|{"videoId":"318186697634738205"}"#,
         #"v1:/api/v1/app/client/resolve/episodes|{"videoId":"318186697634738205","code":"cn"}"#,
         #"v1:/api/v1/app/client/resolve/qualities|{"videoId":"318186697634738205","code":"cn","episodeNum":1,"caps":["v2ts"],"prefetch":false}"#,

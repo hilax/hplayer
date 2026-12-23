@@ -1008,6 +1008,460 @@ final class AnimeZhuqueTests: XCTestCase {
         XCTAssertEqual(detail.episodeRefs(routeIndex: 0).first?.inferredEpisodeNum, 1)
     }
 
+    func testVipCenterPlansSubscribeCoinRecordsAndCardRedeem() async throws {
+        let secret = Data(testMasterSecret.utf8)
+        let bootstrapJPEG = try makeBootstrapJPEG(
+            configData: Data("""
+            {"masterSecret":"\(testMasterSecret)","signSecret":"\(testSignSecret)"}
+            """.utf8),
+            nowSeconds: testTimestamp
+        )
+        var capturedSubscribeBody: [String: Any] = [:]
+        var capturedStatusBody: [String: Any] = [:]
+        var capturedRecordsBody: [String: Any] = [:]
+
+        RoutedURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/resolve" {
+                return .json(["code": 200, "data": ["endpoints": ["polyvision": [["protocol": "https", "host": "api.test.local", "port": 443]]]]])
+            }
+            if path == "/api/v1/app/client/auth/bootstrap.jpg" {
+                return RoutedURLProtocol.Reply(status: 200, headers: ["Content-Type": "image/jpeg"], body: bootstrapJPEG)
+            }
+            if path == "/api/v1/app/client/vipCenter/info" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "isVip": true,
+                        "vipName": "VIP 会员",
+                        "currentLevelId": "315900100000000001",
+                        "expireTime": "2026-12-26T23:58:07+08:00",
+                        "coinBalance": 890,
+                        "downloadEnabled": true,
+                        "dailyDownloadLimit": 100,
+                        "maxConcurrent": 2,
+                        "maxDevices": 3,
+                        "maxSpeed": ["4k"],
+                        "tiers": [["levelId": "315900100000000001", "levelCode": 1, "name": "VIP 会员", "isCurrent": true]],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/vipCenter/plans" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "currentVipLevelId": "315900100000000001",
+                        "currentVipExpireAt": "2026-12-26T23:58:07+08:00",
+                        "groups": [[
+                            "levelId": "315900100000000001",
+                            "name": "VIP 会员",
+                            "dailyDownloadLimit": 100,
+                            "maxDevices": 3,
+                            "maxConcurrentDevices": 2,
+                            "plans": [
+                                ["id": "383592721225969664", "name": "VIP 会员 3天", "vipLevelId": "315900100000000001", "coinPrice": 600, "durationHours": 72, "badgeText": "推荐"],
+                                ["id": "383592721230163968", "name": "VIP 会员 1月", "vipLevelId": "315900100000000001", "coinPrice": 5500, "durationHours": 720],
+                            ],
+                        ]],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/vipCenter/subscribe" {
+                capturedSubscribeBody = (try? self.decryptRequestBody(request.httpBody ?? Data(), secret: secret)) ?? [:]
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "orderId": "394156731804078080",
+                        "status": 1,
+                        "coinDeducted": true,
+                        "vipGranted": true,
+                        "duplicate": false,
+                        "message": "购买成功",
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/vipCenter/subscribe/status" {
+                capturedStatusBody = (try? self.decryptRequestBody(request.httpBody ?? Data(), secret: secret)) ?? [:]
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "found": true,
+                        "orderId": "394156731804078080",
+                        "status": 1,
+                        "coinDeducted": true,
+                        "vipGranted": true,
+                        "planId": "383592721225969664",
+                        "payMethod": 3,
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/vipCenter/coin/records" {
+                capturedRecordsBody = (try? self.decryptRequestBody(request.httpBody ?? Data(), secret: secret)) ?? [:]
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "total": 2,
+                        "records": [
+                            ["id": "1", "amount": -600, "balance": 890, "type": 2, "typeName": "兑换VIP", "remark": "兑换VIP套餐", "createdAt": "2026-12-23T23:58:07+08:00"],
+                            ["id": "2", "amount": 120, "balance": 1490, "type": 1, "typeName": "每日签到", "remark": "连续签到", "createdAt": "2026-12-23T09:00:00+08:00"],
+                        ],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/vip/info" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": ["redeemType": 1, "faceValue": 7, "unit": 2, "coinAmount": 0, "status": 0, "expiredAt": 0],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/vip/redeem" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": ["coinAmount": 0, "duration": 7, "redeemType": 1, "unit": 2, "vipLevel": "VIP", "message": "卡密兑换成功"],
+                ], secret: secret)
+            }
+            return RoutedURLProtocol.Reply(status: 404)
+        }
+
+        let tokenStore = InMemoryTokenStore()
+        tokenStore.accessToken = "tok-vip"
+        let client = AnimeZhuqueClient(
+            session: RoutedURLProtocol.session(),
+            tokenStore: tokenStore,
+            legacyTokenProvider: { nil },
+            bootstrapNodes: ["http://resolve.test.local:8080"],
+            fallbackHosts: [],
+            nowProvider: { Date(timeIntervalSince1970: TimeInterval(self.testTimestamp)) }
+        )
+
+        let info = try await client.fetchVipCenterInfo()
+        XCTAssertTrue(info.isVip)
+        XCTAssertEqual(info.formattedExpireDate, "2026-12-26")
+        XCTAssertEqual(info.coinBalance, 890)
+        XCTAssertEqual(info.dailyDownloadLimit, 100)
+
+        let plansResp = try await client.fetchVipPlans()
+        XCTAssertEqual(plansResp.groups.count, 1)
+        XCTAssertEqual(plansResp.groups[0].plans.count, 2)
+        XCTAssertEqual(plansResp.groups[0].plans[0].durationLabel, "3 天")
+        XCTAssertEqual(plansResp.groups[0].plans[1].durationLabel, "1 个月")
+
+        let sub = try await client.subscribeVipWithCoins(planId: "383592721225969664", idempotencyKey: "idem-abc-123")
+        XCTAssertEqual(capturedSubscribeBody["payMethod"] as? Int, 3, "金币兑换必须传 payMethod = 3")
+        XCTAssertEqual(capturedSubscribeBody["planId"] as? String, "383592721225969664")
+        XCTAssertEqual(capturedSubscribeBody["idempotencyKey"] as? String, "idem-abc-123")
+        XCTAssertTrue(sub.vipGranted)
+        XCTAssertTrue(sub.coinDeducted)
+        XCTAssertEqual(sub.orderId, "394156731804078080")
+
+        let status = try await client.fetchSubscribeStatus(orderId: sub.orderId)
+        XCTAssertEqual(capturedStatusBody["orderId"] as? String, "394156731804078080")
+        XCTAssertNil(capturedStatusBody["idempotencyKey"], "未传 idempotencyKey 时不应附带该字段")
+        XCTAssertTrue(status.found)
+        XCTAssertEqual(status.payMethod, 3)
+
+        let ledger = try await client.fetchCoinRecords(flow: "out", page: 1, pageSize: 20)
+        XCTAssertEqual(capturedRecordsBody["flow"] as? String, "out")
+        XCTAssertEqual(ledger.total, 2)
+        XCTAssertEqual(ledger.records.first?.amount, -600)
+        XCTAssertEqual(ledger.records.first?.typeName, "兑换VIP")
+
+        let cardInfo = try await client.fetchCardRedeemInfo(cardKey: "TEST-KEY")
+        XCTAssertEqual(cardInfo.summaryText, "卡密面值：7 天")
+        let cardRes = try await client.redeemCard(cardKey: "TEST-KEY")
+        XCTAssertEqual(cardRes.message, "卡密兑换成功")
+    }
+
+    func testFullCalendarMilestonesDoubleStatusWelfareAndInvite() async throws {
+        let cal = AnimeSignInCalendar(json: [
+            "todaySigned": true,
+            "continuousSignDays": 10,
+            "currentDay": 10,
+            "nextReward": 120,
+            "cycleDays": 30,
+            "ladderMode": "continuous",
+            "pendingBreak": false,
+            "nextMilestoneRemainDays": 15,
+            "makeupTargetDay": 9,
+            "milestones": [
+                ["day": 25, "rewardType": "vip_hours", "amount": 24, "durationMinutes": 1440],
+                ["day": 48, "rewardType": "coin", "amount": 500],
+            ],
+            "days": (1...10).map { d in
+                ["day": d, "coins": d < 4 ? 30 : (d < 7 ? 60 : 120), "signed": d != 9, "isToday": d == 10, "isMilestone": d == 10]
+            },
+        ])
+        XCTAssertEqual(cal.cycleDays, 30)
+        XCTAssertEqual(cal.days.count, 10)
+        XCTAssertEqual(cal.nextMilestoneRemainDays, 15)
+        XCTAssertEqual(cal.makeupTargetDay, 9)
+        XCTAssertEqual(cal.milestones.count, 2)
+        XCTAssertEqual(cal.milestones[0].rewardLabel, "+24 小时会员")
+        XCTAssertEqual(cal.milestones[1].rewardLabel, "+500 金币")
+
+        let signRes = AnimeSignInResult(json: [
+            "success": true,
+            "message": "签到成功",
+            "rewardAmount": 120,
+            "newSignDays": 10,
+            "doubleCoin": ["coins": 120],
+            "milestoneReward": ["day": 10, "levelName": "VIP体验"],
+        ])
+        XCTAssertEqual(signRes.doubleCoin, 120)
+        XCTAssertEqual(signRes.milestoneRewardText, "第 10 天里程碑：VIP体验")
+
+        let secret = Data(testMasterSecret.utf8)
+        let bootstrapJPEG = try makeBootstrapJPEG(
+            configData: Data("""
+            {"masterSecret":"\(testMasterSecret)","signSecret":"\(testSignSecret)"}
+            """.utf8),
+            nowSeconds: testTimestamp
+        )
+        RoutedURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/resolve" {
+                return .json(["code": 200, "data": ["endpoints": ["polyvision": [["protocol": "https", "host": "api.test.local", "port": 443]]]]])
+            }
+            if path == "/api/v1/app/client/auth/bootstrap.jpg" {
+                return RoutedURLProtocol.Reply(status: 200, headers: ["Content-Type": "image/jpeg"], body: bootstrapJPEG)
+            }
+            if path == "/api/v1/app/client/vipCenter/signIn/doubleStatus" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "success": true,
+                        "dateKey": 20261224,
+                        "status": "available",
+                        "taskCode": "sign_double",
+                        "doubleReward": ["rewardAmount": 120, "rewardType": 1],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/vipCenter/signIn/makeup" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": ["success": true, "message": "补签成功", "rewardAmount": 60, "newSignDays": 11],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/welfare/hub" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "totalActivities": 1,
+                        "activities": [[
+                            "id": "act-1",
+                            "title": "新版本见面礼",
+                            "subtitle": "领取 200 金币",
+                            "activityType": 1,
+                            "rewardType": 1,
+                            "rewardAmount": 200,
+                            "claimed": false,
+                        ]],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/welfare/claim" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": ["success": true, "message": "已发放 200 金币", "rewardType": 1, "rewardAmount": 200],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/welfare/inviteInfo" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "hasInviteActivity": true,
+                        "activityTitle": "邀请送会员",
+                        "myInviteCode": "HP8888",
+                        "hasBoundInviteCode": false,
+                        "totalInvited": 3,
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/welfare/bindInviteCode" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": ["success": true, "message": "绑定成功"],
+                ], secret: secret)
+            }
+            return RoutedURLProtocol.Reply(status: 404)
+        }
+
+        let tokenStore = InMemoryTokenStore()
+        tokenStore.accessToken = "tok-welfare"
+        let client = AnimeZhuqueClient(
+            session: RoutedURLProtocol.session(),
+            tokenStore: tokenStore,
+            legacyTokenProvider: { nil },
+            bootstrapNodes: ["http://resolve.test.local:8080"],
+            fallbackHosts: [],
+            nowProvider: { Date(timeIntervalSince1970: TimeInterval(self.testTimestamp)) }
+        )
+
+        let ds = try await client.fetchSignInDoubleStatus()
+        XCTAssertEqual(ds.rewardAmount, 120)
+        XCTAssertEqual(ds.status, "available")
+
+        let makeup = try await client.makeupSignIn(targetDay: 9)
+        XCTAssertTrue(makeup.success)
+        XCTAssertEqual(makeup.newSignDays, 11)
+
+        let hub = try await client.fetchWelfareHub()
+        XCTAssertEqual(hub.activities.count, 1)
+        XCTAssertEqual(hub.activities[0].rewardLabel, "+200 金币")
+
+        let claim = try await client.claimWelfareActivity(activityId: "act-1")
+        XCTAssertEqual(claim.rewardAmount, 200)
+
+        let invite = try await client.fetchInviteInfo()
+        XCTAssertEqual(invite.myInviteCode, "HP8888")
+        XCTAssertEqual(invite.totalInvited, 3)
+
+        let bindMsg = try await client.bindInviteCode("FRIEND1")
+        XCTAssertEqual(bindMsg, "绑定成功")
+    }
+
+    func testScheduleCalendarHomeHotRecommendAndSearchConfig() async throws {
+        let secret = Data(testMasterSecret.utf8)
+        let bootstrapJPEG = try makeBootstrapJPEG(
+            configData: Data("""
+            {"masterSecret":"\(testMasterSecret)","signSecret":"\(testSignSecret)"}
+            """.utf8),
+            nowSeconds: testTimestamp
+        )
+        RoutedURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/resolve" {
+                return .json(["code": 200, "data": ["endpoints": ["polyvision": [["protocol": "https", "host": "api.test.local", "port": 443]]]]])
+            }
+            if path == "/api/v1/app/client/auth/bootstrap.jpg" {
+                return RoutedURLProtocol.Reply(status: 200, headers: ["Content-Type": "image/jpeg"], body: bootstrapJPEG)
+            }
+            if path == "/api/v1/app/client/schedule/calendar" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "data": [[
+                            "playDate": "2026-12-23",
+                            "updateTime": "18:40",
+                            "videoCalendarData": [[
+                                "videoId": "318186697634738205",
+                                "videoName": "仙逆",
+                                "channelId": "316207250154283008",
+                                "coverUrl": "https://example.com/xianni.jpg",
+                                "episodeNum": "172",
+                                "updateDesc": "周日18:40更",
+                                "year": 2023,
+                            ]],
+                        ]],
+                        "channels": [["channelId": "316207250154283008", "name": "国漫", "count": 1]],
+                        "pageinfo": ["total": 1],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/home/hot" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "hotPlay": [
+                            "title": "热播榜",
+                            "items": [[
+                                "rank": 1,
+                                "playCount": 99999,
+                                "hotScore": 100,
+                                "video": ["id": "318186697634738205", "title": "仙逆", "score": 8.4],
+                            ]],
+                        ],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/home/recommend" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "guessYouLike": [
+                            "videos": [["id": "318186654005588011", "title": "恋爱与选举与巧克力", "score": 8.0]],
+                            "pageinfo": ["total": 1],
+                        ],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/video/searchConfig" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "defaultKeyword": "仙逆",
+                        "hotSearchData": [
+                            "title": "热搜榜",
+                            "items": [[
+                                "rank": 1,
+                                "heatValue": 50000,
+                                "trendType": "up",
+                                "video": ["id": "318186697634738205", "title": "仙逆"],
+                            ]],
+                        ],
+                    ],
+                ], secret: secret)
+            }
+            if path == "/api/v1/app/client/video/searchSuggest" {
+                return self.encryptedReply([
+                    "code": 200,
+                    "success": true,
+                    "data": [
+                        "videos": [["id": "318186697634738205", "title": "仙逆"]],
+                    ],
+                ], secret: secret)
+            }
+            return RoutedURLProtocol.Reply(status: 404)
+        }
+
+        let client = AnimeZhuqueClient(
+            session: RoutedURLProtocol.session(),
+            tokenStore: InMemoryTokenStore(),
+            legacyTokenProvider: { nil },
+            bootstrapNodes: ["http://resolve.test.local:8080"],
+            fallbackHosts: [],
+            nowProvider: { Date(timeIntervalSince1970: TimeInterval(self.testTimestamp)) }
+        )
+
+        let cal = try await client.fetchV1ScheduleCalendar(playDate: "2026-12-23")
+        XCTAssertEqual(cal.total, 1)
+        XCTAssertEqual(cal.channels.first?.name, "国漫")
+        XCTAssertEqual(cal.days.first?.items.first?.name, "仙逆")
+        XCTAssertEqual(cal.days.first?.items.first?.continu, "周日18:40更")
+
+        let hot = try await client.fetchV1HomeHot()
+        XCTAssertEqual(hot.count, 1)
+        XCTAssertEqual(hot.first?.id, 318186697634738205)
+
+        let rec = try await client.fetchV1HomeRecommend()
+        XCTAssertEqual(rec.items.first?.id, 318186654005588011)
+
+        let sc = try await client.fetchV1SearchConfig()
+        XCTAssertEqual(sc.defaultKeyword, "仙逆")
+        XCTAssertEqual(sc.items.first?.heatValue, 50000)
+
+        let suggest = try await client.fetchV1SearchSuggest(keyword: "仙")
+        XCTAssertEqual(suggest.first?.name, "仙逆")
+    }
+
     // MARK: - 测试辅助
 
     private final class InMemoryTokenStore: AnimeZhuqueTokenStore {

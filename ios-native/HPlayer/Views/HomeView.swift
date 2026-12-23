@@ -306,6 +306,9 @@ private struct HomeNavigationShell<Content: View>: View {
                 .navigationDestination(for: AnimeBrowseRoute.self) { route in
                     AnimeBrowseView(route: route)
                 }
+                .navigationDestination(for: AnimeScheduleRoute.self) { _ in
+                    AnimeScheduleCalendarView()
+                }
                 .navigationDestination(for: JuzhiDetailRoute.self) { route in
                     JuzhiDetailView(route: route).id(route.dramaId)
                 }
@@ -373,6 +376,12 @@ private struct HomeNavigationShell<Content: View>: View {
                         AnimeWatchlistView()
                     case .tasks:
                         AnimeTasksView()
+                    case .vipCenter:
+                        AnimeVipCenterView()
+                    case .coinRecords:
+                        AnimeCoinRecordsView()
+                    case .signCalendar:
+                        AnimeSignInCalendarView()
                     case .messages:
                         AnimeMessagesView()
                     case .signIn(let mode):
