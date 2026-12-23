@@ -9,9 +9,10 @@ struct RootView: View {
         HomeView(appState: appState)
             .task {
                 PlayerWarmup.prepare()
-                async let auth: Void = appState.checkAuth()
-                async let accountRefresh: Void = AnimeAccount.shared.refreshIfNeeded()
-                _ = await (auth, accountRefresh)
+                let authTask = Task { await appState.checkAuth() }
+                let accountTask = Task { await AnimeAccount.shared.refreshIfNeeded() }
+                await authTask.value
+                await accountTask.value
             }
             .onOpenURL { url in
                 guard url.scheme?.lowercased() == "magnet" else { return }

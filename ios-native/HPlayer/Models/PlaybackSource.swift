@@ -5,6 +5,29 @@ struct PlaybackQualityItem: Identifiable, Hashable, Codable {
     let id: String
     let title: String
     let url: URL
+    var qualityCode: String?
+    var isVipOnly: Bool
+
+    init(id: String, title: String, url: URL, qualityCode: String? = nil, isVipOnly: Bool = false) {
+        self.id = id
+        self.title = title
+        self.url = url
+        self.qualityCode = qualityCode
+        self.isVipOnly = isVipOnly
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, url, qualityCode, isVipOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        url = try c.decode(URL.self, forKey: .url)
+        qualityCode = try c.decodeIfPresent(String.self, forKey: .qualityCode)
+        isVipOnly = try c.decodeIfPresent(Bool.self, forKey: .isVipOnly) ?? false
+    }
 }
 
 /// 播放源：既可以直接是一个 URL，也可以是 115 网盘里的文件，或带有画质档位的在线流。

@@ -40,10 +40,12 @@ final class HomeOnlineFeed: ObservableObject {
         }
         loading = true
         defer { loading = false }
-        async let hot = try? AnimeClient.shared.fetchVideoList(sort: "hits", limit: 12, page: 1)
-        async let fresh = try? AnimeClient.shared.fetchVideoList(sort: "addtime", limit: 12, page: 1)
-        async let heroes = try? AnimeClient.shared.fetchBanners()
-        let (hotResult, freshResult, bannerResult) = await (hot, fresh, heroes)
+        let hotTask = Task { try? await AnimeClient.shared.fetchVideoList(sort: "hits", limit: 12, page: 1) }
+        let freshTask = Task { try? await AnimeClient.shared.fetchVideoList(sort: "addtime", limit: 12, page: 1) }
+        let heroesTask = Task { try? await AnimeClient.shared.fetchBanners() }
+        let hotResult = await hotTask.value
+        let freshResult = await freshTask.value
+        let bannerResult = await heroesTask.value
         if let hotResult, !hotResult.items.isEmpty {
             trending = hotResult.items
             if hotResult.total > 0 { trendingTotal = hotResult.total }

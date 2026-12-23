@@ -23,20 +23,52 @@ struct AnimeDanmaku: Identifiable, Hashable {
 
     init?(json: [String: Any]) {
         let rawID = json["id"].map { "\($0)" } ?? UUID().uuidString
-        let point = AnimeJSON.double(json["time_point"]) ?? 0
-        guard let content = json["content"] as? String, !content.isEmpty else { return nil }
-        var text = content
+        let point = AnimeJSON.double(json["time_point"] ?? json["time"]) ?? 0
+        var text = ""
         var color: UInt32?
-        if let data = content.data(using: .utf8),
-           let inner = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            text = (inner["content"] as? String) ?? content
-            if let value = AnimeJSON.double(inner["color"]), value > 0, value <= Double(UInt32.max) {
+
+        if let v1Text = json["text"] as? String, !v1Text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            text = v1Text
+            if let hex = json["color"] as? String {
+                color = Self.parseHexColor(hex)
+            } else if let value = AnimeJSON.double(json["color"]), value > 0, value <= Double(UInt32.max) {
                 color = UInt32(value)
             }
+        } else if let content = json["content"] as? String, !content.isEmpty {
+            text = content
+            if let data = content.data(using: .utf8),
+               let inner = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                text = (inner["content"] as? String) ?? content
+                if let value = AnimeJSON.double(inner["color"]), value > 0, value <= Double(UInt32.max) {
+                    color = UInt32(value)
+                } else if let hex = inner["color"] as? String {
+                    color = Self.parseHexColor(hex)
+                }
+            }
+        } else {
+            return nil
         }
+
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         self.init(id: rawID, time: point / 1000, text: text, color: color)
+    }
+
+    static func parseHexColor(_ raw: String) -> UInt32? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("#") {
+            trimmed.removeFirst()
+        } else if trimmed.lowercased().hasPrefix("0x") {
+            trimmed = String(trimmed.dropFirst(2))
+        }
+        guard let value = UInt32(trimmed, radix: 16) else { return nil }
+        if trimmed.count == 6 {
+            return 0xFF00_0000 | value
+        }
+        if trimmed.count == 8 {
+            return value
+        }
+        return nil
     }
 
     static func list(from data: Any) -> [AnimeDanmaku] {
@@ -114,24 +146,24 @@ struct AnimeComment: Identifiable, Hashable {
         guard let content = AnimeJSON.string(json, ["comments", "content", "comment", "text", "body"]),
               !content.isEmpty else { return nil }
         id = AnimeJSON.string(json, ["id", "cid", "comment_id"]) ?? UUID().uuidString
-        userName = AnimeJSON.string(json, ["user_name", "username", "nickname", "nick_name", "uname", "name"])
-            ?? AnimeJSON.string(user, ["user_name", "username", "nickname", "nick_name", "name"]) ?? "动漫用户"
+        userName = AnimeJSON.string(json, ["userNickname", "user_name", "username", "nickname", "nick_name", "uname", "name"])
+            ?? AnimeJSON.string(user, ["userNickname", "user_name", "username", "nickname", "nick_name", "name"]) ?? "动漫用户"
         self.content = content
-        time = AnimeComment.displayTime(AnimeJSON.string(json, ["created_at", "create_time", "createtime", "addtime", "time", "updated_at"]) ?? "")
-        likes = AnimeJSON.int(json, ["likes", "like", "like_num", "likes_count", "like_count", "zan", "up", "hits"]) ?? 0
+        time = AnimeComment.displayTime(AnimeJSON.string(json, ["createdAt", "created_at", "create_time", "createtime", "addtime", "time", "updatedAt", "updated_at"]) ?? "")
+        likes = AnimeJSON.int(json, ["likeCount", "likes", "like", "like_num", "likes_count", "like_count", "zan", "up", "hits"]) ?? 0
         let replyList = (json["sub"] as? [Any]) ?? (json["children"] as? [Any]) ?? (json["replies"] as? [Any])
-        replies = AnimeJSON.int(json, ["children_total", "sub_count", "reply_count", "replies_count", "child_count", "subcount", "reply_num"]) ?? replyList?.count ?? 0
-        pinned = kind == .top || (AnimeJSON.int(json, ["istop"]) ?? 0) > 0
+        replies = AnimeJSON.int(json, ["replyCount", "children_total", "sub_count", "reply_count", "replies_count", "child_count", "subcount", "reply_num"]) ?? replyList?.count ?? 0
+        pinned = kind == .top || (AnimeJSON.int(json, ["isTop", "istop"]) ?? 0) > 0
         hot = kind == .hot
-        vip = AnimeJSON.bool(json["isvip"])
+        vip = (AnimeJSON.int(json, ["userVipLevel"]) ?? 0) > 0 || AnimeJSON.bool(json["isvip"])
         role = AnimeJSON.string(((json["roles"] as? [[String: Any]]) ?? []).first ?? [:], ["group_name"]) ?? ""
         numericID = AnimeJSON.int(json, ["id", "cid", "comment_id"]) ?? 0
-        liked = AnimeJSON.bool(json["islike"])
-        let parsedLastID = AnimeJSON.int(json, ["last_id"]) ?? 0
+        liked = AnimeJSON.bool(json["isLiked"]) || AnimeJSON.bool(json["islike"])
+        let parsedLastID = AnimeJSON.int(json, ["replyToCommentId", "parentId", "last_id"]) ?? 0
         lastID = parsedLastID
         children = ((json["children"] as? [[String: Any]]) ?? []).compactMap { AnimeComment(json: $0, kind: .list) }
         // 顶层评论 last_id 为 0；回复里 last_name 是被回复的人
-        replyTo = parsedLastID > 0 ? (AnimeJSON.string(json, ["last_name"]) ?? "") : ""
+        replyTo = parsedLastID > 0 ? (AnimeJSON.string(json, ["replyToUserNickname", "replyToNickname", "last_name"]) ?? "") : ""
     }
 
     /// 在根评论的回复详情页里，直接回复楼主时不必每条都写「回复 楼主：」，只保留对楼中楼的「回复 某人：」。

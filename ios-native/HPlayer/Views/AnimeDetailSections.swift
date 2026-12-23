@@ -20,9 +20,10 @@ struct AnimeCommentsPage: View {
 struct AnimeCommentPreview {
     static func load(vid: Int) async -> [AnimeComment]? {
         guard !InterfacePreview.active else { return [] }
-        async let top = try? AnimeClient.shared.fetchComments(.top, vid: vid)
-        async let hot = try? AnimeClient.shared.fetchComments(.hot, vid: vid)
-        let (pinned, hotPage) = await (top, hot)
+        let topTask = Task { try? await AnimeClient.shared.fetchComments(.top, vid: vid) }
+        let hotTask = Task { try? await AnimeClient.shared.fetchComments(.hot, vid: vid) }
+        let pinned = await topTask.value
+        let hotPage = await hotTask.value
         var list = (pinned?.items ?? []) + (hotPage?.items ?? [])
         if list.isEmpty {
             guard let latest = try? await AnimeClient.shared.fetchComments(.list, vid: vid, page: 1) else {

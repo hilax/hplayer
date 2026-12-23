@@ -36,11 +36,260 @@ final class AnimePlaybackResolver {
 
     // MARK: - 主解析入口
 
-    /// 按集数现取播放地址：先拿播放凭证，再解析真实流。
-    /// 播放器里切集、自动连播、从「继续观看」回来都走这里，每次都是新鲜地址。
-    func resolve(episode ref: AnimeEpisodeRef) async throws -> AnimeResolvedStream {
+    /// 按集数现取播放地址：优先走新版 ZhuQue v1（resolve.episodes -> resolve.qualities -> resolve.exchange），
+    /// 若为尚未映射的旧版 ID 或非业务错误（如客户端解析脚本），回退到旧版链路。
+    func resolve(
+        episode ref: AnimeEpisodeRef,
+        preferredQuality: String? = nil,
+        client: AnimeZhuqueClient = .shared
+    ) async throws -> AnimeResolvedStream {
+        let videoId = await client.resolveV1VideoId(for: ref.animeId)
+        if let videoId {
+            do {
+                return try await resolveViaV1(
+                    videoId: videoId,
+                    ref: ref,
+                    preferredQuality: preferredQuality,
+                    client: client
+                )
+            } catch let serverErr as AnimeClientError {
+                if case .serverError(let code, _) = serverErr, code == 4032 || code == 4213 {
+                    throw serverErr
+                }
+                if ref.animeId >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                    throw serverErr
+                }
+            } catch {
+                if ref.animeId >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                    throw error
+                }
+            }
+        } else if ref.animeId >= AnimeZhuqueClient.v1SnowflakeThreshold {
+            throw AnimePlaybackError.noPlayableURL
+        }
+
         let cred = try await AnimeClient.shared.fetchPlayCredential(id: ref.animeId, play: ref.play, part: ref.part)
         return try await resolve(playCode: cred.url, title: ref.episodeTitle)
+    }
+
+    func resolveViaV1(
+        videoId: String,
+        ref: AnimeEpisodeRef,
+        preferredQuality: String? = nil,
+        client: AnimeZhuqueClient = .shared,
+        playlistDirectory: URL? = nil
+    ) async throws -> AnimeResolvedStream {
+        var code = ref.play
+        var epNum = ref.inferredEpisodeNum
+        var refreshedEpisodes = false
+
+        if code.isEmpty || epNum == nil {
+            let episodes = try await client.fetchResolveEpisodes(videoId: videoId, code: "")
+            refreshedEpisodes = true
+            if let matched = Self.matchEpisode(in: episodes, part: ref.part, preferredCode: code, preferredNum: epNum) {
+                code = matched.code
+                epNum = matched.episodeNum
+            } else if let first = episodes.first {
+                code = first.code
+                epNum = first.episodeNum
+            }
+        }
+
+        let targetEpNum = epNum ?? 1
+        var qResp: AnimeV1QualitiesResponse
+        do {
+            qResp = try await client.fetchResolveQualities(
+                videoId: videoId,
+                code: code,
+                episodeNum: targetEpNum,
+                caps: AnimeZhuqueClient.defaultPlaybackCaps,
+                prefetch: false
+            )
+            if (qResp.qualities.isEmpty || qResp.exchangeToken.isEmpty) && !refreshedEpisodes {
+                throw AnimePlaybackError.noPlayableURL
+            }
+        } catch {
+            guard !refreshedEpisodes else { throw error }
+            let episodes = try await client.fetchResolveEpisodes(videoId: videoId, code: "")
+            guard let matched = Self.matchEpisode(in: episodes, part: ref.part, preferredCode: code, preferredNum: epNum) ?? episodes.first else {
+                throw error
+            }
+            code = matched.code
+            epNum = matched.episodeNum
+            qResp = try await client.fetchResolveQualities(
+                videoId: videoId,
+                code: code,
+                episodeNum: matched.episodeNum,
+                caps: AnimeZhuqueClient.defaultPlaybackCaps,
+                prefetch: false
+            )
+        }
+
+        guard !qResp.qualities.isEmpty, !qResp.exchangeToken.isEmpty else {
+            throw AnimePlaybackError.noPlayableURL
+        }
+
+        let resolvedEpNum = epNum ?? targetEpNum
+        let chosen = Self.pickQuality(from: qResp.qualities, preferred: preferredQuality)
+        let exchanged = try await client.resolvePlayableExchange(
+            videoId: videoId,
+            code: code,
+            episodeNum: resolvedEpNum,
+            quality: chosen.quality,
+            exchangeToken: qResp.exchangeToken,
+            caps: AnimeZhuqueClient.defaultPlaybackCaps,
+            prefetch: false,
+            playlistDirectory: playlistDirectory
+        )
+
+        let context = AnimeV1PlaybackContext(
+            videoId: videoId,
+            code: code,
+            episodeNum: resolvedEpNum,
+            activeQuality: chosen.quality,
+            exchangeToken: qResp.exchangeToken,
+            exchangeTokenExpiresAtMs: qResp.expiresAt,
+            qualities: qResp.qualities
+        )
+        let items = qResp.qualities.map { option in
+            PlaybackQualityItem(
+                id: option.quality,
+                title: option.menuTitle,
+                url: exchanged.url,
+                qualityCode: option.quality,
+                isVipOnly: option.isVipOnly
+            )
+        }
+        return AnimeResolvedStream(
+            url: exchanged.url,
+            headers: ["User-Agent": ""],
+            format: exchanged.format,
+            title: ref.episodeTitle,
+            qualityTitle: chosen.menuTitle,
+            qualities: items,
+            v1Context: context
+        )
+    }
+
+    func switchV1Quality(
+        to qualityCode: String,
+        context: AnimeV1PlaybackContext,
+        title: String,
+        client: AnimeZhuqueClient = .shared,
+        playlistDirectory: URL? = nil
+    ) async throws -> AnimeResolvedStream {
+        var exchangeToken = context.exchangeToken
+        var expiresAt = context.exchangeTokenExpiresAtMs
+        var qualities = context.qualities
+        let nowMs = client.currentTimestampMs
+
+        if exchangeToken.isEmpty || (expiresAt > 0 && nowMs + 15_000 >= expiresAt) {
+            let fresh = try await client.fetchResolveQualities(
+                videoId: context.videoId,
+                code: context.code,
+                episodeNum: context.episodeNum,
+                caps: AnimeZhuqueClient.defaultPlaybackCaps,
+                prefetch: false
+            )
+            guard !fresh.exchangeToken.isEmpty else {
+                throw AnimePlaybackError.noPlayableURL
+            }
+            exchangeToken = fresh.exchangeToken
+            expiresAt = fresh.expiresAt
+            if !fresh.qualities.isEmpty {
+                qualities = fresh.qualities
+            }
+        }
+
+        let exchanged = try await client.resolvePlayableExchange(
+            videoId: context.videoId,
+            code: context.code,
+            episodeNum: context.episodeNum,
+            quality: qualityCode,
+            exchangeToken: exchangeToken,
+            caps: AnimeZhuqueClient.defaultPlaybackCaps,
+            prefetch: false,
+            playlistDirectory: playlistDirectory
+        )
+
+        let activeOption = qualities.first(where: { $0.quality == qualityCode })
+        let updatedContext = AnimeV1PlaybackContext(
+            videoId: context.videoId,
+            code: context.code,
+            episodeNum: context.episodeNum,
+            activeQuality: qualityCode,
+            exchangeToken: exchangeToken,
+            exchangeTokenExpiresAtMs: expiresAt,
+            qualities: qualities
+        )
+        let items = qualities.map { option in
+            PlaybackQualityItem(
+                id: option.quality,
+                title: option.menuTitle,
+                url: exchanged.url,
+                qualityCode: option.quality,
+                isVipOnly: option.isVipOnly
+            )
+        }
+        return AnimeResolvedStream(
+            url: exchanged.url,
+            headers: ["User-Agent": ""],
+            format: exchanged.format,
+            title: title,
+            qualityTitle: activeOption?.menuTitle ?? qualityCode.uppercased(),
+            qualities: items,
+            v1Context: updatedContext
+        )
+    }
+
+    func refreshV1StreamURL(
+        context: AnimeV1PlaybackContext,
+        client: AnimeZhuqueClient = .shared
+    ) async throws -> URL {
+        let refreshed = try await switchV1Quality(
+            to: context.activeQuality,
+            context: context,
+            title: "",
+            client: client
+        )
+        return refreshed.url
+    }
+
+    private static func pickQuality(from qualities: [AnimeV1QualityOption], preferred: String?) -> AnimeV1QualityOption {
+        if let preferred, !preferred.isEmpty,
+           let match = qualities.first(where: { $0.quality == preferred }) {
+            return match
+        }
+        if let defaultFree = qualities.first(where: { $0.isDefault && !$0.isVipOnly }) {
+            return defaultFree
+        }
+        if let firstFree = qualities.first(where: { !$0.isVipOnly }) {
+            return firstFree
+        }
+        return qualities.first(where: \.isDefault) ?? qualities[0]
+    }
+
+    private static func matchEpisode(
+        in episodes: [AnimeV1Episode],
+        part: String,
+        preferredCode: String,
+        preferredNum: Int?
+    ) -> AnimeV1Episode? {
+        if !preferredCode.isEmpty {
+            if let exact = episodes.first(where: { $0.code == preferredCode && ($0.displayName == part || $0.episodeName == part) }) {
+                return exact
+            }
+            if let preferredNum, let byNum = episodes.first(where: { $0.code == preferredCode && $0.episodeNum == preferredNum }) {
+                return byNum
+            }
+        }
+        if let exact = episodes.first(where: { $0.displayName == part || $0.episodeName == part }) {
+            return exact
+        }
+        if let preferredNum, let byNum = episodes.first(where: { $0.episodeNum == preferredNum }) {
+            return byNum
+        }
+        return nil
     }
 
     func resolve(playCode: String, title: String = "") async throws -> AnimeResolvedStream {
@@ -262,7 +511,11 @@ final class AnimePlaybackResolver {
 
     // MARK: - 域名重写规则
 
-    private func applyRewrites(_ urlString: String) -> String {
+    func applyRewrites(_ urlString: String) -> String {
+        Self.applyRewrites(urlString)
+    }
+
+    static func applyRewrites(_ urlString: String) -> String {
         var u = urlString
         u = u.replacingOccurrences(of: "play.ddmm.hzhcbkj.cn", with: "m3bkbfdm.hzhcbkj.cn")
         u = u.replacingOccurrences(of: "new.ddmm.hzhcbkj.cn", with: "m3bkbfdm.hzhcbkj.cn")

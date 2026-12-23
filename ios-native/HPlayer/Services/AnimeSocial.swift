@@ -20,7 +20,7 @@ final class AnimeLikeStore: ObservableObject {
         ["vid": vid, "id": commentID, "like": like]
     }
 
-    /// 点赞 / 取消点赞（`POST /app/vod_comment/likes`，按协议传 `like: true/false`）
+    /// 点赞 / 取消点赞（新版 ZhuQue v1 优先，旧版回退 `POST /app/vod_comment/likes`）
     func toggle(_ comment: AnimeComment, vid: Int) async throws {
         let id = comment.numericID
         guard id > 0, !pending.contains(id) else { return }
@@ -30,8 +30,12 @@ final class AnimeLikeStore: ObservableObject {
         pending.insert(id)
         defer { pending.remove(id) }
         do {
-            try await AnimeClient.shared.perform("/app/vod_comment/likes", method: "POST",
-                                                 body: Self.likeBody(vid: vid, commentID: id, like: after.liked))
+            if AnimeZhuqueClient.shared.hasUserToken, id >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                try await AnimeZhuqueClient.shared.likeV1Comment(commentId: String(id), like: after.liked)
+            } else {
+                try await AnimeClient.shared.perform("/app/vod_comment/likes", method: "POST",
+                                                     body: Self.likeBody(vid: vid, commentID: id, like: after.liked))
+            }
             Haptics.select()
         } catch {
             overrides[id] = before
@@ -97,9 +101,27 @@ enum AnimeSocial {
         return body
     }
 
-    /// 发评论 / 回复（`POST /app/vod_comment/create`）。顶层评论 `last_id = 0`；回复时为被回复那条的 `id`。
+    /// 发评论 / 回复（优先新版 ZhuQue v1 `comment/create`，回退旧版 `POST /app/vod_comment/create`）。
     @discardableResult
     static func postComment(vid: Int, text: String, replyTo: AnimeComment?, captcha: AnimeCaptcha?, answer: String) async throws -> Int {
+        if AnimeZhuqueClient.shared.hasUserToken,
+           let videoId = await AnimeZhuqueClient.shared.resolveV1VideoId(for: vid),
+           (replyTo == nil || (replyTo?.numericID ?? 0) >= AnimeZhuqueClient.v1SnowflakeThreshold) {
+            let parentId = (replyTo?.numericID ?? 0) > 0 ? String(replyTo!.numericID) : ""
+            let rootId: String
+            if let replyTo, replyTo.lastID > 0 {
+                rootId = String(replyTo.lastID)
+            } else {
+                rootId = parentId
+            }
+            return try await AnimeZhuqueClient.shared.createV1Comment(
+                videoId: videoId,
+                content: text,
+                parentId: parentId,
+                rootId: rootId,
+                replyToCommentId: parentId
+            )
+        }
         let body = createBody(vid: vid, text: text, replyTo: replyTo, captcha: captcha, answer: answer)
         let data = try await AnimeClient.shared.perform("/app/vod_comment/create", method: "POST", body: body)
         return (data as? [String: Any]).flatMap { AnimeJSON.int($0, ["id"]) } ?? 0

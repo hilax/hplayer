@@ -153,21 +153,35 @@ final class DanmakuStore: ObservableObject {
         }
     }
 
-    /// 发一条弹幕（`POST /app/danmu/`）。content 和拉取时一样是 JSON 字符串：{"color": ARGB, "content": 文本}。
+    /// 发一条弹幕：优先走新版 ZhuQue v1 `comment/send`，未登录新版或未映射 ID 时回退旧版 `POST /app/danmu/`。
     /// 发成功后马上插到当前时间点，带「自己发的」描边。
     func send(text: String, color: UInt32, at time: Double, captcha: AnimeCaptcha?, answer: String) async throws {
         guard case .anime(let ref) = source else { throw AnimeClientError.emptyData }
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let inner = try JSONSerialization.data(withJSONObject: ["color": Int(color), "content": cleaned])
         let point = max(0, Int(time * 1000))
-        var body: [String: Any] = ["vid": ref.animeId, "play": ref.play, "part": ref.part,
-                                   "content": String(decoding: inner, as: UTF8.self), "time_point": point]
-        if let captcha {
-            body["uuid"] = captcha.uuid
-            body["dots"] = answer.trimmingCharacters(in: .whitespaces)
+        let id: String
+        if AnimeZhuqueClient.shared.hasUserToken,
+           let videoId = await AnimeZhuqueClient.shared.resolveV1VideoId(for: ref.animeId) {
+            let colorHex = String(format: "#%06X", color & 0x00FF_FFFF)
+            id = try await AnimeZhuqueClient.shared.sendV1Danmaku(
+                videoId: videoId,
+                playerCode: ref.play,
+                episodeNum: ref.inferredEpisodeNum ?? 1,
+                content: cleaned,
+                timeOffsetMs: point,
+                colorHex: colorHex
+            )
+        } else {
+            let inner = try JSONSerialization.data(withJSONObject: ["color": Int(color), "content": cleaned])
+            var body: [String: Any] = ["vid": ref.animeId, "play": ref.play, "part": ref.part,
+                                       "content": String(decoding: inner, as: UTF8.self), "time_point": point]
+            if let captcha {
+                body["uuid"] = captcha.uuid
+                body["dots"] = answer.trimmingCharacters(in: .whitespaces)
+            }
+            let data = try await AnimeClient.shared.perform("/app/danmu/", method: "POST", body: body)
+            id = (data as? [String: Any]).flatMap { AnimeJSON.string($0, ["id"]) } ?? "mine-\(UUID().uuidString)"
         }
-        let data = try await AnimeClient.shared.perform("/app/danmu/", method: "POST", body: body)
-        let id = (data as? [String: Any]).flatMap { AnimeJSON.string($0, ["id"]) } ?? "mine-\(UUID().uuidString)"
         guard case .anime(let currentRef) = source, currentRef == ref else { return }
         // 稍微往后放一点，发完回到画面上正好从右边进来
         let item = AnimeDanmaku(id: id, time: time + 0.3, text: cleaned, color: color, mine: true)

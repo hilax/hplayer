@@ -106,7 +106,7 @@ final class AnimeClient {
     /// 写接口（登录、发弹幕、发评论）不能这样发，所以写之前保证已经锁定了节点。
     private func ensureRoute() async {
         if await AnimeEndpointCache.shared.target(for: host) != nil { return }
-        _ = try? await requestJSON(path: "/app/task/sign_rule")
+        _ = try? await requestJSON(path: "/app/channel?top-level=true")
     }
 
     /// 发一个请求并原样返回外壳（code / message / data），业务码交给调用方判断。
@@ -151,20 +151,37 @@ final class AnimeClient {
 
     // MARK: - 业务接口方法
 
-    /// 顶级频道分类列表
+    /// 顶级频道分类列表（优先新版 ZhuQue v1，失败时回退旧版）
     func fetchChannels() async throws -> [AnimeChannel] {
-        try await request(path: "/app/channel?top-level=true")
+        if let v1 = try? await AnimeZhuqueClient.shared.fetchV1Channels(), !v1.isEmpty {
+            return v1
+        }
+        return try await request(path: "/app/channel?top-level=true")
     }
 
-    /// 首页轮播图
+    /// 首页轮播图（优先新版 ZhuQue v1，失败时回退旧版）
     func fetchBanners() async throws -> [AnimeBanner] {
-        try await request(path: "/app/banners")
+        if let v1 = try? await AnimeZhuqueClient.shared.fetchV1Banners(), !v1.isEmpty {
+            return v1
+        }
+        return try await request(path: "/app/banners")
     }
 
-    /// 视频列表（支持分类与排序）。`filters` 是额外的筛选参数（type / year / area / isend），
-    /// 服务端认不认要看返回的条目——列表页会自己核对（见 AnimeFilterSupport）。
+    /// 视频列表（支持分类与排序）。优先新版 ZhuQue v1；若传入旧版小整数频道 ID 则直接走旧版。
     func fetchVideoList(channel: Int? = nil, sort: String = "weight", limit: Int = 18, page: Int = 1,
                         filters: [(name: String, value: String)] = []) async throws -> AnimeVideoListResult {
+        let isLegacyChannel = channel.map { $0 < AnimeZhuqueClient.v1SnowflakeThreshold } ?? false
+        if !isLegacyChannel {
+            if let v1 = try? await AnimeZhuqueClient.shared.fetchV1VideoList(
+                channel: channel,
+                sort: sort,
+                limit: limit,
+                page: page,
+                filters: filters
+            ), !v1.items.isEmpty || page > 1 {
+                return v1
+            }
+        }
         var queryItems: [String] = ["sort=\(sort)", "limit=\(limit)", "page=\(page)"]
         if let channel {
             queryItems.append("channel=\(channel)")
@@ -179,8 +196,12 @@ final class AnimeClient {
         return try await request(path: path)
     }
 
-    /// 关键词搜索
+    /// 关键词搜索（优先新版 ZhuQue v1，失败时回退旧版）
     func search(keyword: String, limit: Int = 20, page: Int = 1) async throws -> AnimeVideoListResult {
+        if let v1 = try? await AnimeZhuqueClient.shared.searchV1Videos(keyword: keyword, limit: limit, page: page),
+           !v1.items.isEmpty || page > 1 {
+            return v1
+        }
         guard let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             return AnimeVideoListResult(total: 0, items: [])
         }
@@ -188,16 +209,46 @@ final class AnimeClient {
         return try await request(path: path)
     }
 
-    /// 视频详情（含选集与多线路）
+    /// 视频详情（含选集与多线路；优先新版 ZhuQue v1 并保留传入的 id 以兼容旧追番与播放记录）
     func fetchDetail(id: Int) async throws -> AnimeVideoDetail {
         #if DEBUG
         if let preview = try await InterfacePreview.animeDetail(id: id) { return preview }
         #endif
+        if let v1Id = await AnimeZhuqueClient.shared.resolveV1VideoId(for: id) {
+            do {
+                let detail = try await AnimeZhuqueClient.shared.fetchV1VideoDetail(videoId: v1Id, preservedId: id)
+                if !detail.parts.isEmpty || id >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                    return detail
+                }
+            } catch {
+                if id >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                    throw error
+                }
+            }
+        } else if id >= AnimeZhuqueClient.v1SnowflakeThreshold {
+            throw AnimeClientError.emptyData
+        }
         return try await request(path: "/app/video/detail?id=\(id)")
     }
 
     /// 一段弹幕：按播放进度 60 秒一段拉取（毫秒时间点）。没有弹幕时返回空数组。
     func fetchDanmaku(id: Int, play: String, part: String, startMs: Int, endMs: Int) async throws -> [AnimeDanmaku] {
+        if let v1Id = await AnimeZhuqueClient.shared.resolveV1VideoId(for: id) {
+            let ref = AnimeEpisodeRef(animeId: id, seriesName: "", play: play, routeIndex: 0, part: part)
+            let epNum = ref.inferredEpisodeNum ?? 1
+            if let v1List = try? await AnimeZhuqueClient.shared.fetchV1Danmaku(
+                videoId: v1Id,
+                playerCode: play,
+                episodeNum: epNum,
+                timeFromMs: startMs,
+                timeToMs: endMs
+            ) {
+                return v1List
+            }
+            if id >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                return []
+            }
+        }
         guard let encodedPart = part.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let encodedPlay = play.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             throw AnimeClientError.invalidURL
@@ -209,6 +260,15 @@ final class AnimeClient {
 
     /// 评论：置顶（gettop）、高赞（gethitstop）、分页列表（getlist）。
     func fetchComments(_ kind: AnimeCommentKind, vid: Int, page: Int = 1, limit: Int = 20) async throws -> AnimeCommentPage {
+        if let v1Id = await AnimeZhuqueClient.shared.resolveV1VideoId(for: vid) {
+            do {
+                return try await AnimeZhuqueClient.shared.fetchV1Comments(videoId: v1Id, kind: kind, page: page, limit: limit)
+            } catch {
+                if vid >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                    throw error
+                }
+            }
+        }
         let path: String
         switch kind {
         case .top: path = "/app/vod_comment/gettop?vid=\(vid)"
@@ -232,8 +292,15 @@ final class AnimeClient {
         return "/app/vod_comment/getsublist?" + query.joined(separator: "&")
     }
 
-    /// 查看某条评论下的全部回复（游标分页：`theme_cid` 为父评论 ID，`marker` 为上一页最后一条回复的 ID）
-    func fetchSubComments(themeCommentID: Int, marker: Int? = nil, limit: Int = 20) async throws -> AnimeCommentPage {
+    /// 查看某条评论下的全部回复（新版 v1 按 page 分页；旧版按 `marker` 游标分页）
+    func fetchSubComments(themeCommentID: Int, marker: Int? = nil, limit: Int = 20, page: Int = 1) async throws -> AnimeCommentPage {
+        if themeCommentID >= AnimeZhuqueClient.v1SnowflakeThreshold {
+            return try await AnimeZhuqueClient.shared.fetchV1CommentReplies(
+                rootId: String(themeCommentID),
+                page: max(1, page),
+                limit: limit
+            )
+        }
         let path = Self.subCommentsPath(themeCommentID: themeCommentID, marker: marker, limit: limit)
         let data = try await requestJSON(path: path)
         let records = AnimeJSON.records(in: data)

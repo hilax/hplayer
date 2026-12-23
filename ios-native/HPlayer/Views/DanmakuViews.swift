@@ -884,9 +884,10 @@ struct AnimeCommentsView: View {
             loading = true
             defer { loading = false }
             do {
-                let first = try await AnimeClient.shared.fetchSubComments(themeCommentID: root.numericID, marker: nil, limit: 20)
+                let first = try await AnimeClient.shared.fetchSubComments(themeCommentID: root.numericID, marker: nil, limit: 20, page: 1)
                 guard loadedVid == vid else { return }
                 latest = first.items
+                page = 1
                 totalCount = first.total ?? totalCount
                 nextMarker = first.items.last?.numericID
                 exhausted = first.rawCount < 20 || first.items.isEmpty || (first.total != nil && first.items.count >= first.total!)
@@ -914,17 +915,21 @@ struct AnimeCommentsView: View {
         #endif
         loading = true
         defer { loading = false }
-        async let topPage = try? AnimeClient.shared.fetchComments(.top, vid: vid)
-        async let hotPage = try? AnimeClient.shared.fetchComments(.hot, vid: vid)
+        let topTask = Task { try? await AnimeClient.shared.fetchComments(.top, vid: vid) }
+        let hotTask = Task { try? await AnimeClient.shared.fetchComments(.hot, vid: vid) }
         let first: AnimeCommentPage
         do {
             first = try await AnimeClient.shared.fetchComments(.list, vid: vid, page: 1)
         } catch {
-            _ = await (topPage, hotPage)
+            topTask.cancel()
+            hotTask.cancel()
+            _ = await topTask.value
+            _ = await hotTask.value
             self.error = error.userMessage
             return
         }
-        let (top, hotList) = await (topPage, hotPage)
+        let top = await topTask.value
+        let hotList = await hotTask.value
         guard loadedVid == vid else { return }
         pinned = top?.items ?? []
         hot = hotList?.items ?? []
@@ -939,6 +944,23 @@ struct AnimeCommentsView: View {
     private func loadMore() async {
         guard !loading, !loadingMore, !exhausted else { return }
         if let root {
+            if root.numericID >= AnimeZhuqueClient.v1SnowflakeThreshold {
+                guard page > 0 else { return }
+                loadingMore = true
+                defer { loadingMore = false }
+                let next = page + 1
+                guard let result = try? await AnimeClient.shared.fetchSubComments(themeCommentID: root.numericID, marker: nil, limit: 20, page: next),
+                      loadedVid == vid else { return }
+                let known = Set(latest.map(\.id))
+                let added = result.items.filter { !known.contains($0.id) }
+                latest += added
+                page = next
+                totalCount = result.total ?? totalCount
+                if added.isEmpty || result.rawCount < 20 || (totalCount != nil && latest.count >= totalCount!) {
+                    exhausted = true
+                }
+                return
+            }
             guard let marker = nextMarker, marker > 0 else { return }
             loadingMore = true
             defer { loadingMore = false }

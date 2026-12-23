@@ -142,8 +142,8 @@ struct SettingsView: View {
                 Spacer(minLength: 0)
             }
             HStack(spacing: 0) {
-                stat("\(account.user?.coin ?? 0)", "金币")
-                stat("\(account.user?.signDays ?? 0)", "连续签到")
+                stat("\(account.displayCoin)", "金币")
+                stat("\(account.displaySignDays)", "连续签到")
                 stat("\(account.totalUnread)", "未读消息")
             }
             .padding(.top, Theme.Space.md)

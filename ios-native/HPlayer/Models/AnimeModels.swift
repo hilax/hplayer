@@ -305,12 +305,22 @@ struct AnimePlayRoute: Identifiable, Codable, Hashable {
     let playZh: String
     let singleClarityDisplay: Int?
     let part: [String]
+    var episodeNums: [Int]? = nil
 
     enum CodingKeys: String, CodingKey {
         case play
         case playZh = "play_zh"
         case singleClarityDisplay = "single_clarity_display"
         case part
+        case episodeNums = "episode_nums"
+    }
+
+    init(play: String, playZh: String, singleClarityDisplay: Int? = nil, part: [String], episodeNums: [Int]? = nil) {
+        self.play = play
+        self.playZh = playZh
+        self.singleClarityDisplay = singleClarityDisplay
+        self.part = part
+        self.episodeNums = episodeNums
     }
 }
 
@@ -342,6 +352,25 @@ struct AnimeResolvedStream: Equatable {
     let title: String
     let qualityTitle: String
     let qualities: [PlaybackQualityItem]
+    let v1Context: AnimeV1PlaybackContext?
+
+    init(
+        url: URL,
+        headers: [String: String],
+        format: String,
+        title: String,
+        qualityTitle: String,
+        qualities: [PlaybackQualityItem],
+        v1Context: AnimeV1PlaybackContext? = nil
+    ) {
+        self.url = url
+        self.headers = headers
+        self.format = format
+        self.title = title
+        self.qualityTitle = qualityTitle
+        self.qualities = qualities
+        self.v1Context = v1Context
+    }
 }
 
 // MARK: - 选集身份
@@ -354,14 +383,39 @@ struct AnimeResolvedStream: Equatable {
 struct AnimeEpisodeRef: Identifiable, Hashable, Codable {
     let animeId: Int
     let seriesName: String
-    /// 线路代码，例如 newup-jp
+    /// 线路代码，例如 newup-jp / cn
     let play: String
     let routeIndex: Int
     /// 集数原文，例如「第01集」
     let part: String
+    /// 新版 ZhuQue v1 集序号（可选，用于精确匹配 resolve.qualities / resolve.exchange）
+    var episodeNum: Int? = nil
 
     var id: String { "anime|\(animeId)|\(play)|\(part)" }
     var episodeTitle: String { "\(seriesName) \(part)" }
+
+    /// 优先用接口返回的 episodeNum，否则从「第01集」/「172」等标题里提取正整数序号。
+    var inferredEpisodeNum: Int? {
+        if let episodeNum, episodeNum > 0 { return episodeNum }
+        let range = NSRange(part.startIndex..<part.endIndex, in: part)
+        guard let regex = try? NSRegularExpression(pattern: #"\d+"#),
+              let match = regex.firstMatch(in: part, options: [], range: range),
+              let swiftRange = Range(match.range, in: part),
+              let value = Int(part[swiftRange]),
+              value > 0 else {
+            return nil
+        }
+        return value
+    }
+
+    init(animeId: Int, seriesName: String, play: String, routeIndex: Int, part: String, episodeNum: Int? = nil) {
+        self.animeId = animeId
+        self.seriesName = seriesName
+        self.play = play
+        self.routeIndex = routeIndex
+        self.part = part
+        self.episodeNum = episodeNum
+    }
 
     /// 记下最后看的一集和线路，回到详情页时选中它。播放器里切集也走这里，
     /// 否则在播放器里连播了几集、退出后详情页还停在最初那一集。
@@ -381,9 +435,10 @@ extension AnimeVideoDetail {
         guard parts.indices.contains(index) else { return [] }
         let route = parts[index]
         var seen: Set<String> = []
-        return route.part.compactMap { part in
+        return route.part.enumerated().compactMap { offset, part in
             guard !part.isEmpty, seen.insert(part).inserted else { return nil }
-            return AnimeEpisodeRef(animeId: id, seriesName: name, play: route.play, routeIndex: index, part: part)
+            let epNum = (route.episodeNums?.indices.contains(offset) == true) ? route.episodeNums?[offset] : nil
+            return AnimeEpisodeRef(animeId: id, seriesName: name, play: route.play, routeIndex: index, part: part, episodeNum: epNum)
         }
     }
 }

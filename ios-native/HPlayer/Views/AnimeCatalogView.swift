@@ -125,9 +125,10 @@ struct AnimeCatalogView: View {
             .scrollIndicators(.hidden)
             .ignoresSafeArea(edges: .top)
             .refreshable {
-                async let feed: Void = online.refresh()
-                async let channels: Void = store.reload()
-                _ = await (feed, channels)
+                let feedTask = Task { await online.refresh() }
+                let channelsTask = Task { await store.reload() }
+                await feedTask.value
+                await channelsTask.value
             }
         }
         .background(Theme.pageBackground.ignoresSafeArea())

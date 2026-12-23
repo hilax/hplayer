@@ -20,6 +20,7 @@ struct PlayerView: View {
     /// 换画质只重开流，不改 current——改了 id 就变，选集会认不出当前集，还会再触发一次加载。
     @State private var animeQualities: [PlaybackQualityItem] = []
     @State private var animeHeaders: [String: String] = [:]
+    @State private var animeV1Context: AnimeV1PlaybackContext?
     /// 橘汁当前影片的完整播放源信息：详情页进来时命中内存缓存，从继续观看进来时后台拉取，用于画质菜单直接切换播放源。
     @State private var juzhiDetail: JuzhiVideoDetail?
     @State private var juzhiDetailDramaId: Int?
@@ -388,7 +389,7 @@ struct PlayerView: View {
         let session = appState.sessionID
         var activeSource = source
         resetDirectQualities()
-        loading = true; error = ""; animeQualities = []; animeHeaders = [:]; selectedQuality = ""; selectedQualityID = ""
+        loading = true; error = ""; animeQualities = []; animeHeaders = [:]; animeV1Context = nil; selectedQuality = ""; selectedQualityID = ""
         defer { if isCurrentRequest(request, source: activeSource, session: session) { loading = false } }
         let resume = tracksHistory ? RecentStore.shared.position(for: source) : nil
         if tracksHistory { recordWhenPresented(source) }
@@ -421,10 +422,14 @@ struct PlayerView: View {
                 guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 animeQualities = resolved.qualities
                 animeHeaders = resolved.headers
+                animeV1Context = resolved.v1Context
                 selectedQuality = resolved.qualityTitle
+                let refresher: (() async throws -> URL)? = resolved.v1Context.map { ctx in
+                    { try await AnimePlaybackResolver.shared.refreshV1StreamURL(context: ctx) }
+                }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
-                                  title: ref.episodeTitle, deferAutoPlay: hold)
+                                  refreshURL: refresher, title: ref.episodeTitle, deferAutoPlay: hold)
                 }
             case .juzhi(let ref):
                 ref.rememberAsLastWatched()
@@ -698,11 +703,57 @@ struct PlayerView: View {
             }
         }
 
-        // 动漫画质切换：档位是这一集解析出来的，直接换地址重开，不用再解析一次。
-        // current 不动，所以不会触发 .task(id:) 再加载一遍。
+        // 动漫画质切换：v1 模式下按需向服务端重新兑换新画质地址（并保留当前播放进度及 4032 会员提示）；
+        // 旧版模式直接切换预解析地址。current 不动，所以不会触发 .task(id:) 再加载一遍。
         if case .anime = source {
-            guard let chosen = animeQualities.first(where: { "online-\($0.id)" == id }),
-                  chosen.title != selectedQuality else { return nil }
+            guard let chosen = animeQualities.first(where: { "online-\($0.id)" == id }) else { return nil }
+            if let ctx = animeV1Context {
+                let targetCode = chosen.qualityCode ?? chosen.id
+                if targetCode == ctx.activeQuality, !loading, error.isEmpty, playback.error.isEmpty, playback.canRetryInPlace {
+                    return nil
+                }
+                let request = UUID()
+                requestID = request
+                let session = appState.sessionID
+                let preservePosition = playback.canRetryInPlace
+                let savedPosition = preservePosition || !tracksHistory ? nil : RecentStore.shared.position(for: source)
+                loading = true; error = ""
+                defer { if isCurrentRequest(request, source: source, session: session) { loading = false } }
+                do {
+                    let switched = try await AnimePlaybackResolver.shared.switchV1Quality(
+                        to: targetCode,
+                        context: ctx,
+                        title: source.title
+                    )
+                    guard isCurrentRequest(request, source: source, session: session), !Task.isCancelled else { return nil }
+                    animeV1Context = switched.v1Context
+                    animeQualities = switched.qualities
+                    animeHeaders = switched.headers
+                    selectedQuality = switched.qualityTitle
+                    let refresher: (() async throws -> URL)? = switched.v1Context.map { newCtx in
+                        { try await AnimePlaybackResolver.shared.refreshV1StreamURL(context: newCtx) }
+                    }
+                    playback.open(
+                        switched.url,
+                        customHeaders: switched.headers,
+                        preservingPosition: preservePosition,
+                        startTime: savedPosition,
+                        refreshURL: refresher
+                    )
+                    return request
+                } catch {
+                    if isCurrentRequest(request, source: source, session: session), !Task.isCancelled {
+                        if playback.canRetryInPlace && playback.error.isEmpty {
+                            playback.notice = error.userMessage
+                        } else {
+                            self.error = error.userMessage
+                        }
+                    }
+                    return nil
+                }
+            }
+
+            guard chosen.title != selectedQuality else { return nil }
             let request = UUID()
             requestID = request
             let session = appState.sessionID

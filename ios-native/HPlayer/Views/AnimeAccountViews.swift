@@ -361,11 +361,13 @@ extension View {
 
 // MARK: - 任务中心
 
-/// 任务中心：金币余额 → 每日签到（7 天格子 + 签到按钮）→ 其余任务（只显示进度和奖励）。
+/// 任务中心：金币余额 → 每日签到（7 天格子 + 签到按钮）→ 其余任务（普通任务可直领，广告任务展示进度和奖励）。
 struct AnimeTasksView: View {
     @ObservedObject private var account = AnimeAccount.shared
     @State private var signing = false
+    @State private var claimingTaskID: String?
     @State private var error = ""
+    @State private var taskError = ""
 
     var body: some View {
         ScrollView {
@@ -373,10 +375,15 @@ struct AnimeTasksView: View {
                 coinCard.reveal(0)
                 signCard.reveal(1)
                 if !otherTasks.isEmpty {
-                    SettingsSection(title: "其他任务") {
-                        ForEach(Array(otherTasks.enumerated()), id: \.element.id) { index, task in
-                            if index > 0 { RowDivider(leading: Theme.Space.lg) }
-                            taskRow(task)
+                    VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                        if !taskError.isEmpty {
+                            DesignNotice(symbol: AppIcon.alert.name, text: taskError, warning: true)
+                        }
+                        SettingsSection(title: "其他任务") {
+                            ForEach(Array(otherTasks.enumerated()), id: \.element.id) { index, task in
+                                if index > 0 { RowDivider(leading: Theme.Space.lg) }
+                                taskRow(task)
+                            }
                         }
                     }
                     .reveal(2)
@@ -397,19 +404,29 @@ struct AnimeTasksView: View {
         .task { await account.loadTasks() }
     }
 
-    private var otherTasks: [AnimeTask] { account.tasks.filter { !$0.isSign } }
+    private var otherTasks: [AnimeTask] { account.tasks.filter { !$0.isSign && $0.entryVisible } }
 
     private var coinCard: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text("我的金币")
                     .font(Theme.Typo.meta)
                     .foregroundStyle(Theme.textSecondary)
-                Text("\(account.user?.coin ?? 0)")
+                Text("\(account.displayCoin)")
                     .font(.display(40))
                     .monospacedDigit()
                     .foregroundStyle(Theme.textPrimary)
                     .rollingNumber()
+                if let wallet = account.wallet, wallet.totalEarned > 0 {
+                    Text("累计获得 \(wallet.totalEarned)")
+                        .font(Theme.Typo.meta.monospacedDigit())
+                        .foregroundStyle(Theme.textTertiary)
+                }
+                if !account.redeemTargetLabel.isEmpty {
+                    Text(account.redeemTargetLabel)
+                        .font(Theme.Typo.meta)
+                        .foregroundStyle(Theme.textTertiary)
+                }
             }
             Spacer()
             Image(icon: .coin)
@@ -422,11 +439,12 @@ struct AnimeTasksView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// 连续签到天数映射到 7 天格子：已签的打勾，今天没签的是琥珀描边
+    /// 连续签到天数映射到 7 天格子：优先用新版 signIn/calendar 真实数据，缺失时回退按 streak 推算
     private var signCard: some View {
-        let streak = account.user?.signDays ?? 0
+        let streak = account.displaySignDays
         let signed = account.signedToday
-        let filled = signed ? ((streak - 1) % 7 + 1) : streak % 7
+        let calendarDays = account.signCalendar?.days ?? []
+        let filled = signed ? ((max(streak, 1) - 1) % 7 + 1) : streak % 7
         let today = signed ? filled - 1 : filled
         return VStack(alignment: .leading, spacing: Theme.Space.lg) {
             HStack(alignment: .firstTextBaseline) {
@@ -439,10 +457,25 @@ struct AnimeTasksView: View {
                     .foregroundStyle(Theme.textTertiary)
             }
             HStack(spacing: 0) {
-                ForEach(0..<7, id: \.self) { index in
-                    dayCell(index, done: index < filled, isToday: index == today)
+                if !calendarDays.isEmpty {
+                    ForEach(calendarDays.prefix(7)) { day in
+                        dayCell(
+                            dayNumber: day.day,
+                            done: day.signed || (day.isToday && signed),
+                            isToday: day.isToday,
+                            coins: day.coins
+                        )
                         .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    ForEach(0..<7, id: \.self) { index in
+                        dayCell(dayNumber: index + 1, done: index < filled, isToday: index == today, coins: nil)
+                            .frame(maxWidth: .infinity)
+                    }
                 }
+            }
+            if account.v1NeedsRelogin {
+                DesignNotice(symbol: AppIcon.alert.name, text: "积分与签到已切换新版接口，请退出后重新登录账号", warning: true)
             }
             if !error.isEmpty {
                 DesignNotice(symbol: AppIcon.alert.name, text: error, warning: true)
@@ -462,7 +495,7 @@ struct AnimeTasksView: View {
         .surfaceCard()
     }
 
-    private func dayCell(_ index: Int, done: Bool, isToday: Bool) -> some View {
+    private func dayCell(dayNumber: Int, done: Bool, isToday: Bool, coins: Int?) -> some View {
         VStack(spacing: 6) {
             ZStack {
                 if done {
@@ -477,22 +510,24 @@ struct AnimeTasksView: View {
                         .foregroundStyle(Theme.accent)
                 } else {
                     Circle().fill(Theme.surfaceRaised)
-                    Text("\(index + 1)")
+                    Text("\(dayNumber)")
                         .font(Theme.Typo.meta.monospacedDigit())
                         .foregroundStyle(Theme.textTertiary)
                 }
             }
             .frame(width: 36, height: 36)
-            Text("第 \(index + 1) 天")
-                .font(Theme.Typo.badge)
+            Text(coins.map { $0 > 0 ? "+\($0)" : "第 \(dayNumber) 天" } ?? "第 \(dayNumber) 天")
+                .font(Theme.Typo.badge.monospacedDigit())
                 .foregroundStyle(isToday ? Theme.accent : Theme.textTertiary)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("第 \(index + 1) 天，\(done ? "已签到" : (isToday ? "今天" : "未到"))")
+        .accessibilityLabel("第 \(dayNumber) 天\(coins.map { $0 > 0 ? "，奖励 \($0) 金币" : "" } ?? "")，\(done ? "已签到" : (isToday ? "今天" : "未到"))")
     }
 
     private func taskRow(_ task: AnimeTask) -> some View {
-        HStack(spacing: Theme.Space.md) {
+        let rewardText = task.rewardLabel
+        let isClaiming = claimingTaskID == task.id
+        return HStack(spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(task.title)
                     .font(Theme.Typo.row)
@@ -504,8 +539,8 @@ struct AnimeTasksView: View {
                     } else if !task.memo.isEmpty {
                         Text(task.memo).lineLimit(1)
                     }
-                    if task.coin > 0 {
-                        Text("+\(task.coin) 金币").monospacedDigit()
+                    if !rewardText.isEmpty {
+                        Text(rewardText).monospacedDigit()
                     }
                 }
                 .font(Theme.Typo.meta)
@@ -521,6 +556,21 @@ struct AnimeTasksView: View {
                 Label("已完成", image: AppIcon.success.name)
                     .font(Theme.Typo.meta)
                     .foregroundStyle(Theme.textTertiary)
+            } else if task.canClaimDirectly {
+                Button { claim(task) } label: {
+                    HStack(spacing: 4) {
+                        if isClaiming { ProgressView().controlSize(.mini).tint(Theme.onPrimary) }
+                        Text(isClaiming ? "领取中" : "领取")
+                    }
+                    .font(Theme.Typo.meta.weight(.semibold))
+                    .foregroundStyle(Theme.onPrimary)
+                    .padding(.horizontal, 14)
+                    .frame(height: 32)
+                    .background(Theme.primaryAction, in: Capsule())
+                }
+                .buttonStyle(.pressable(scale: 0.95))
+                .disabled(claimingTaskID != nil)
+                .accessibilityIdentifier("tasks.claim.\(task.taskCode)")
             }
         }
         .padding(.horizontal, Theme.Space.lg)
@@ -535,6 +585,19 @@ struct AnimeTasksView: View {
         Task {
             defer { signing = false }
             do { try await account.signToday() } catch { self.error = error.userMessage }
+        }
+    }
+
+    private func claim(_ task: AnimeTask) {
+        taskError = ""
+        claimingTaskID = task.id
+        Task {
+            defer { claimingTaskID = nil }
+            do {
+                _ = try await account.completeTask(task)
+            } catch {
+                self.taskError = error.userMessage
+            }
         }
     }
 }
@@ -759,10 +822,24 @@ struct AnimeDiagnosticsView: View {
         var id: String { path }
     }
 
-    private let probes = ["/app/users/info", "/app/task", "/app/task/sign_rule", "/app/messagebox",
-                          "/app/messagebox/reply?limit=5&page=1", "/app/messagebox/sys?limit=5&page=1",
-                          "/app/vod_comment/getsublist?theme_cid=264121&limit=5",
-                          "/app/vod_comment/captcha", "/app/config"].map(Probe.init)
+    private let probes = [
+        "v1:/api/v1/app/client/util/serverTime",
+        "v1:/api/v1/app/client/auth/userInfo",
+        "v1:/api/v1/app/client/vipCenter/task/list",
+        "v1:/api/v1/app/client/vipCenter/wallet/info",
+        "v1:/api/v1/app/client/vipCenter/signIn/calendar",
+        "v1:/api/v1/app/client/vipCenter/signIn/rewardPreview",
+        #"v1:/api/v1/app/client/video/detail|{"videoId":"318186697634738205"}"#,
+        #"v1:/api/v1/app/client/resolve/episodes|{"videoId":"318186697634738205","code":"cn"}"#,
+        #"v1:/api/v1/app/client/resolve/qualities|{"videoId":"318186697634738205","code":"cn","episodeNum":1,"caps":["v2ts"],"prefetch":false}"#,
+        "/app/users/info",
+        "/app/messagebox",
+        "/app/messagebox/reply?limit=5&page=1",
+        "/app/messagebox/sys?limit=5&page=1",
+        "/app/vod_comment/getsublist?theme_cid=264121&limit=5",
+        "/app/vod_comment/captcha",
+        "/app/config",
+    ].map(Probe.init)
     @State private var results: [String: String] = [:]
     @State private var running = false
 
@@ -777,7 +854,9 @@ struct AnimeDiagnosticsView: View {
                 }
                 .disabled(results.isEmpty)
             } footer: {
-                Text(AnimeSigner.shared.hasUserToken ? "当前带着登录令牌请求" : "当前没有登录，需要登录的接口会返回 50008")
+                let legacyStatus = AnimeSigner.shared.hasUserToken ? "已登录" : "未登录"
+                let v1Status = AnimeZhuqueClient.shared.hasUserToken ? "已登录" : "未登录"
+                Text("旧版令牌：\(legacyStatus) · 新版 v1 令牌：\(v1Status)")
             }
             ForEach(probes) { probe in
                 Section(probe.path) {
@@ -800,8 +879,22 @@ struct AnimeDiagnosticsView: View {
             defer { running = false }
             for probe in probes {
                 do {
-                    let envelope = try await AnimeClient.shared.call(probe.path)
-                    results[probe.path] = Self.pretty(envelope.raw)
+                    if probe.path.hasPrefix("v1:") {
+                        let spec = String(probe.path.dropFirst(3))
+                        let parts = spec.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+                        let v1Path = String(parts[0])
+                        var params: [String: Any] = [:]
+                        if parts.count == 2,
+                           let bodyData = String(parts[1]).data(using: .utf8),
+                           let parsed = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+                            params = parsed
+                        }
+                        let raw = try await AnimeZhuqueClient.shared.probeRaw(path: v1Path, params: params, attachAuth: true)
+                        results[probe.path] = Self.pretty(raw)
+                    } else {
+                        let envelope = try await AnimeClient.shared.call(probe.path)
+                        results[probe.path] = Self.pretty(envelope.raw)
+                    }
                 } catch {
                     results[probe.path] = "请求失败：\(error.userMessage)"
                 }
