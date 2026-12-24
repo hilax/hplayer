@@ -8,7 +8,6 @@ struct AnimeVipRedeemContent: View {
     @ObservedObject private var account = AnimeAccount.shared
     let loading: Bool
     let onReload: () async -> Void
-    var onEarnMore: (() -> Void)? = nil
 
     @State private var confirmingPlan: AnimeVipPlan?
     @State private var pendingIdempotencyKey = ""
@@ -36,24 +35,20 @@ struct AnimeVipRedeemContent: View {
             plansSection
             cardRedeemSection
         }
-        .confirmationDialog(
+        .alert(
             "确认使用金币兑换",
             isPresented: Binding(
                 get: { confirmingPlan != nil },
                 set: { if !$0 { confirmingPlan = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            if let plan = confirmingPlan {
-                Button("消耗 \(plan.coinPrice) 金币兑换「\(plan.name)」") {
-                    redeem(plan, idempotencyKey: pendingIdempotencyKey)
-                }
+            presenting: confirmingPlan
+        ) { plan in
+            Button("消耗 \(plan.coinPrice) 金币兑换「\(plan.name)」") {
+                redeem(plan, idempotencyKey: pendingIdempotencyKey)
             }
             Button("取消", role: .cancel) { confirmingPlan = nil }
-        } message: {
-            if let plan = confirmingPlan {
-                Text("当前余额 \(account.displayCoin) 金币，兑换后剩余 \(max(0, account.displayCoin - plan.coinPrice)) 金币。")
-            }
+        } message: { plan in
+            Text("当前余额 \(account.displayCoin) 金币，兑换后剩余 \(max(0, account.displayCoin - plan.coinPrice)) 金币。")
         }
     }
 
@@ -93,33 +88,7 @@ struct AnimeVipRedeemContent: View {
                     }
                 }
             }
-            if let onEarnMore, hasUnaffordablePlans(groups) {
-                Button(action: onEarnMore) {
-                    HStack(spacing: Theme.Space.sm) {
-                        Image(icon: .checkIn)
-                            .font(.scaled(15, weight: Theme.iconWeight))
-                            .foregroundStyle(Theme.accent)
-                        Text("金币不够？去做任务签到赚更多金币")
-                            .font(Theme.Typo.meta.weight(.medium))
-                            .foregroundStyle(Theme.textSecondary)
-                        Spacer()
-                        Image(icon: .forward)
-                            .font(.scaled(12, weight: .semibold))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                    .padding(.horizontal, Theme.Space.lg)
-                    .frame(minHeight: 46)
-                    .surfaceCard()
-                }
-                .buttonStyle(.pressable(scale: 0.985))
-                .accessibilityIdentifier("vip.earnMore")
-            }
         }
-    }
-
-    private func hasUnaffordablePlans(_ groups: [AnimeVipPlanGroup]) -> Bool {
-        let balance = account.displayCoin
-        return groups.contains { group in group.plans.contains { $0.coinPrice > balance } }
     }
 
     private func groupFootnote(_ group: AnimeVipPlanGroup) -> String {
@@ -162,18 +131,19 @@ struct AnimeVipRedeemContent: View {
                 pendingIdempotencyKey = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
                 confirmingPlan = plan
             } label: {
-                HStack(spacing: 4) {
-                    if isRedeeming {
-                        ProgressView().controlSize(.mini).tint(Theme.onPrimary)
+                Text(affordable ? "兑换" : "差 \(shortfall)")
+                    .monospacedDigit()
+                    .opacity(isRedeeming ? 0 : 1)
+                    .overlay {
+                        if isRedeeming {
+                            ProgressView().controlSize(.mini).tint(Theme.onPrimary)
+                        }
                     }
-                    Text(isRedeeming ? "兑换中" : (affordable ? "兑换" : "差 \(shortfall)"))
-                        .monospacedDigit()
-                }
-                .font(Theme.Typo.meta.weight(.semibold))
-                .foregroundStyle(affordable ? Theme.onPrimary : Theme.textMuted)
-                .padding(.horizontal, 14)
-                .frame(height: 34)
-                .background(affordable ? Theme.primaryAction : Theme.surfaceHigh, in: Capsule())
+                    .font(Theme.Typo.meta.weight(.semibold))
+                    .foregroundStyle(affordable ? Theme.onPrimary : Theme.textMuted)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .background(affordable ? Theme.primaryAction : Theme.surfaceHigh, in: Capsule())
             }
             .buttonStyle(.pressable(scale: 0.95))
             .disabled(!affordable || redeemingPlanID != nil)
@@ -301,22 +271,7 @@ struct AnimeVipRedeemContent: View {
 // MARK: - 金币收支明细
 
 struct AnimeCoinRecordsView: View {
-    enum Flow: String, CaseIterable, Identifiable {
-        case all = ""
-        case income = "in"
-        case expense = "out"
-        var id: String { rawValue }
-        var title: String {
-            switch self {
-            case .all: return "全部"
-            case .income: return "收入"
-            case .expense: return "支出"
-            }
-        }
-    }
-
     @ObservedObject private var account = AnimeAccount.shared
-    @State private var flow: Flow = .all
     @State private var records: [AnimeCoinRecord] = []
     @State private var page = 0
     @State private var exhausted = false
@@ -328,14 +283,6 @@ struct AnimeCoinRecordsView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                Picker("明细筛选", selection: $flow) {
-                    ForEach(Flow.allCases) { item in
-                        Text(item.title).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("coin.flow")
-
                 if records.isEmpty {
                     Group {
                         if loading {
@@ -384,7 +331,7 @@ struct AnimeCoinRecordsView: View {
         .toolbar(.visible, for: .navigationBar)
         .designScreen("anime-coin-records")
         .refreshable { await reload() }
-        .task(id: flow) { await reload() }
+        .task { await reload() }
     }
 
     private func recordRow(_ record: AnimeCoinRecord) -> some View {
@@ -431,16 +378,13 @@ struct AnimeCoinRecordsView: View {
         guard !loading, !exhausted, !InterfacePreview.active else { return }
         loading = true
         defer { loading = false }
-        let requestedFlow = flow
         do {
-            let next = try await account.loadCoinRecords(flow: requestedFlow.rawValue, page: page + 1, pageSize: pageSize)
-            guard requestedFlow == flow else { return }
+            let next = try await account.loadCoinRecords(flow: "", page: page + 1, pageSize: pageSize)
             let known = Set(records.map(\.id))
             records += next.records.filter { !known.contains($0.id) }
             page += 1
             exhausted = next.records.count < pageSize || records.count >= next.total
         } catch {
-            guard requestedFlow == flow else { return }
             self.error = error.userMessage
             exhausted = true
         }

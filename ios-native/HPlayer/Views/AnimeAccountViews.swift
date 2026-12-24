@@ -376,9 +376,14 @@ struct AnimeTasksView: View {
         }
     }
 
+    private struct AlertPrompt: Identifiable {
+        let id = UUID()
+        let title: String
+        let message: String
+    }
+
     @ObservedObject private var account = AnimeAccount.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var tabNamespace
 
     @State private var selectedSection: Section
     @State private var vipLoading = false
@@ -387,12 +392,9 @@ struct AnimeTasksView: View {
     @State private var claimingWelfareID: String?
     @State private var inviteInput = ""
     @State private var bindingInvite = false
-    @State private var welfareNotice = ""
-    @State private var welfareError = ""
     @State private var inviteNotice = ""
     @State private var inviteError = ""
-    @State private var error = ""
-    @State private var taskError = ""
+    @State private var taskAlert: AlertPrompt?
 
     init(initialSection: Section = .tasks) {
         _selectedSection = State(initialValue: initialSection)
@@ -401,7 +403,7 @@ struct AnimeTasksView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                heroCard.reveal(0)
+                heroCard
 
                 if account.v1NeedsRelogin {
                     DesignNotice(
@@ -411,7 +413,7 @@ struct AnimeTasksView: View {
                     )
                 }
 
-                sectionSwitcher.reveal(1)
+                sectionSwitcher
 
                 Group {
                     if selectedSection == .tasks {
@@ -419,13 +421,10 @@ struct AnimeTasksView: View {
                     } else {
                         AnimeVipRedeemContent(
                             loading: vipLoading,
-                            onReload: { await loadVipData() },
-                            onEarnMore: { selectSection(.tasks) }
+                            onReload: { await loadVipData() }
                         )
                     }
                 }
-                .id(selectedSection)
-                .transition(.opacity.combined(with: .offset(y: 6)))
             }
             .frame(maxWidth: 620)
             .frame(maxWidth: .infinity)
@@ -441,27 +440,21 @@ struct AnimeTasksView: View {
         .designScreen("anime-tasks")
         .refreshable { await loadAll() }
         .task { await loadAll() }
+        .alert(
+            taskAlert?.title ?? "",
+            isPresented: Binding(
+                get: { taskAlert != nil },
+                set: { if !$0 { taskAlert = nil } }
+            ),
+            presenting: taskAlert
+        ) { _ in
+            Button("知道了", role: .cancel) { taskAlert = nil }
+        } message: { prompt in
+            Text(prompt.message)
+        }
     }
 
     private var otherTasks: [AnimeTask] { account.tasks.filter { !$0.isSign && $0.entryVisible } }
-
-    private var hasPendingTaskBadge: Bool {
-        if !account.signedToday { return true }
-        if account.welfareActivities.contains(where: { !$0.claimed }) { return true }
-        return otherTasks.contains(where: { !$0.finished && $0.canClaimDirectly })
-    }
-
-    private var cheapestAffordablePlan: AnimeVipPlan? {
-        let balance = account.displayCoin
-        let allPlans = (account.vipPlans?.groups ?? []).flatMap(\.plans)
-        return allPlans
-            .filter { $0.coinPrice > 0 && $0.coinPrice <= balance }
-            .min(by: { $0.coinPrice < $1.coinPrice })
-    }
-
-    private var hasRedeemBadge: Bool {
-        !account.displayIsVip && cheapestAffordablePlan != nil
-    }
 
     private var entitlementTags: [String] {
         guard let info = account.vipInfo else { return [] }
@@ -475,9 +468,7 @@ struct AnimeTasksView: View {
     private func selectSection(_ section: Section) {
         guard selectedSection != section else { return }
         Haptics.select()
-        withAnimation(reduceMotion ? nil : Motion.snappy) {
-            selectedSection = section
-        }
+        selectedSection = section
     }
 
     private func loadAll() async {
@@ -534,7 +525,6 @@ struct AnimeTasksView: View {
                         .font(.display(32))
                         .monospacedDigit()
                         .foregroundStyle(Theme.textPrimary)
-                        .rollingNumber()
                     Text("可用金币")
                         .font(Theme.Typo.caption)
                         .foregroundStyle(Theme.textTertiary)
@@ -608,7 +598,6 @@ struct AnimeTasksView: View {
         HStack(spacing: 4) {
             ForEach(Section.allCases) { section in
                 let isSelected = selectedSection == section
-                let showDot = section == .tasks ? (hasPendingTaskBadge && !isSelected) : (hasRedeemBadge && !isSelected)
                 Button {
                     selectSection(section)
                 } label: {
@@ -616,23 +605,13 @@ struct AnimeTasksView: View {
                         Image(icon: section == .tasks ? .checkIn : .sparkles)
                             .font(.scaled(14, weight: Theme.iconWeight))
                         Text(section.title)
-                            .font(Theme.Typo.meta.weight(isSelected ? .semibold : .medium))
-                        if showDot {
-                            Circle()
-                                .fill(Theme.accent)
-                                .frame(width: 6, height: 6)
-                        }
+                            .font(Theme.Typo.meta.weight(.semibold))
                     }
                     .foregroundStyle(isSelected ? Theme.onPrimary : Theme.textSecondary)
                     .frame(maxWidth: .infinity)
                     .frame(height: 38)
-                    .background {
-                        if isSelected {
-                            Capsule()
-                                .fill(Theme.primaryAction)
-                                .matchedGeometryEffect(id: "tasks.section.pill", in: tabNamespace)
-                        }
-                    }
+                    .background(isSelected ? Theme.primaryAction : Color.clear, in: Capsule())
+                    .animation(reduceMotion ? nil : Motion.quick, value: selectedSection)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -654,54 +633,17 @@ struct AnimeTasksView: View {
                 welfareSection
             }
             if !otherTasks.isEmpty {
-                VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    if !taskError.isEmpty {
-                        DesignNotice(symbol: AppIcon.alert.name, text: taskError, warning: true)
-                    }
-                    SettingsSection(title: "其他任务") {
-                        ForEach(Array(otherTasks.enumerated()), id: \.element.id) { index, task in
-                            if index > 0 { RowDivider(leading: Theme.Space.lg) }
-                            taskRow(task)
-                        }
+                SettingsSection(title: "其他任务") {
+                    ForEach(Array(otherTasks.enumerated()), id: \.element.id) { index, task in
+                        if index > 0 { RowDivider(leading: Theme.Space.lg) }
+                        taskRow(task)
                     }
                 }
             }
             if let invite = account.inviteInfo, (!invite.myInviteCode.isEmpty || invite.hasInviteActivity) {
                 inviteSection(invite)
             }
-            redeemCalloutCard
         }
-    }
-
-    private var redeemCalloutCard: some View {
-        Button { selectSection(.redeem) } label: {
-            HStack(spacing: Theme.Space.md) {
-                Image(icon: .sparkles)
-                    .font(.scaled(18, weight: Theme.iconWeight))
-                    .foregroundStyle(Theme.accent)
-                    .frame(width: 36, height: 36)
-                    .background(Theme.tileTint, in: RoundedRectangle(cornerRadius: Theme.Radius.tile, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(cheapestAffordablePlan != nil ? "当前金币已可兑换会员" : "会员与卡密兑换")
-                        .font(Theme.Typo.row.weight(.medium))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text(cheapestAffordablePlan.map { "可立即兑换「\($0.name)」· \($0.coinPrice) 金币" } ?? "查看 VIP 套餐或使用激活码兑换")
-                        .font(Theme.Typo.meta.monospacedDigit())
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: Theme.Space.sm)
-                Image(icon: .forward)
-                    .font(.scaled(12, weight: .semibold))
-                    .foregroundStyle(Theme.textTertiary)
-            }
-            .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, Theme.Space.md)
-            .frame(minHeight: 62)
-            .surfaceCard()
-        }
-        .buttonStyle(.pressable(scale: 0.985))
-        .accessibilityIdentifier("tasks.exchangeVip")
     }
 
     /// 连续签到天数映射到 7 天格子：优先用新版 signIn/calendar 真实数据，缺失时回退按 streak 推算
@@ -750,9 +692,6 @@ struct AnimeTasksView: View {
                 Text("再连续签到 \(remain) 天可领取里程碑奖励")
                     .font(Theme.Typo.caption.monospacedDigit())
                     .foregroundStyle(Theme.textSecondary)
-            }
-            if !error.isEmpty {
-                DesignNotice(symbol: AppIcon.alert.name, text: error, warning: true)
             }
             Button(action: sign) {
                 HStack(spacing: Theme.Space.sm) {
@@ -832,15 +771,16 @@ struct AnimeTasksView: View {
                     .foregroundStyle(Theme.textTertiary)
             } else if task.canClaimDirectly {
                 Button { claim(task) } label: {
-                    HStack(spacing: 4) {
-                        if isClaiming { ProgressView().controlSize(.mini).tint(Theme.onPrimary) }
-                        Text(isClaiming ? "领取中" : "领取")
-                    }
-                    .font(Theme.Typo.meta.weight(.semibold))
-                    .foregroundStyle(Theme.onPrimary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 32)
-                    .background(Theme.primaryAction, in: Capsule())
+                    Text("领取")
+                        .opacity(isClaiming ? 0 : 1)
+                        .overlay {
+                            if isClaiming { ProgressView().controlSize(.mini).tint(Theme.onPrimary) }
+                        }
+                        .font(Theme.Typo.meta.weight(.semibold))
+                        .foregroundStyle(Theme.onPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Theme.primaryAction, in: Capsule())
                 }
                 .buttonStyle(.pressable(scale: 0.95))
                 .disabled(claimingTaskID != nil)
@@ -854,64 +794,61 @@ struct AnimeTasksView: View {
     }
 
     private func sign() {
-        error = ""
         signing = true
         Task {
             defer { signing = false }
-            do { try await account.signToday() } catch { self.error = error.userMessage }
+            do {
+                try await account.signToday()
+            } catch {
+                Haptics.warning()
+                taskAlert = AlertPrompt(title: "每日签到", message: error.userMessage)
+            }
         }
     }
 
     private var welfareSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            if !welfareError.isEmpty {
-                DesignNotice(symbol: AppIcon.alert.name, text: welfareError, warning: true)
-            }
-            if !welfareNotice.isEmpty {
-                DesignNotice(symbol: AppIcon.success.name, text: welfareNotice)
-            }
-            SettingsSection(title: "福利活动") {
-                ForEach(Array(account.welfareActivities.enumerated()), id: \.element.id) { index, activity in
-                    if index > 0 { RowDivider(leading: Theme.Space.lg) }
-                    let isClaiming = claimingWelfareID == activity.id
-                    HStack(spacing: Theme.Space.md) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(activity.title)
-                                .font(Theme.Typo.row)
-                                .foregroundStyle(Theme.textPrimary)
-                            let meta = [activity.subtitle, activity.rewardLabel].filter { !$0.isEmpty }.joined(separator: " · ")
-                            if !meta.isEmpty {
-                                Text(meta)
-                                    .font(Theme.Typo.meta)
-                                    .foregroundStyle(Theme.textTertiary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: Theme.Space.sm)
-                        if activity.claimed {
-                            Label("已领取", image: AppIcon.success.name)
+        SettingsSection(title: "福利活动") {
+            ForEach(Array(account.welfareActivities.enumerated()), id: \.element.id) { index, activity in
+                if index > 0 { RowDivider(leading: Theme.Space.lg) }
+                let isClaiming = claimingWelfareID == activity.id
+                HStack(spacing: Theme.Space.md) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(activity.title)
+                            .font(Theme.Typo.row)
+                            .foregroundStyle(Theme.textPrimary)
+                        let meta = [activity.subtitle, activity.rewardLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+                        if !meta.isEmpty {
+                            Text(meta)
                                 .font(Theme.Typo.meta)
                                 .foregroundStyle(Theme.textTertiary)
-                        } else {
-                            Button { claimWelfare(activity) } label: {
-                                HStack(spacing: 4) {
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: Theme.Space.sm)
+                    if activity.claimed {
+                        Label("已领取", image: AppIcon.success.name)
+                            .font(Theme.Typo.meta)
+                            .foregroundStyle(Theme.textTertiary)
+                    } else {
+                        Button { claimWelfare(activity) } label: {
+                            Text("领取")
+                                .opacity(isClaiming ? 0 : 1)
+                                .overlay {
                                     if isClaiming { ProgressView().controlSize(.mini).tint(Theme.onPrimary) }
-                                    Text(isClaiming ? "领取中" : "领取")
                                 }
                                 .font(Theme.Typo.meta.weight(.semibold))
                                 .foregroundStyle(Theme.onPrimary)
                                 .padding(.horizontal, 14)
                                 .frame(height: 32)
                                 .background(Theme.primaryAction, in: Capsule())
-                            }
-                            .buttonStyle(.pressable(scale: 0.95))
-                            .disabled(claimingWelfareID != nil)
                         }
+                        .buttonStyle(.pressable(scale: 0.95))
+                        .disabled(claimingWelfareID != nil)
                     }
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.vertical, Theme.Space.md)
-                    .frame(minHeight: 60)
                 }
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.vertical, Theme.Space.md)
+                .frame(minHeight: 60)
             }
         }
     }
@@ -974,29 +911,33 @@ struct AnimeTasksView: View {
     }
 
     private func claim(_ task: AnimeTask) {
-        taskError = ""
         claimingTaskID = task.id
         Task {
             defer { claimingTaskID = nil }
             do {
-                _ = try await account.completeTask(task)
+                let result = try await account.completeTask(task)
+                let fallback = task.rewardLabel.isEmpty ? "奖励已发放" : "已获得 \(task.rewardLabel)"
+                let message = result.message.isEmpty ? fallback : result.message
+                taskAlert = AlertPrompt(title: task.title, message: message)
             } catch {
-                self.taskError = error.userMessage
+                Haptics.warning()
+                taskAlert = AlertPrompt(title: task.title, message: error.userMessage)
             }
         }
     }
 
     private func claimWelfare(_ activity: AnimeWelfareActivity) {
-        welfareError = ""
-        welfareNotice = ""
         claimingWelfareID = activity.id
         Task {
             defer { claimingWelfareID = nil }
             do {
                 let result = try await account.claimWelfare(activityId: activity.id)
-                welfareNotice = result.message.isEmpty ? "领取成功" : result.message
+                let fallback = activity.rewardLabel.isEmpty ? "奖励已发放" : "已获得 \(activity.rewardLabel)"
+                let message = result.message.isEmpty ? fallback : result.message
+                taskAlert = AlertPrompt(title: activity.title, message: message)
             } catch {
-                welfareError = error.userMessage
+                Haptics.warning()
+                taskAlert = AlertPrompt(title: activity.title, message: error.userMessage)
             }
         }
     }

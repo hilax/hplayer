@@ -763,14 +763,17 @@ final class AnimeAccount: ObservableObject {
         defer { loadingUser = false }
         let infoTask = Task { await self.loadUser() }
         let taskListTask = Task { await self.loadTasks() }
+        let vipTask = Task { await self.loadVipCenter() }
         let summaryTask = Task { await self.loadUnread() }
         await withTaskCancellationHandler {
             await infoTask.value
             await taskListTask.value
+            await vipTask.value
             await summaryTask.value
         } onCancel: {
             infoTask.cancel()
             taskListTask.cancel()
+            vipTask.cancel()
             summaryTask.cancel()
         }
         if user != nil || wallet != nil { lastRefreshedAt = Date() }
