@@ -113,11 +113,33 @@ enum PlayerAudioSession {
     static func activate(then activated: (@Sendable (Double) -> Void)? = nil) {
         queue.async {
             let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .moviePlayback)
+            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
             try? session.setActive(true)
             guard let activated else { return }
             let volume = Double(session.outputVolume)
             DispatchQueue.main.async { activated(volume) }
+        }
+    }
+
+    /// 音乐独占播放会话：显式禁用 `.mixWithOthers`，避免与其他 App 声音重叠，并确保锁屏和控制中心显示音乐卡片。
+    static func activateForMusic(forceCategory: Bool = true, then activated: (@MainActor @Sendable () -> Void)? = nil) {
+        queue.async {
+            let session = AVAudioSession.sharedInstance()
+            if forceCategory || session.category != .playback || !session.categoryOptions.isEmpty {
+                try? session.setCategory(.playback, mode: .default, options: [])
+            }
+            try? session.setActive(true)
+            guard let activated else { return }
+            Task { @MainActor in activated() }
+        }
+    }
+
+    /// 音乐明确停止时释放音频会话，通知之前被打断的其他应用恢复播放。
+    static func deactivate(notifyOthers: Bool = true) {
+        queue.async {
+            let session = AVAudioSession.sharedInstance()
+            let options: AVAudioSession.SetActiveOptions = notifyOthers ? .notifyOthersOnDeactivation : []
+            try? session.setActive(false, options: options)
         }
     }
 }

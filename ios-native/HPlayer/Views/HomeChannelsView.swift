@@ -8,16 +8,19 @@ struct HomeChannelsView: View {
     @Binding var channel: HomeChannel
     @Binding var catalogPreset: CatalogPreset?
     var onSearch: () -> Void
+    var onMusicSearch: () -> Void
     var onBrowseLibrary: () -> Void
 
     /// 头部按钮转给对应频道：片库的「筛选」
     @State private var filterRequest = 0
 
     init(channel: Binding<HomeChannel>, catalogPreset: Binding<CatalogPreset?>,
-         onSearch: @escaping () -> Void, onBrowseLibrary: @escaping () -> Void) {
+         onSearch: @escaping () -> Void, onMusicSearch: @escaping () -> Void = {},
+         onBrowseLibrary: @escaping () -> Void) {
         _channel = channel
         _catalogPreset = catalogPreset
         self.onSearch = onSearch
+        self.onMusicSearch = onMusicSearch
         self.onBrowseLibrary = onBrowseLibrary
     }
 
@@ -88,7 +91,7 @@ struct HomeChannelsView: View {
 
     private func searchCurrentChannel() {
         if channel == .music {
-            navigation.path.append(MusicRoute.search)
+            onMusicSearch()
         } else {
             onSearch()
         }

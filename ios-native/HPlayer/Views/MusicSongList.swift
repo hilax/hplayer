@@ -221,6 +221,7 @@ struct MusicCollectionView: View {
         .background(Theme.pageBackground.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
     }
 
     private var title: String {

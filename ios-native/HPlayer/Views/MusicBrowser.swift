@@ -156,35 +156,22 @@ struct MusicBrowser: View {
 }
 
 struct MusicSearchView: View {
+    var isActive = true
+    var externalKeyboard: SearchKeyboardCoordinator? = nil
+    var onClose: (() -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var ownedKeyboard = SearchKeyboardCoordinator()
     @State private var searchText = ""
-    @FocusState private var focused: Bool
     @ObservedObject private var store = MusicLibraryStore.shared
 
+    private var keyboard: SearchKeyboardCoordinator { externalKeyboard ?? ownedKeyboard }
+    private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var body: some View {
-        VStack(spacing: Theme.Space.md) {
-            HStack(spacing: Theme.Space.sm) {
-                Image(icon: .search)
-                    .foregroundStyle(Theme.textTertiary)
-                TextField("搜索歌曲、歌手、专辑或格式", text: $searchText)
-                    .font(Theme.Typo.row)
-                    .foregroundStyle(Theme.textPrimary)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .submitLabel(.search)
-                    .focused($focused)
-                    .accessibilityIdentifier("music.searchField")
-                if !searchText.isEmpty {
-                    BarIconButton(icon: .clear, label: "清除搜索") {
-                        searchText = ""
-                        focused = true
-                    }
-                    .foregroundStyle(Theme.textSecondary)
-                }
-            }
-            .padding(.leading, Theme.Space.md)
-            .frame(minHeight: 44)
-            .fieldChrome(focused: focused)
-            .padding(.horizontal, Theme.contentInset)
+        VStack(spacing: 0) {
+            searchBar
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
                     if store.tracks.isEmpty {
@@ -196,15 +183,102 @@ struct MusicSearchView: View {
                     } else {
                         MusicBrowser(query: searchText)
                     }
-                    MusicBottomInset()
+                    if onClose != nil {
+                        Color.clear.frame(height: Theme.Space.xl)
+                    } else {
+                        MusicBottomInset()
+                    }
+                }
+                .padding(.top, Theme.Space.sm)
+            }
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SearchKeyboardInset(coordinator: keyboard)
+            }
+        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .background(Theme.pageBackground.ignoresSafeArea())
+        .onAppear {
+            if externalKeyboard == nil {
+                keyboard.handleStandaloneInitialAppearance(
+                    isActive: isActive,
+                    autoFocus: searchText.isEmpty && !store.tracks.isEmpty && !InterfacePreview.active,
+                    reduceMotion: reduceMotion
+                )
+            }
+        }
+        .onChange(of: isActive) { active in
+            if externalKeyboard == nil {
+                if active {
+                    keyboard.open(autoFocus: !InterfacePreview.active, reduceMotion: reduceMotion)
+                } else {
+                    keyboard.close(reduceMotion: reduceMotion)
                 }
             }
-            .scrollDismissesKeyboard(.interactively)
         }
-        .background(Theme.pageBackground.ignoresSafeArea())
-        .navigationTitle("搜索音乐库")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if searchText.isEmpty && !store.tracks.isEmpty { focused = true } }
+        .designScreen("music-search")
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 2) {
+            BarIconButton(icon: .back, label: "返回") {
+                keyboard.close(reduceMotion: reduceMotion)
+                if let onClose {
+                    onClose()
+                } else {
+                    dismiss()
+                }
+            }
+            .accessibilityIdentifier("music.search.back")
+            HStack(spacing: 8) {
+                Image(appIconNamed: AppIcon.search.name)
+                    .font(.scaled(15, weight: Theme.iconWeight))
+                    .foregroundStyle(Theme.textTertiary)
+                SearchTextField(
+                    text: $searchText,
+                    placeholder: "搜索歌曲、歌手、专辑或格式",
+                    identifier: "music.searchField",
+                    coordinator: keyboard,
+                    onSubmit: { keyboard.resignField() }
+                )
+                .frame(height: 28)
+                if !searchText.isEmpty {
+                    Button {
+                        Haptics.tap()
+                        searchText = ""
+                        keyboard.focusField()
+                    } label: {
+                        Image(appIconNamed: AppIcon.clear.name)
+                            .font(.scaled(15))
+                            .foregroundStyle(Theme.textTertiary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pressable(scale: 0.85))
+                    .accessibilityLabel("清除搜索")
+                    .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .background(Theme.surface, in: Capsule())
+            .animation(Motion.snappy, value: searchText.isEmpty)
+
+            Button { keyboard.resignField() } label: {
+                Text("搜索")
+                    .font(.scaled(15, weight: .semibold))
+                    .foregroundStyle(query.isEmpty ? Theme.textTertiary : Theme.accent)
+                    .frame(minWidth: 48, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable(scale: 0.92))
+            .disabled(query.isEmpty)
+            .accessibilityIdentifier("music.search.submit")
+        }
+        .padding(.leading, 4)
+        .padding(.trailing, 6)
+        .padding(.top, 2)
     }
 }
 

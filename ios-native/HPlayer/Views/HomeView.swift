@@ -37,6 +37,7 @@ private final class HomeStoreBag: ObservableObject {
     let rootBar: RootNavigationBarState
     let librarySnapshots: LibrarySnapshotStore
     let searchKeyboard: SearchKeyboardCoordinator
+    let musicSearchKeyboard: SearchKeyboardCoordinator
 
     init(appState: AppState, library: MediaLibraryStore?, local: LocalMediaStore?,
          metadata: MediaMetadataStore?, recents: RecentStore?,
@@ -62,6 +63,7 @@ private final class HomeStoreBag: ObservableObject {
         self.rootBar = RootNavigationBarState()
         self.librarySnapshots = LibrarySnapshotStore()
         self.searchKeyboard = SearchKeyboardCoordinator()
+        self.musicSearchKeyboard = SearchKeyboardCoordinator()
     }
 
     var storeRefs: LibraryStoreRefs {
@@ -83,6 +85,9 @@ struct HomeView: View {
     /// 搜索是盖在标签页上面的全屏页，不占标签位；打开过以后保持存活（搜索词还在）。
     @State private var searchOpen = false
     @State private var searchCreated = false
+    /// 音乐频道专用全屏搜索浮层：与推荐 / 动漫频道保持一致的出现和键盘过渡方式，不走导航推入。
+    @State private var musicSearchOpen = false
+    @State private var musicSearchCreated = false
     private let searchInitiallyVisible: Bool
     /// 首页分类入口带过来的筛选；片库读取后会清空。
     @State private var catalogPreset: CatalogPreset?
@@ -152,14 +157,15 @@ struct HomeView: View {
     /// 选中色用应用的琥珀色，图标用统一图标表。去过的页面系统会保留（滚动位置不丢）。
     /// 搜索不在标签栏上，是盖在整个 TabView（含标签栏）上面的全屏页。
     private var tabs: some View {
-        ZStack {
+        let anySearchOpen = searchOpen || musicSearchOpen
+        return ZStack {
             HomeNavigationShell(navigation: stores.navigation, rootBar: stores.rootBar,
                                 librarySnapshots: stores.librarySnapshots,
                                 storeRefs: stores.storeRefs,
-                                searchOpen: searchOpen, cloudSelected: selection == .cloud) {
+                                searchOpen: anySearchOpen, cloudSelected: selection == .cloud) {
                 tabPages
             }
-            .accessibilityHidden(searchOpen)
+            .accessibilityHidden(anySearchOpen)
 
             if searchCreated {
                 HomeSearchShell(
@@ -176,9 +182,21 @@ struct HomeView: View {
                 .zIndex(1)
             }
 
+            if musicSearchCreated {
+                HomeMusicSearchShell(
+                    isOpen: musicSearchOpen,
+                    stores: stores,
+                    onClose: { closeMusicSearch() }
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(musicSearchOpen)
+                .accessibilityHidden(!musicSearchOpen)
+                .zIndex(1)
+            }
+
             MusicPlayerOverlayHost(
                 navigation: stores.navigation,
-                hidden: searchOpen
+                hidden: anySearchOpen
             )
             .zIndex(2)
         }
@@ -236,6 +254,7 @@ struct HomeView: View {
     }
 
     private func openSearch() {
+        musicSearchOpen = false
         searchCreated = true
         searchOpen = true
     }
@@ -244,13 +263,25 @@ struct HomeView: View {
         searchOpen = false
     }
 
+    private func openMusicSearch() {
+        searchOpen = false
+        musicSearchCreated = true
+        musicSearchOpen = true
+    }
+
+    private func closeMusicSearch() {
+        musicSearchOpen = false
+    }
+
     @ViewBuilder
     private func page(for section: HomeSection) -> some View {
         switch section {
         case .home:
             // 推荐 / 动漫 / 音乐 / 片库 / 橘汁 / Jable / MissAV：左右滑动切换，频道条和搜索框是固定头部（见 HomeChannelsView）
             HomeChannelsView(channel: $channel, catalogPreset: $catalogPreset,
-                             onSearch: { openSearch() }, onBrowseLibrary: { selection = .cloud })
+                             onSearch: { openSearch() },
+                             onMusicSearch: { openMusicSearch() },
+                             onBrowseLibrary: { selection = .cloud })
         case .magnet:
             MagnetTab()
         case .cloud:
@@ -454,6 +485,64 @@ private struct HomeSearchShell: View {
                 .environmentObject(stores.metadataStore)
                 .environmentObject(stores.librarySnapshots)
                 .tint(Theme.accent)
+        }
+    }
+}
+
+/// 音乐频道独立搜索浮层宿主：与推荐 / 动漫频道一样盖在全屏并随系统键盘同步淡入淡出。
+private struct HomeMusicSearchShell: View {
+    let isOpen: Bool
+    let stores: HomeStoreBag
+    let onClose: () -> Void
+    @ObservedObject private var navigation: HomeNavigation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var path = NavigationPath()
+
+    init(isOpen: Bool, stores: HomeStoreBag, onClose: @escaping () -> Void) {
+        self.isOpen = isOpen
+        self.stores = stores
+        self.onClose = onClose
+        _navigation = ObservedObject(wrappedValue: stores.navigation)
+    }
+
+    var body: some View {
+        SearchOverlayHost(isOpen: isOpen,
+                          initiallyVisible: false,
+                          coordinator: stores.musicSearchKeyboard) {
+            NavigationStack(path: $path) {
+                MusicSearchView(
+                    isActive: isOpen,
+                    externalKeyboard: stores.musicSearchKeyboard,
+                    onClose: {
+                        if !path.isEmpty { path = NavigationPath() }
+                        onClose()
+                    }
+                )
+                .rootNavigationBar(.transparent, depth: path.count)
+                .navigationDestination(for: MusicRoute.self) { route in
+                    route.destination
+                }
+            }
+            .navigationButtonTint()
+            .environmentObject(stores.appState)
+            .environmentObject(stores.navigation)
+            .tint(Theme.accent)
+        }
+        .onChange(of: path.count) { count in
+            if count > 0 {
+                stores.musicSearchKeyboard.resignField()
+            }
+        }
+        .onChange(of: navigation.showsMusicPlayer) { active in
+            guard active, isOpen else { return }
+            stores.musicSearchKeyboard.close(reduceMotion: reduceMotion)
+            if !path.isEmpty { path = NavigationPath() }
+            onClose()
+        }
+        .onChange(of: isOpen) { open in
+            if !open, !path.isEmpty {
+                path = NavigationPath()
+            }
         }
     }
 }

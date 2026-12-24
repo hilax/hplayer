@@ -1,3 +1,4 @@
+import MediaPlayer
 import XCTest
 @testable import HPlayer
 
@@ -267,5 +268,58 @@ final class MusicLibraryTests: XCTestCase {
         XCTAssertEqual(store.tracks.count, 2)
         store.remove(pickCodes: [cloud.id])
         XCTAssertTrue(store.recentTracks.isEmpty)
+    }
+
+    @MainActor
+    func testMusicEngineUsesExclusiveAudioAndPopulatesLockScreenMetadata() {
+        let options = Dictionary(uniqueKeysWithValues: MusicPlaybackEngine.engineAudioOptions)
+        XCTAssertEqual(options["vo"], "null")
+        XCTAssertEqual(options["vid"], "no")
+        XCTAssertEqual(options["audio-exclusive"], "yes")
+
+        let track = MusicTrack(
+            pickCode: "pc-lock",
+            fileID: "99",
+            parentID: "0",
+            folderName: "",
+            fileName: "Cornfield Chase.flac",
+            title: "Cornfield Chase",
+            artist: "Hans Zimmer",
+            album: "Interstellar",
+            duration: 126.5
+        )
+        let playingInfo = MusicPlaybackEngine.makeNowPlayingInfo(
+            track: track,
+            currentTime: 32.0,
+            duration: 126.5,
+            isPlaying: true,
+            isBuffering: false,
+            queueCount: 5,
+            currentIndex: 2,
+            artwork: nil
+        )
+        XCTAssertEqual(playingInfo[MPMediaItemPropertyTitle] as? String, "Cornfield Chase")
+        XCTAssertEqual(playingInfo[MPMediaItemPropertyArtist] as? String, "Hans Zimmer")
+        XCTAssertEqual(playingInfo[MPMediaItemPropertyAlbumTitle] as? String, "Interstellar")
+        XCTAssertEqual(playingInfo[MPMediaItemPropertyPlaybackDuration] as? Double, 126.5)
+        XCTAssertEqual(playingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 32.0)
+        XCTAssertEqual(playingInfo[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.0)
+        XCTAssertEqual(playingInfo[MPNowPlayingInfoPropertyDefaultPlaybackRate] as? Double, 1.0)
+        XCTAssertEqual(playingInfo[MPNowPlayingInfoPropertyIsLiveStream] as? Bool, false)
+        XCTAssertEqual(playingInfo[MPNowPlayingInfoPropertyMediaType] as? UInt, MPNowPlayingInfoMediaType.audio.rawValue)
+        XCTAssertEqual(playingInfo[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int, 5)
+        XCTAssertEqual(playingInfo[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 2)
+
+        let bufferingInfo = MusicPlaybackEngine.makeNowPlayingInfo(
+            track: track,
+            currentTime: 32.0,
+            duration: 126.5,
+            isPlaying: true,
+            isBuffering: true,
+            queueCount: 5,
+            currentIndex: 2,
+            artwork: nil
+        )
+        XCTAssertEqual(bufferingInfo[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0.0)
     }
 }

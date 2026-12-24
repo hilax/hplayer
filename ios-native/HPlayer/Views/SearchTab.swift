@@ -873,7 +873,7 @@ private extension View {
     }
 }
 
-private struct SearchKeyboardInset: View {
+struct SearchKeyboardInset: View {
     @ObservedObject var coordinator: SearchKeyboardCoordinator
 
     var body: some View {
@@ -1153,9 +1153,10 @@ final class SearchKeyboardCoordinator: ObservableObject {
     }
 }
 
-private struct SearchTextField: UIViewRepresentable {
+struct SearchTextField: UIViewRepresentable {
     @Binding var text: String
     let placeholder: String
+    var identifier: String = "search.query"
     @ObservedObject var coordinator: SearchKeyboardCoordinator
     let onSubmit: () -> Void
 
@@ -1174,7 +1175,7 @@ private struct SearchTextField: UIViewRepresentable {
         field.textColor = Theme.textPrimaryUIColor
         field.tintColor = Theme.accentUIColor
         field.font = Self.scaledFont()
-        field.accessibilityIdentifier = "search.query"
+        field.accessibilityIdentifier = identifier
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentHuggingPriority(.required, for: .vertical)

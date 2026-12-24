@@ -59,6 +59,8 @@ final class MusicPlaybackEngine: ObservableObject {
     private var lastPublishedTime: Double = -10
     private var isPausedInEngine = true
     private var isOpeningStream = false
+    private var pausedByInterruption = false
+    private var backgroundTransitionTaskID: UIBackgroundTaskIdentifier = .invalid
     private var remoteCommandsInstalled = false
     private var observersInstalled = false
     private var nowPlayingArtwork: MPMediaItemArtwork?
@@ -199,14 +201,27 @@ final class MusicPlaybackEngine: ObservableObject {
             startCurrentTrack(forceRefreshURL: false)
             return
         }
-        activateAudioSession()
+        pausedByInterruption = false
+        installRemoteCommandsIfNeeded()
+        UIApplication.shared.beginReceivingRemoteControlEvents()
         engine?.setAsync("pause", false)
         isPausedInEngine = false
         isPlaying = true
         updateNowPlayingInfo()
+        activateAudioSession(forceCategory: true) { [weak self] in
+            self?.updateNowPlayingInfo()
+        }
     }
 
     func pause() {
+        pausedByInterruption = false
+        pausePlayback(keepingInterruptionFlag: false)
+    }
+
+    private func pausePlayback(keepingInterruptionFlag: Bool) {
+        if !keepingInterruptionFlag {
+            pausedByInterruption = false
+        }
         engine?.setAsync("pause", true)
         isPausedInEngine = true
         isPlaying = false
@@ -222,6 +237,8 @@ final class MusicPlaybackEngine: ObservableObject {
         prefetchTask?.cancel()
         prefetchTask = nil
         cancelSleepTimer()
+        endBackgroundTransitionTask()
+        pausedByInterruption = false
 
         engine?.postCommand(["stop"])
         isPausedInEngine = true
@@ -241,6 +258,8 @@ final class MusicPlaybackEngine: ObservableObject {
         nowPlayingArtwork = nil
         nowPlayingArtworkURL = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        UIApplication.shared.endReceivingRemoteControlEvents()
+        PlayerAudioSession.deactivate(notifyOthers: true)
     }
 
     func retryCurrentTrack() {
@@ -385,14 +404,26 @@ final class MusicPlaybackEngine: ObservableObject {
         isBuffering = true
         isOpeningStream = true
         isPlaying = false
+        pausedByInterruption = false
         liveAudioSpec = track.audioSpec
         lyrics = []
         resetRawTrackMetadata()
 
+        if track.artworkURL != nowPlayingArtworkURL {
+            nowPlayingArtwork = nil
+            nowPlayingArtworkURL = nil
+        }
+
         libraryStore.recordRecentPlay(track.pickCode)
         installRemoteCommandsIfNeeded()
-        activateAudioSession()
+        UIApplication.shared.beginReceivingRemoteControlEvents()
         updateNowPlayingInfo()
+        activateAudioSession(forceCategory: true) { [weak self] in
+            self?.updateNowPlayingInfo()
+        }
+        if let existingArtwork = track.artworkURL, !existingArtwork.isEmpty {
+            loadNowPlayingArtworkImage(urlString: existingArtwork, generation: gen)
+        }
         #if DEBUG
         if InterfacePreview.active {
             // 用本地静音 WAV 验证真实解码、拖动和切歌，界面测试不向 115 发送模拟账号。
@@ -427,8 +458,10 @@ final class MusicPlaybackEngine: ObservableObject {
     }
 
     private func resolveAndLoad(track: MusicTrack, generation: UInt64, forceRefreshURL: Bool) async {
+        beginBackgroundTransitionTask()
         guard let appState = self.appState, let client = appState.directClient() else {
             guard generation == playbackGeneration else { return }
+            endBackgroundTransitionTask()
             isLoading = false
             isBuffering = false
             isOpeningStream = false
@@ -459,6 +492,7 @@ final class MusicPlaybackEngine: ObservableObject {
             currentStreamURL = targetURL
             let mpv = ensureEngine()
             guard let mpv else {
+                endBackgroundTransitionTask()
                 isLoading = false
                 isBuffering = false
                 isOpeningStream = false
@@ -474,6 +508,7 @@ final class MusicPlaybackEngine: ObservableObject {
             return
         } catch {
             guard generation == playbackGeneration else { return }
+            endBackgroundTransitionTask()
             isLoading = false
             isBuffering = false
             isOpeningStream = false
@@ -510,11 +545,16 @@ final class MusicPlaybackEngine: ObservableObject {
         let client = appState?.directClient()
         metadataTask = Task { [weak self] in
             guard let self else { return }
-            async let lyricsResult = MusicMetadataService.shared.fetchLyrics(for: track, client: client, forceRefresh: force)
-            async let artworkResult = MusicMetadataService.shared.fetchArtworkURL(for: track, force: force)
-
-            let fetchedLyrics = await lyricsResult
-            let fetchedArtwork = await artworkResult
+            let lyricsTask = Task { await MusicMetadataService.shared.fetchLyrics(for: track, client: client, forceRefresh: force) }
+            let artworkTask = Task { await MusicMetadataService.shared.fetchArtworkURL(for: track, force: force) }
+            let (fetchedLyrics, fetchedArtwork) = await withTaskCancellationHandler {
+                let lyrics = await lyricsTask.value
+                let artwork = await artworkTask.value
+                return (lyrics, artwork)
+            } onCancel: {
+                lyricsTask.cancel()
+                artworkTask.cancel()
+            }
             guard !Task.isCancelled else { return }
 
             await MainActor.run {
@@ -553,23 +593,28 @@ final class MusicPlaybackEngine: ObservableObject {
 
     // MARK: MPV 纯音频内核与事件处理
 
+    /// 纯音频内核配置：
+    /// 显式开启 `audio-exclusive=yes`，避免 libmpv 的 `ao_audiounit` 在 iOS 上默认附带
+    /// `AVAudioSessionCategoryOptionMixWithOthers`（混音会导致与其他 App 声音重叠并隐藏锁屏控制界面）。
+    static let engineAudioOptions: [(String, String)] = [
+        ("vo", "null"),
+        ("vid", "no"),
+        ("audio-display", "no"),
+        ("audio-exclusive", "yes"),
+        ("cache", "yes"),
+        ("cache-secs", "120"),
+        ("demuxer-max-bytes", "67108864"),
+        ("demuxer-max-back-bytes", "33554432"),
+        ("demuxer-readahead-secs", "60"),
+        ("tls-verify", "no"),
+        ("keep-open", "no"),
+        ("audio-client-name", "HPlayer"),
+        ("network-timeout", "30"),
+    ]
+
     private func ensureEngine() -> MPVEngine? {
         if let engine { return engine }
-        let options: [(String, String)] = [
-            ("vo", "null"),
-            ("vid", "no"),
-            ("audio-display", "no"),
-            ("cache", "yes"),
-            ("cache-secs", "120"),
-            ("demuxer-max-bytes", "67108864"),
-            ("demuxer-max-back-bytes", "33554432"),
-            ("demuxer-readahead-secs", "60"),
-            ("tls-verify", "no"),
-            ("keep-open", "no"),
-            ("audio-client-name", "HPlayer"),
-            ("network-timeout", "30"),
-        ]
-        guard let created = MPVEngine(audioOptions: options) else { return nil }
+        guard let created = MPVEngine(audioOptions: Self.engineAudioOptions) else { return nil }
         created.onEvent = { [weak self] event in
             self?.handleEngineEvent(event)
         }
@@ -601,16 +646,24 @@ final class MusicPlaybackEngine: ObservableObject {
             isLoading = true
             isOpeningStream = true
         case .fileLoaded:
+            endBackgroundTransitionTask()
             isLoading = false
             isOpeningStream = false
             isBuffering = false
             isPlaying = !isPausedInEngine
             updateNowPlayingInfo()
+            activateAudioSession(forceCategory: false) { [weak self] in
+                self?.updateNowPlayingInfo()
+            }
         case .playbackRestart:
+            endBackgroundTransitionTask()
             isLoading = false
             isBuffering = false
             isPlaying = !isPausedInEngine
             updateNowPlayingInfo()
+            activateAudioSession(forceCategory: false) { [weak self] in
+                self?.updateNowPlayingInfo()
+            }
         case .endFile(let reason, let message):
             let stopped = Int32(bitPattern: MPV_END_FILE_REASON_STOP.rawValue)
             let failed = Int32(bitPattern: MPV_END_FILE_REASON_ERROR.rawValue)
@@ -668,6 +721,7 @@ final class MusicPlaybackEngine: ObservableObject {
         case "paused-for-cache":
             if case .flag(let waiting) = value {
                 isBuffering = waiting
+                updateNowPlayingInfo()
             }
         case "demuxer-cache-time":
             if case .double(let cached) = value, cached.isFinite, cached >= 0 {
@@ -784,18 +838,34 @@ final class MusicPlaybackEngine: ObservableObject {
 
     // MARK: 音频会话与锁屏控制中心
 
-    private func activateAudioSession() {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .default, options: [])
-            try? session.setActive(true)
+    private func activateAudioSession(forceCategory: Bool = true, then activated: (@MainActor @Sendable () -> Void)? = nil) {
+        PlayerAudioSession.activateForMusic(forceCategory: forceCategory, then: activated)
+    }
+
+    private func beginBackgroundTransitionTask() {
+        guard backgroundTransitionTaskID == .invalid else { return }
+        backgroundTransitionTaskID = UIApplication.shared.beginBackgroundTask(withName: "HPlayerMusicTransition") { [weak self] in
+            Task { @MainActor in self?.endBackgroundTransitionTask() }
         }
+    }
+
+    private func endBackgroundTransitionTask() {
+        guard backgroundTransitionTaskID != .invalid else { return }
+        let taskID = backgroundTransitionTaskID
+        backgroundTransitionTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(taskID)
     }
 
     private func installRemoteCommandsIfNeeded() {
         guard !remoteCommandsInstalled else { return }
         remoteCommandsInstalled = true
+        UIApplication.shared.beginReceivingRemoteControlEvents()
         let center = MPRemoteCommandCenter.shared()
+
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
+        center.seekForwardCommand.isEnabled = false
+        center.seekBackwardCommand.isEnabled = false
 
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
@@ -837,25 +907,56 @@ final class MusicPlaybackEngine: ObservableObject {
         }
     }
 
+    static func makeNowPlayingInfo(
+        track: MusicTrack,
+        currentTime: Double,
+        duration: Double,
+        isPlaying: Bool,
+        isBuffering: Bool,
+        queueCount: Int,
+        currentIndex: Int?,
+        artwork: MPMediaItemArtwork?
+    ) -> [String: Any] {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.displayArtist,
+            MPMediaItemPropertyAlbumTitle: track.displayAlbum,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, currentTime),
+            MPNowPlayingInfoPropertyPlaybackRate: (isPlaying && !isBuffering) ? 1.0 : 0.0,
+        ]
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        if queueCount > 0 {
+            info[MPNowPlayingInfoPropertyPlaybackQueueCount] = queueCount
+        }
+        if let currentIndex, currentIndex >= 0 {
+            info[MPNowPlayingInfoPropertyPlaybackQueueIndex] = currentIndex
+        }
+        if let artwork {
+            info[MPMediaItemPropertyArtwork] = artwork
+        }
+        return info
+    }
+
     private func updateNowPlayingInfo() {
         guard let track = currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
-        var info: [String: Any] = [
-            MPMediaItemPropertyTitle: track.title,
-            MPMediaItemPropertyArtist: track.displayArtist,
-            MPMediaItemPropertyAlbumTitle: track.displayAlbum,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
-        ]
-        if duration > 0 {
-            info[MPMediaItemPropertyPlaybackDuration] = duration
-        }
-        if let nowPlayingArtwork {
-            info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
-        }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = Self.makeNowPlayingInfo(
+            track: track,
+            currentTime: currentTime,
+            duration: duration,
+            isPlaying: isPlaying,
+            isBuffering: isBuffering,
+            queueCount: queue.count,
+            currentIndex: currentIndex,
+            artwork: nowPlayingArtwork
+        )
     }
 
     private func installNotificationObservers() {
@@ -885,21 +986,37 @@ final class MusicPlaybackEngine: ObservableObject {
         center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             guard let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            let wasSuspended = (note.userInfo?[AVAudioSessionInterruptionWasSuspendedKey] as? Bool) == true
+            let rawOpt = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
             Task { @MainActor in
+                guard let self else { return }
                 switch type {
                 case .began:
-                    if self?.isPlaying == true {
-                        self?.pause()
+                    guard !wasSuspended else { return }
+                    if self.isPlaying {
+                        self.pausedByInterruption = true
+                        self.pausePlayback(keepingInterruptionFlag: true)
                     }
                 case .ended:
-                    if let rawOpt = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt {
+                    let shouldResume = self.pausedByInterruption
+                    self.pausedByInterruption = false
+                    if shouldResume, let rawOpt {
                         let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpt)
-                        if opts.contains(.shouldResume), self?.currentTrack != nil {
-                            self?.resume()
+                        if opts.contains(.shouldResume), self.currentTrack != nil {
+                            self.resume()
                         }
                     }
                 @unknown default:
                     break
+                }
+            }
+        }
+
+        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.currentTrack != nil else { return }
+                self.activateAudioSession(forceCategory: true) { [weak self] in
+                    self?.updateNowPlayingInfo()
                 }
             }
         }
