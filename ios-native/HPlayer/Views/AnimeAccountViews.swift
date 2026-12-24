@@ -359,11 +359,29 @@ extension View {
     }
 }
 
-// MARK: - 任务中心
+// MARK: - 任务中心（合并会员与兑换）
 
-/// 任务中心：金币余额 → 每日签到（7 天格子 + 签到按钮）→ 其余任务（普通任务可直领，广告任务展示进度和奖励）。
+/// 任务中心：一体化会员与金币总览卡 + 分段切换（「任务签到」/「会员兑换」）。
 struct AnimeTasksView: View {
+    enum Section: String, CaseIterable, Identifiable {
+        case tasks
+        case redeem
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .tasks: return "任务签到"
+            case .redeem: return "会员兑换"
+            }
+        }
+    }
+
     @ObservedObject private var account = AnimeAccount.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var tabNamespace
+
+    @State private var selectedSection: Section
+    @State private var vipLoading = false
     @State private var signing = false
     @State private var claimingTaskID: String?
     @State private var claimingWelfareID: String?
@@ -376,104 +394,314 @@ struct AnimeTasksView: View {
     @State private var error = ""
     @State private var taskError = ""
 
+    init(initialSection: Section = .tasks) {
+        _selectedSection = State(initialValue: initialSection)
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.xl) {
-                coinCard.reveal(0)
-                signCard.reveal(1)
-                if !account.welfareActivities.isEmpty {
-                    welfareSection.reveal(2)
+            VStack(alignment: .leading, spacing: Theme.Space.lg) {
+                heroCard.reveal(0)
+
+                if account.v1NeedsRelogin {
+                    DesignNotice(
+                        symbol: AppIcon.alert.name,
+                        text: "积分、签到与会员兑换已升级新版接口，请退出后重新登录账号",
+                        warning: true
+                    )
                 }
-                if !otherTasks.isEmpty {
-                    VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                        if !taskError.isEmpty {
-                            DesignNotice(symbol: AppIcon.alert.name, text: taskError, warning: true)
-                        }
-                        SettingsSection(title: "其他任务") {
-                            ForEach(Array(otherTasks.enumerated()), id: \.element.id) { index, task in
-                                if index > 0 { RowDivider(leading: Theme.Space.lg) }
-                                taskRow(task)
-                            }
-                        }
+
+                sectionSwitcher.reveal(1)
+
+                Group {
+                    if selectedSection == .tasks {
+                        tasksContent
+                    } else {
+                        AnimeVipRedeemContent(
+                            loading: vipLoading,
+                            onReload: { await loadVipData() },
+                            onEarnMore: { selectSection(.tasks) }
+                        )
                     }
-                    .reveal(3)
                 }
-                if let invite = account.inviteInfo, (!invite.myInviteCode.isEmpty || invite.hasInviteActivity) {
-                    inviteSection(invite).reveal(4)
-                }
+                .id(selectedSection)
+                .transition(.opacity.combined(with: .offset(y: 6)))
             }
             .frame(maxWidth: 620)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, Theme.contentInset)
             .padding(.vertical, Theme.Space.lg)
         }
+        .scrollDismissesKeyboard(.interactively)
         .scrollIndicators(.hidden)
         .background(Theme.pageBackground.ignoresSafeArea())
         .navigationTitle("任务中心")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
         .designScreen("anime-tasks")
-        .refreshable { await account.refresh() }
-        .task { await account.loadTasks() }
+        .refreshable { await loadAll() }
+        .task { await loadAll() }
     }
 
     private var otherTasks: [AnimeTask] { account.tasks.filter { !$0.isSign && $0.entryVisible } }
 
-    private var coinCard: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.md) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("我的金币")
-                        .font(Theme.Typo.meta)
-                        .foregroundStyle(Theme.textSecondary)
+    private var hasPendingTaskBadge: Bool {
+        if !account.signedToday { return true }
+        if account.welfareActivities.contains(where: { !$0.claimed }) { return true }
+        return otherTasks.contains(where: { !$0.finished && $0.canClaimDirectly })
+    }
+
+    private var cheapestAffordablePlan: AnimeVipPlan? {
+        let balance = account.displayCoin
+        let allPlans = (account.vipPlans?.groups ?? []).flatMap(\.plans)
+        return allPlans
+            .filter { $0.coinPrice > 0 && $0.coinPrice <= balance }
+            .min(by: { $0.coinPrice < $1.coinPrice })
+    }
+
+    private var hasRedeemBadge: Bool {
+        !account.displayIsVip && cheapestAffordablePlan != nil
+    }
+
+    private var entitlementTags: [String] {
+        guard let info = account.vipInfo else { return [] }
+        var tags: [String] = []
+        if info.dailyDownloadLimit > 0 { tags.append("每日下载 \(info.dailyDownloadLimit)") }
+        if info.maxDevices > 0 { tags.append("最多 \(info.maxDevices) 设备") }
+        if info.maxConcurrent > 0 { tags.append("同时 \(info.maxConcurrent) 台") }
+        return Array(tags.prefix(3))
+    }
+
+    private func selectSection(_ section: Section) {
+        guard selectedSection != section else { return }
+        Haptics.select()
+        withAnimation(reduceMotion ? nil : Motion.snappy) {
+            selectedSection = section
+        }
+    }
+
+    private func loadAll() async {
+        vipLoading = true
+        let tasksJob = Task { await account.loadTasks() }
+        let vipJob = Task { await account.loadVipCenter() }
+        await withTaskCancellationHandler {
+            await tasksJob.value
+            await vipJob.value
+        } onCancel: {
+            tasksJob.cancel()
+            vipJob.cancel()
+        }
+        vipLoading = false
+    }
+
+    private func loadVipData() async {
+        vipLoading = true
+        defer { vipLoading = false }
+        await account.loadVipCenter()
+    }
+
+    // MARK: 顶部总览卡（资产 + 会员）
+
+    private var heroCard: some View {
+        let isVip = account.displayIsVip
+        let expire = account.vipInfo?.formattedExpireDate ?? ""
+        return VStack(alignment: .leading, spacing: Theme.Space.md) {
+            HStack(alignment: .top, spacing: Theme.Space.md) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: Theme.Space.sm) {
+                        Text(isVip ? account.displayVipName : "普通用户")
+                            .font(.display(22))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        if isVip {
+                            TagBadge(text: "生效中", style: .accent)
+                        }
+                    }
+                    if isVip && !expire.isEmpty {
+                        Text("有效期至 \(expire)")
+                            .font(Theme.Typo.meta.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    } else {
+                        Text(account.signedToday ? "攒金币可随时兑换会员权益" : "今日未签到，完成签到即可领取金币")
+                            .font(Theme.Typo.meta)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: Theme.Space.sm)
+                VStack(alignment: .trailing, spacing: 2) {
                     Text("\(account.displayCoin)")
-                        .font(.display(40))
+                        .font(.display(32))
                         .monospacedDigit()
                         .foregroundStyle(Theme.textPrimary)
                         .rollingNumber()
-                    if let wallet = account.wallet, wallet.totalEarned > 0 {
-                        Text("累计获得 \(wallet.totalEarned)")
-                            .font(Theme.Typo.meta.monospacedDigit())
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                    if !account.redeemTargetLabel.isEmpty {
-                        Text(account.redeemTargetLabel)
-                            .font(Theme.Typo.meta)
-                            .foregroundStyle(Theme.textTertiary)
-                    }
+                    Text("可用金币")
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textTertiary)
                 }
-                Spacer()
-                Image(icon: .coin)
-                    .font(.scaled(36, weight: .light))
-                    .foregroundStyle(Theme.textTertiary)
-                    .accessibilityHidden(true)
             }
-            HStack(spacing: Theme.Space.sm) {
-                NavigationLink(value: MineRoute.vipCenter) {
-                    Text("兑换 VIP")
-                        .font(Theme.Typo.meta.weight(.semibold))
-                        .foregroundStyle(Theme.onPrimary)
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .background(Theme.primaryAction, in: Capsule())
-                }
-                .buttonStyle(.pressable(scale: 0.95))
-                .accessibilityIdentifier("tasks.exchangeVip")
 
-                NavigationLink(value: MineRoute.coinRecords) {
-                    Text("金币明细")
-                        .font(Theme.Typo.meta.weight(.medium))
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 14)
-                        .frame(height: 32)
-                        .background(Theme.surfaceHigh, in: Capsule())
+            if !entitlementTags.isEmpty {
+                HStack(spacing: Theme.Space.sm) {
+                    ForEach(entitlementTags, id: \.self) { tag in
+                        TagBadge(text: tag, style: .neutral)
+                    }
                 }
-                .buttonStyle(.pressable(scale: 0.95))
+            }
+
+            Rectangle()
+                .fill(Theme.rule)
+                .frame(height: Theme.Stroke.hairline)
+
+            HStack(spacing: Theme.Space.sm) {
+                if let wallet = account.wallet, wallet.totalEarned > 0 {
+                    Text("累计获得 \(wallet.totalEarned)")
+                        .font(Theme.Typo.meta.monospacedDigit())
+                        .foregroundStyle(Theme.textTertiary)
+                } else if !account.redeemTargetLabel.isEmpty {
+                    Text(account.redeemTargetLabel)
+                        .font(Theme.Typo.meta)
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                } else {
+                    Text(account.displaySignDays > 0 ? "已连续签到 \(account.displaySignDays) 天" : "签到领金币")
+                        .font(Theme.Typo.meta.monospacedDigit())
+                        .foregroundStyle(Theme.textTertiary)
+                }
+                Spacer(minLength: Theme.Space.sm)
+                NavigationLink(value: MineRoute.coinRecords) {
+                    HStack(spacing: 4) {
+                        Image(icon: .coin)
+                            .font(.scaled(13, weight: Theme.iconWeight))
+                        Text("金币明细")
+                            .font(Theme.Typo.meta.weight(.medium))
+                        Image(icon: .forward)
+                            .font(.scaled(10, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.textSecondary)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.pressable(scale: 0.96))
                 .accessibilityIdentifier("tasks.coinRecords")
             }
         }
         .padding(Theme.Space.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if isVip {
+                RadialGradient(
+                    colors: [Theme.accent.opacity(0.11), .clear],
+                    center: .topLeading,
+                    startRadius: 10,
+                    endRadius: 220
+                )
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .surfaceCard()
+    }
+
+    // MARK: 分段切换（任务签到 / 会员兑换）
+
+    private var sectionSwitcher: some View {
+        HStack(spacing: 4) {
+            ForEach(Section.allCases) { section in
+                let isSelected = selectedSection == section
+                let showDot = section == .tasks ? (hasPendingTaskBadge && !isSelected) : (hasRedeemBadge && !isSelected)
+                Button {
+                    selectSection(section)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(icon: section == .tasks ? .checkIn : .sparkles)
+                            .font(.scaled(14, weight: Theme.iconWeight))
+                        Text(section.title)
+                            .font(Theme.Typo.meta.weight(isSelected ? .semibold : .medium))
+                        if showDot {
+                            Circle()
+                                .fill(Theme.accent)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                    .foregroundStyle(isSelected ? Theme.onPrimary : Theme.textSecondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(Theme.primaryAction)
+                                .matchedGeometryEffect(id: "tasks.section.pill", in: tabNamespace)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(section == .tasks ? "tasks.tab.tasks" : "tasks.tab.redeem")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .background(Theme.surfaceRaised, in: Capsule())
+        .overlay { Capsule().strokeBorder(Theme.hairline, lineWidth: Theme.Stroke.hairline) }
+    }
+
+    // MARK: 「任务签到」分区
+
+    private var tasksContent: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xl) {
+            signCard
+            if !account.welfareActivities.isEmpty {
+                welfareSection
+            }
+            if !otherTasks.isEmpty {
+                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                    if !taskError.isEmpty {
+                        DesignNotice(symbol: AppIcon.alert.name, text: taskError, warning: true)
+                    }
+                    SettingsSection(title: "其他任务") {
+                        ForEach(Array(otherTasks.enumerated()), id: \.element.id) { index, task in
+                            if index > 0 { RowDivider(leading: Theme.Space.lg) }
+                            taskRow(task)
+                        }
+                    }
+                }
+            }
+            if let invite = account.inviteInfo, (!invite.myInviteCode.isEmpty || invite.hasInviteActivity) {
+                inviteSection(invite)
+            }
+            redeemCalloutCard
+        }
+    }
+
+    private var redeemCalloutCard: some View {
+        Button { selectSection(.redeem) } label: {
+            HStack(spacing: Theme.Space.md) {
+                Image(icon: .sparkles)
+                    .font(.scaled(18, weight: Theme.iconWeight))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 36, height: 36)
+                    .background(Theme.tileTint, in: RoundedRectangle(cornerRadius: Theme.Radius.tile, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(cheapestAffordablePlan != nil ? "当前金币已可兑换会员" : "会员与卡密兑换")
+                        .font(Theme.Typo.row.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(cheapestAffordablePlan.map { "可立即兑换「\($0.name)」· \($0.coinPrice) 金币" } ?? "查看 VIP 套餐或使用激活码兑换")
+                        .font(Theme.Typo.meta.monospacedDigit())
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: Theme.Space.sm)
+                Image(icon: .forward)
+                    .font(.scaled(12, weight: .semibold))
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.vertical, Theme.Space.md)
+            .frame(minHeight: 62)
+            .surfaceCard()
+        }
+        .buttonStyle(.pressable(scale: 0.985))
+        .accessibilityIdentifier("tasks.exchangeVip")
     }
 
     /// 连续签到天数映射到 7 天格子：优先用新版 signIn/calendar 真实数据，缺失时回退按 streak 推算
@@ -522,9 +750,6 @@ struct AnimeTasksView: View {
                 Text("再连续签到 \(remain) 天可领取里程碑奖励")
                     .font(Theme.Typo.caption.monospacedDigit())
                     .foregroundStyle(Theme.textSecondary)
-            }
-            if account.v1NeedsRelogin {
-                DesignNotice(symbol: AppIcon.alert.name, text: "积分与签到已切换新版接口，请退出后重新登录账号", warning: true)
             }
             if !error.isEmpty {
                 DesignNotice(symbol: AppIcon.alert.name, text: error, warning: true)

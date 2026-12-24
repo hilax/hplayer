@@ -1,12 +1,15 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 会员中心 / 金币兑换 VIP / 卡密兑换
+// MARK: - 金币兑换 VIP / 卡密兑换（内嵌于任务中心）
 
-/// 会员中心：当前会员状态与权益 → 金币兑换 VIP/SVIP 套餐（payMethod=3 + 幂等键）→ 卡密/激活码兑换。
-struct AnimeVipCenterView: View {
+/// 会员与兑换面板：金币兑换 VIP/SVIP 套餐（payMethod=3 + 幂等键）→ 卡密/激活码兑换。
+struct AnimeVipRedeemContent: View {
     @ObservedObject private var account = AnimeAccount.shared
-    @State private var loading = false
+    let loading: Bool
+    let onReload: () async -> Void
+    var onEarnMore: (() -> Void)? = nil
+
     @State private var confirmingPlan: AnimeVipPlan?
     @State private var pendingIdempotencyKey = ""
     @State private var redeemingPlanID: String?
@@ -22,50 +25,17 @@ struct AnimeVipCenterView: View {
     @State private var cardNotice = ""
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.Space.xl) {
-                statusCard.reveal(0)
-
-                if account.v1NeedsRelogin {
-                    DesignNotice(symbol: AppIcon.alert.name, text: "会员与兑换已升级新版接口，请退出后重新登录账号", warning: true)
-                }
-                if !error.isEmpty {
-                    DesignNotice(symbol: AppIcon.alert.name, text: error, warning: true)
-                }
-                if !notice.isEmpty {
-                    DesignNotice(symbol: AppIcon.success.name, text: notice)
-                }
-
-                plansSection.reveal(1)
-                cardRedeemSection.reveal(2)
-
-                SettingsSection(title: "账单与记录") {
-                    NavigationLink(value: MineRoute.coinRecords) {
-                        LibraryActionRow(
-                            symbol: AppIcon.coin.name,
-                            title: "金币明细",
-                            value: "\(account.displayCoin) 金币"
-                        )
-                    }
-                    .buttonStyle(.pressable(scale: 0.985))
-                    .accessibilityIdentifier("vip.coinRecords")
-                }
-                .reveal(3)
+        VStack(alignment: .leading, spacing: Theme.Space.xl) {
+            if !error.isEmpty {
+                DesignNotice(symbol: AppIcon.alert.name, text: error, warning: true)
             }
-            .frame(maxWidth: 620)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, Theme.contentInset)
-            .padding(.vertical, Theme.Space.lg)
+            if !notice.isEmpty {
+                DesignNotice(symbol: AppIcon.success.name, text: notice)
+            }
+
+            plansSection
+            cardRedeemSection
         }
-        .scrollDismissesKeyboard(.interactively)
-        .scrollIndicators(.hidden)
-        .background(Theme.pageBackground.ignoresSafeArea())
-        .navigationTitle("会员与兑换")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .designScreen("anime-vip-center")
-        .refreshable { await reload() }
-        .task { await reload() }
         .confirmationDialog(
             "确认使用金币兑换",
             isPresented: Binding(
@@ -85,74 +55,6 @@ struct AnimeVipCenterView: View {
                 Text("当前余额 \(account.displayCoin) 金币，兑换后剩余 \(max(0, account.displayCoin - plan.coinPrice)) 金币。")
             }
         }
-    }
-
-    private var statusCard: some View {
-        let isVip = account.displayIsVip
-        let expire = account.vipInfo?.formattedExpireDate ?? ""
-        return VStack(alignment: .leading, spacing: Theme.Space.md) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: Theme.Space.sm) {
-                        Text(isVip ? account.displayVipName : "普通用户")
-                            .font(.display(22))
-                            .foregroundStyle(Theme.textPrimary)
-                        if isVip {
-                            TagBadge(text: "生效中", style: .accent)
-                        }
-                    }
-                    if isVip && !expire.isEmpty {
-                        Text("有效期至 \(expire)")
-                            .font(Theme.Typo.meta.monospacedDigit())
-                            .foregroundStyle(Theme.textSecondary)
-                    } else {
-                        Text("使用签到与任务获得的金币即可兑换会员")
-                            .font(Theme.Typo.meta)
-                            .foregroundStyle(Theme.textSecondary)
-                    }
-                }
-                Spacer(minLength: Theme.Space.sm)
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("\(account.displayCoin)")
-                        .font(.display(28))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.textPrimary)
-                        .rollingNumber()
-                    Text("可用金币")
-                        .font(Theme.Typo.caption)
-                        .foregroundStyle(Theme.textTertiary)
-                }
-            }
-
-            if let info = account.vipInfo {
-                let tags = entitlementTags(from: info)
-                if !tags.isEmpty {
-                    HStack(spacing: Theme.Space.sm) {
-                        ForEach(tags, id: \.self) { tag in
-                            TagBadge(text: tag, style: .neutral)
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
-        }
-        .padding(Theme.Space.lg)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .surfaceCard()
-    }
-
-    private func entitlementTags(from info: AnimeVipCenterInfo) -> [String] {
-        var tags: [String] = []
-        if info.dailyDownloadLimit > 0 {
-            tags.append("每日下载 \(info.dailyDownloadLimit)")
-        }
-        if info.maxDevices > 0 {
-            tags.append("最多 \(info.maxDevices) 设备")
-        }
-        if info.maxConcurrent > 0 {
-            tags.append("同时 \(info.maxConcurrent) 台")
-        }
-        return Array(tags.prefix(3))
     }
 
     @ViewBuilder
@@ -176,7 +78,7 @@ struct AnimeVipCenterView: View {
                         message: "下拉刷新或稍后再试。",
                         actionTitle: "重新加载"
                     ) {
-                        Task { await reload() }
+                        Task { await onReload() }
                     }
                     .frame(maxWidth: .infinity, minHeight: 180)
                     .surfaceCard()
@@ -191,7 +93,33 @@ struct AnimeVipCenterView: View {
                     }
                 }
             }
+            if let onEarnMore, hasUnaffordablePlans(groups) {
+                Button(action: onEarnMore) {
+                    HStack(spacing: Theme.Space.sm) {
+                        Image(icon: .checkIn)
+                            .font(.scaled(15, weight: Theme.iconWeight))
+                            .foregroundStyle(Theme.accent)
+                        Text("金币不够？去做任务签到赚更多金币")
+                            .font(Theme.Typo.meta.weight(.medium))
+                            .foregroundStyle(Theme.textSecondary)
+                        Spacer()
+                        Image(icon: .forward)
+                            .font(.scaled(12, weight: .semibold))
+                            .foregroundStyle(Theme.textTertiary)
+                    }
+                    .padding(.horizontal, Theme.Space.lg)
+                    .frame(minHeight: 46)
+                    .surfaceCard()
+                }
+                .buttonStyle(.pressable(scale: 0.985))
+                .accessibilityIdentifier("vip.earnMore")
+            }
         }
+    }
+
+    private func hasUnaffordablePlans(_ groups: [AnimeVipPlanGroup]) -> Bool {
+        let balance = account.displayCoin
+        return groups.contains { group in group.plans.contains { $0.coinPrice > balance } }
     }
 
     private func groupFootnote(_ group: AnimeVipPlanGroup) -> String {
@@ -203,7 +131,8 @@ struct AnimeVipCenterView: View {
     }
 
     private func planRow(_ plan: AnimeVipPlan) -> some View {
-        let affordable = account.displayCoin >= plan.coinPrice
+        let shortfall = max(0, plan.coinPrice - account.displayCoin)
+        let affordable = shortfall == 0
         let isRedeeming = redeemingPlanID == plan.id
         return HStack(spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: 4) {
@@ -237,7 +166,8 @@ struct AnimeVipCenterView: View {
                     if isRedeeming {
                         ProgressView().controlSize(.mini).tint(Theme.onPrimary)
                     }
-                    Text(isRedeeming ? "兑换中" : (affordable ? "兑换" : "金币不足"))
+                    Text(isRedeeming ? "兑换中" : (affordable ? "兑换" : "差 \(shortfall)"))
+                        .monospacedDigit()
                 }
                 .font(Theme.Typo.meta.weight(.semibold))
                 .foregroundStyle(affordable ? Theme.onPrimary : Theme.textMuted)
@@ -307,12 +237,6 @@ struct AnimeVipCenterView: View {
                 .foregroundStyle(Theme.textTertiary)
                 .padding(.horizontal, Theme.Space.xs)
         }
-    }
-
-    private func reload() async {
-        loading = true
-        defer { loading = false }
-        await account.loadVipCenter()
     }
 
     private func redeem(_ plan: AnimeVipPlan, idempotencyKey: String) {
@@ -637,8 +561,8 @@ struct AnimeSignInCalendarView: View {
                 }
 
                 SettingsSection(title: "快捷入口") {
-                    NavigationLink(value: MineRoute.vipCenter) {
-                        LibraryActionRow(symbol: AppIcon.sparkles.name, title: "金币兑换会员", value: "\(account.displayCoin) 金币")
+                    NavigationLink(value: MineRoute.tasks) {
+                        LibraryActionRow(symbol: AppIcon.sparkles.name, title: "任务中心与兑换", value: "\(account.displayCoin) 金币")
                     }
                     .buttonStyle(.pressable(scale: 0.985))
                 }

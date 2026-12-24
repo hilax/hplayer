@@ -142,7 +142,7 @@ struct SettingsView: View {
                 Spacer(minLength: 0)
             }
             HStack(spacing: 0) {
-                NavigationLink(value: MineRoute.vipCenter) {
+                NavigationLink(value: MineRoute.tasks) {
                     stat("\(account.displayCoin)", "金币")
                 }
                 .buttonStyle(.plain)
@@ -224,16 +224,11 @@ struct SettingsView: View {
     private var activityGroup: some View {
         SettingsSection(title: "") {
             if account.isSignedIn {
-                NavigationLink(value: MineRoute.vipCenter) {
-                    LibraryActionRow(symbol: AppIcon.sparkles.name, title: "会员与兑换",
-                                     value: account.displayIsVip ? account.displayVipName : "\(account.displayCoin) 金币",
-                                     valueHighlighted: account.displayIsVip)
-                }
-                .buttonStyle(.pressable(scale: 0.985))
-                .accessibilityIdentifier("mine.vipCenter")
                 NavigationLink(value: MineRoute.tasks) {
                     LibraryActionRow(symbol: AppIcon.checklist.name, title: "任务中心",
-                                     value: account.signedToday ? "" : "可签到",
+                                     value: account.signedToday
+                                         ? (account.displayIsVip ? account.displayVipName : "\(account.displayCoin) 金币")
+                                         : "可签到",
                                      valueHighlighted: !account.signedToday)
                 }
                 .buttonStyle(.pressable(scale: 0.985))
@@ -946,7 +941,6 @@ private struct AppearancePreview: View {
 enum MineRoute: Hashable {
     case watchlist
     case tasks
-    case vipCenter
     case coinRecords
     case signCalendar
     case messages

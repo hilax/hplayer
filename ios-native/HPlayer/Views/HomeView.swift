@@ -376,8 +376,6 @@ private struct HomeNavigationShell<Content: View>: View {
                         AnimeWatchlistView()
                     case .tasks:
                         AnimeTasksView()
-                    case .vipCenter:
-                        AnimeVipCenterView()
                     case .coinRecords:
                         AnimeCoinRecordsView()
                     case .signCalendar:
