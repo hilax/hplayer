@@ -1183,6 +1183,226 @@ final class LocalStreamProxyTests: XCTestCase {
             .cuesAtTail(start: largeTotal - 1_572_864, end: largeTotal - 1)
         )
     }
+
+    /// 伪装 PNG/图片分片带 `#EXT-X-BYTERANGE` 且文件尾多出十几个 PNG IEND 字节时：
+    /// 改写后的清单必须剥离 `#EXT-X-BYTERANGE` 并虚拟化为 `?br=start-end`，
+    /// 对 mpv 返回的 `Content-Range` 总长必须等于分片虚拟长度而非原图总长，彻底避免 FFmpeg `reconnect=1` 陷入 EOF 重连死循环。
+    func testRewritesHlsByteRangeIntoVirtualSegmentWithExactTotalLength() async throws {
+        let pngBytes = pattern(212) // 32 字节 PNG 头 + 100 字节分片0 + 64 字节分片1 + 16 字节 PNG IEND 尾
+        let seg0Payload = Data(pngBytes[32..<132])
+        let seg1Payload = Data(pngBytes[132..<196])
+        let m3u8 = """
+        #EXTM3U
+        #EXT-X-VERSION:4
+        #EXT-X-TARGETDURATION:10
+        #EXTINF:5.0,
+        #EXT-X-BYTERANGE:100@32
+        https://img.example.com/disguised.png
+        #EXTINF:5.0,
+        #EXT-X-BYTERANGE:64
+        https://img.example.com/disguised.png
+        #EXT-X-ENDLIST
+        """
+
+        ScriptedUpstream.install([
+            .reply(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(m3u8.utf8)),
+            // 分片0：上游回 206，总长为原图 212（末尾多 16 字节 PNG IEND）
+            .reply(status: 206, headers: [
+                "Content-Type": "image/png",
+                "Content-Length": "\(seg0Payload.count)",
+                "Content-Range": "bytes 32-131/212",
+            ], body: seg0Payload),
+            // 分片1：上游忽略 Range 直接回 200 全图 212 字节，验证代理端按虚拟范围精准切片
+            .reply(status: 200, headers: [
+                "Content-Type": "image/png",
+                "Content-Length": "\(pngBytes.count)",
+            ], body: pngBytes),
+        ])
+
+        let proxy = LocalStreamProxy(protocolClasses: [ScriptedUpstream.self])
+        let playlistURL = try XCTUnwrap(URL(string: "https://cdn.example.com/live/ep4.m3u8"))
+        let localResult = await proxy.localURL(for: playlistURL, headers: [:])
+        let local = try XCTUnwrap(localResult)
+
+        let playlistResp = try fetch(local, range: "bytes=0-")
+        XCTAssertEqual(playlistResp.status, 200)
+        let rewritten = String(decoding: playlistResp.body, as: UTF8.self)
+        XCTAssertFalse(rewritten.contains("#EXT-X-BYTERANGE"), "改写后的清单不应再暴露 EXT-X-BYTERANGE 给 FFmpeg:\n\(rewritten)")
+
+        let segURLs = rewritten.components(separatedBy: "\n").filter { $0.hasPrefix("http://127.0.0.1:") }
+        XCTAssertEqual(segURLs.count, 2)
+        XCTAssertTrue(segURLs[0].contains("?br=32-131"), segURLs[0])
+        XCTAssertTrue(segURLs[1].contains("?br=132-195"), segURLs[1])
+
+        // 模拟 FFmpeg 带 Range: bytes=0- 请求分片0
+        let seg0Resp = try fetch(try XCTUnwrap(URL(string: segURLs[0])), range: "bytes=0-")
+        XCTAssertEqual(seg0Resp.status, 206)
+        XCTAssertEqual(seg0Resp.body, seg0Payload)
+        XCTAssertTrue(seg0Resp.head.contains("Content-Length: 100"), seg0Resp.head)
+        XCTAssertTrue(seg0Resp.head.contains("Content-Range: bytes 0-99/100"), seg0Resp.head)
+        XCTAssertFalse(seg0Resp.head.contains("/212"), "绝不能把原图总长 212 泄漏给 FFmpeg: \(seg0Resp.head)")
+
+        // 模拟不带 Range 的普通 GET 请求分片1（且上游回 200 全图）
+        let seg1Resp = try fetch(try XCTUnwrap(URL(string: segURLs[1])), range: nil)
+        XCTAssertEqual(seg1Resp.status, 200)
+        XCTAssertEqual(seg1Resp.body, seg1Payload)
+        XCTAssertTrue(seg1Resp.head.contains("Content-Length: 64"), seg1Resp.head)
+        XCTAssertFalse(seg1Resp.head.contains("Content-Range:"), seg1Resp.head)
+
+        // 确认向上游发送的 Range：m3u8 不带 Range，两片分别带精准物理字节范围
+        XCTAssertEqual(ScriptedUpstream.receivedRanges(), [nil, "bytes=32-131", "bytes=132-195"])
+    }
+
+    /// FFmpeg 探测格式与 HLS 解复用器会在百毫秒内连续两次请求同一份 m3u8；
+    /// 代理应短时缓存改写后的清单并直接返回 200 OK，避免二次上游网络往返。
+    func testCachesRewrittenPlaylistForDuplicateProbeRequest() async throws {
+        let m3u8 = "#EXTM3U\n#EXTINF:6.0,\nhttps://cdn.example.com/seg0.ts\n#EXT-X-ENDLIST\n"
+        ScriptedUpstream.install([
+            .reply(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(m3u8.utf8)),
+        ])
+
+        let proxy = LocalStreamProxy(protocolClasses: [ScriptedUpstream.self])
+        let playlistURL = try XCTUnwrap(URL(string: "https://cdn.example.com/temp/ep2.m3u8"))
+        let localResult = await proxy.localURL(for: playlistURL, headers: [:])
+        let local = try XCTUnwrap(localResult)
+
+        let first = try fetch(local, range: "bytes=0-")
+        let second = try fetch(local, range: "bytes=0-")
+        XCTAssertEqual(first.status, 200)
+        XCTAssertEqual(second.status, 200)
+        XCTAssertEqual(first.body, second.body)
+        XCTAssertEqual(ScriptedUpstream.receivedURLs().count, 1, "短时缓存命中后二次 m3u8 请求不应再访问上游")
+        XCTAssertEqual(ScriptedUpstream.receivedRanges(), [nil])
+    }
+
+    /// 即使调用方未传 streamID，HLS 子分片也必须被识别为子流：不被 115 2MiB 策略切块、不污染 48MiB blockCache、且能正确向看门狗汇报健康状态。
+    func testPlaylistChildSegmentsRecognizedWithoutExplicitStreamIDAndNotChunked() async throws {
+        let m3u8 = "#EXTM3U\n#EXTINF:5.0,\nhttps://gw.alipayobjects.com/os/seg0/original\n#EXT-X-ENDLIST\n"
+        let segBody = pattern(80_000)
+        ScriptedUpstream.install([
+            .reply(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(m3u8.utf8)),
+            .hold(status: 206, headers: [
+                "Content-Type": "image/png",
+                "Content-Length": "\(segBody.count)",
+                "Content-Range": "bytes 0-\(segBody.count - 1)/\(segBody.count)",
+            ], body: Data(segBody.prefix(65_536))),
+        ])
+
+        let proxy = LocalStreamProxy(protocolClasses: [ScriptedUpstream.self])
+        proxy.setChunkSizeForTesting(4096, initial: 4096)
+        let playlistURL = try XCTUnwrap(URL(string: "https://cdn.example.com/no-stream-id.m3u8"))
+        let localResult = await proxy.localURL(for: playlistURL, headers: [:], streamID: nil)
+        let local = try XCTUnwrap(localResult)
+
+        let playlistResp = try fetch(local, range: nil)
+        XCTAssertEqual(playlistResp.status, 200)
+        let segLine = try XCTUnwrap(String(decoding: playlistResp.body, as: UTF8.self).components(separatedBy: "\n").first { $0.contains("/original") })
+        let segURL = try XCTUnwrap(URL(string: segLine))
+
+        let client = try openStream(segURL, range: "bytes=0-")
+        defer { close(client) }
+        _ = try readUntil(client, bodyBytes: 65_536)
+
+        XCTAssertEqual(ScriptedUpstream.receivedRanges().last ?? nil, "bytes=0-", "HLS 子分片不应被 115 分段策略改成 bytes=0-4095")
+        XCTAssertEqual(proxy.cachedByteCountForTesting(), 0, "HLS 子分片不应写入 115 的 StreamBlockCache")
+        XCTAssertTrue(proxy.isStreamHealthyOrRecovering(for: local), "未传 streamID 时子分片活跃下载也应向主清单看门狗报告健康")
+    }
+
+    /// 开启 HLS 并发预取后：解析完清单即并行预取密钥与前 N 个分片（含 BYTERANGE），后续命中内存零上游请求并随播放推进自动淘汰旧片。
+    func testHlsPrefetchConcurrentlyCachesKeyAndUpcomingSegmentsAndAdoptsInFlight() async throws {
+        let keyBytes = Data((0..<16).map { UInt8($0) })
+        let rawBlob = pattern(2000) // 4 段各 256 字节，从偏移 64 起，末尾留 912 字节多余数据
+        let m3u8 = """
+        #EXTM3U
+        #EXT-X-VERSION:4
+        #EXT-X-KEY:METHOD=AES-128,URI="/keys/key.bin"
+        #EXTINF:5.0,
+        #EXT-X-BYTERANGE:256@64
+        https://img.example.com/s0.png
+        #EXTINF:5.0,
+        #EXT-X-BYTERANGE:256@64
+        https://img.example.com/s1.png
+        #EXTINF:5.0,
+        #EXT-X-BYTERANGE:256@64
+        https://img.example.com/s2.png
+        #EXTINF:5.0,
+        #EXT-X-BYTERANGE:256@64
+        https://img.example.com/s3.png
+        #EXT-X-ENDLIST
+        """
+
+        RoutedURLProtocol.install { req in
+            let path = req.url?.path ?? ""
+            if path.hasSuffix(".m3u8") {
+                return RoutedURLProtocol.Reply(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(m3u8.utf8))
+            }
+            if path.hasSuffix("key.bin") {
+                return RoutedURLProtocol.Reply(status: 200, headers: ["Content-Type": "application/octet-stream", "Content-Length": "16"], body: keyBytes)
+            }
+            let slice = Data(rawBlob[64..<320])
+            let delay: TimeInterval = path.hasSuffix("s1.png") ? 0.15 : 0
+            return RoutedURLProtocol.Reply(
+                status: 206,
+                headers: [
+                    "Content-Type": "image/png",
+                    "Content-Length": "\(slice.count)",
+                    "Content-Range": "bytes 64-319/\(rawBlob.count)",
+                ],
+                body: slice,
+                delay: delay
+            )
+        }
+
+        let proxy = LocalStreamProxy(protocolClasses: [RoutedURLProtocol.self])
+        proxy.setHLSPrefetchForTesting(enabled: true, concurrency: 2, maxTotalBytes: 64 * 1024)
+        let playlistURL = try XCTUnwrap(URL(string: "https://cdn.example.com/prefetch/play.m3u8"))
+        let localResult = await proxy.localURL(for: playlistURL, headers: [:], streamID: "anime:prefetch")
+        let local = try XCTUnwrap(localResult)
+
+        let playlistResp = try fetch(local, range: nil)
+        XCTAssertEqual(playlistResp.status, 200)
+        let text = String(decoding: playlistResp.body, as: UTF8.self)
+        let lines = text.components(separatedBy: "\n")
+        let keyLine = try XCTUnwrap(lines.first { $0.contains("URI=\"http://127.0.0.1:") })
+        let keyURLStr = try XCTUnwrap(keyLine.components(separatedBy: "URI=\"").last?.components(separatedBy: "\"").first)
+        let segURLs = lines.filter { $0.hasPrefix("http://127.0.0.1:") }
+        XCTAssertEqual(segURLs.count, 4)
+
+        // 稍等片刻让 key.bin 与 s0 完成预取，而 s1（延迟 150ms）仍在途以覆盖在途接管路径
+        try await Task.sleep(nanoseconds: 60_000_000)
+
+        let keyResp = try fetch(try XCTUnwrap(URL(string: keyURLStr)), range: "bytes=0-")
+        XCTAssertEqual(keyResp.status, 206)
+        XCTAssertEqual(keyResp.body, keyBytes)
+
+        let s0Resp = try fetch(try XCTUnwrap(URL(string: segURLs[0])), range: "bytes=0-")
+        XCTAssertEqual(s0Resp.status, 206)
+        XCTAssertEqual(s0Resp.body, Data(rawBlob[64..<320]))
+        XCTAssertTrue(s0Resp.head.contains("Content-Range: bytes 0-255/256"), s0Resp.head)
+
+        let s1Resp = try fetch(try XCTUnwrap(URL(string: segURLs[1])), range: "bytes=0-")
+        XCTAssertEqual(s1Resp.status, 206)
+        XCTAssertEqual(s1Resp.body, Data(rawBlob[64..<320]))
+        XCTAssertTrue(s1Resp.head.contains("Content-Range: bytes 0-255/256"), s1Resp.head)
+
+        let s2Resp = try fetch(try XCTUnwrap(URL(string: segURLs[2])), range: "bytes=0-")
+        XCTAssertEqual(s2Resp.status, 206)
+        XCTAssertEqual(s2Resp.body, Data(rawBlob[64..<320]))
+
+        let s3Resp = try fetch(try XCTUnwrap(URL(string: segURLs[3])), range: "bytes=0-")
+        XCTAssertEqual(s3Resp.status, 206)
+        XCTAssertEqual(s3Resp.body, Data(rawBlob[64..<320]))
+
+        // 确认每个资源（m3u8、key.bin、s0~s3）至多向上游发起 1 次请求（预取命中与在途接管均零重复请求）
+        let paths = RoutedURLProtocol.requests().compactMap { $0.url?.lastPathComponent }
+        for expected in ["play.m3u8", "key.bin", "s0.png", "s1.png", "s2.png", "s3.png"] {
+            let count = paths.filter { $0 == expected }.count
+            XCTAssertEqual(count, 1, "\(expected) 应仅向上游请求 1 次，实际 \(count) 次: \(paths)")
+        }
+        // 推进到 s3 后，早期分片（s0、s1）应已被滑动窗口淘汰
+        let stats = proxy.hlsPrefetchStatsForTesting()
+        XCTAssertLessThanOrEqual(stats.cachedBytes, 16 + 256 * 2, "旧分片应被窗口淘汰以控制内存占用")
+    }
 }
 
 private final class RenewCounter: @unchecked Sendable {

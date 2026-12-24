@@ -63,6 +63,24 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     /// 尚未收到上游 HTTP 响应头（0 字节首包黑洞）时的阶梯超时：
     /// 首轮 2.0s 立刻轮换连接池重试，第 2 轮 3.5s 仍 0 字节则立刻换 115 新直链切 CDN 节点，避免长卡。
     fileprivate var responseHeaderTimeouts: [TimeInterval] = [2.0, 3.5]
+    fileprivate var usesCustomResponseHeaderTimeouts = false
+    /// HLS 播放列表与分片常位于第三方图床/对象存储 CDN，冷启动与边缘回源偶发 2~6s 首包；
+    /// 放宽首包阈值避免误杀正常响应与频繁轮换连接池。
+    fileprivate var hlsPlaylistHeaderTimeouts: [TimeInterval] = [5.0, 8.0]
+    fileprivate var hlsSegmentHeaderTimeouts: [TimeInterval] = [6.0, 9.0]
+    /// HLS 密钥与分片并发预取开关（生产环境默认开启；自定义 URLProtocol 的单测默认关闭以免打乱脚本队列，可由测试显式开启）。
+    fileprivate var hlsPrefetchEnabled: Bool = true
+    fileprivate var hlsPrefetchConcurrency: Int = 4
+    fileprivate var hlsPlaylistCacheTTL: TimeInterval = 15.0
+    fileprivate var hlsMaxTotalCacheBytes: Int = 20 * 1_048_576
+    fileprivate var hlsMaxSinglePrefetchBytes: Int = 8 * 1_048_576
+    /// profile -> playlistKey（即使 streamID 为 nil 也能稳定识别 HLS 子分片与健康状态）
+    private var playlistProfiles: [String: String] = [:]
+    /// 短时缓存刚改写好的 m3u8 内容，消解 FFmpeg 探测 + HLS 解复用器连续两次拉取同一列表的网络往返。
+    private var cachedPlaylists: [String: CachedPlaylistResponse] = [:]
+    private var cachedPlaylistOrder: [String] = []
+    /// 当前活跃 HLS 会话的并发预取状态（同时只保留一份，切集/换清晰度立即取消旧任务并释放内存）。
+    private var hlsPrefetchState: HLSPrefetchState?
     /// 当前连接断开后延迟多久再唤醒之前让出的旧连接：避开 FFmpeg 关旧连新之间的毫秒空隙，防止僵尸旧连接复活撞车。
     fileprivate var yieldResumeDelay: TimeInterval = 0.3
     /// 从本机中转开始续传算起，给当前请求一个恢复窗口。播放器在此期间保留 mpv 的缓冲。
@@ -86,6 +104,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
 
     init(protocolClasses: [AnyClass]? = nil) {
         self.customProtocolClasses = protocolClasses
+        self.hlsPrefetchEnabled = (protocolClasses == nil)
         let opQueue = OperationQueue()
         opQueue.maxConcurrentOperationCount = 1
         opQueue.underlyingQueue = queue
@@ -98,6 +117,11 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             self?.queue.async {
                 self?.lastPortCheck = nil
                 self?.checkListenerIfNeeded()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.queue.async {
+                self?.purgeHLSCachesOnMemoryWarning()
             }
         }
     }
@@ -318,7 +342,8 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                         }
                         self.lastProblem = ""
                         let generation = streamID.map { self.advanceGeneration(for: $0) } ?? 0
-                        let profile = self.register(headers, streamID: streamID, generation: generation)
+                        let isPlaylistRoot = playlistRenew != nil || Self.looksLikePlaylistURL(upstream)
+                        let profile = self.register(headers, streamID: streamID, generation: generation, forceUnique: isPlaylistRoot)
                         let key = self.renewalKey(streamID: streamID, upstream: upstream)
                         if let renewStream {
                             self.registerRenewal(forKey: key, renewStream)
@@ -327,9 +352,17 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                         }
                         if let playlistFetch = playlistRenew ?? (Self.looksLikePlaylistURL(upstream) ? renew : nil) {
                             self.registerPlaylistEntry(forKey: key, rootURL: upstream, headers: headers, fetchRoot: playlistFetch)
+                            self.markProfileAsPlaylist(profile, key: key)
+                        } else if isPlaylistRoot {
+                            self.ensurePlaylistEntry(forKey: key, rootURL: upstream, headers: headers)
+                            self.markProfileAsPlaylist(profile, key: key)
                         }
                         if streamID != nil {
                             self.preemptOlderConnections(forKey: key, activeGeneration: generation)
+                            self.cancelHLSPrefetchIfOwnedByOtherProfile(forStreamKey: key, activeProfile: profile)
+                        }
+                        if isPlaylistRoot {
+                            self.cancelHLSPrefetch(exceptProfile: profile)
                         }
                         continuation.resume(returning: Self.localURL(for: upstream, port: port, profile: profile))
                     }
@@ -352,12 +385,17 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     func refreshActiveUpstream(for localURL: URL) -> Bool {
         queue.sync {
             guard let target = resolve(path: localURL.path) else { return false }
-            let key = target.streamID ?? target.url.absoluteString
+            let key = target.streamID ?? target.playlistKey ?? target.url.absoluteString
             if renewals[key]?.refreshing == true || playlistEntries[key]?.refreshing == true {
                 return false
             }
+            let isPlaylistProfile = playlistProfiles[target.profile] != nil || playlistEntries[key] != nil
             let candidates = connections.values
-                .filter { $0.matchesStreamKey(key) && $0.matchesProfile(target.profile) && $0.canRefreshUpstream }
+                .filter {
+                    $0.matchesProfile(target.profile)
+                        && (isPlaylistProfile || $0.matchesStreamKey(key))
+                        && $0.canRefreshUpstream
+                }
                 .sorted { $0.serial > $1.serial }
             guard let active = candidates.first else { return false }
             return active.forceRefreshUpstream()
@@ -371,9 +409,9 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         return readHealth { state in
             guard localURL.port == Int(state.port) else { return false }
             let streamID = state.profileStreamIDs[parsed.profile] ?? nil
-            let key = streamID ?? parsed.url.absoluteString
+            let key = streamID ?? state.playlistProfileKeys[parsed.profile] ?? parsed.url.absoluteString
             let active = state.connections.values.filter { $0.profile == parsed.profile && $0.isActiveMediaRequest }
-            if state.playlistKeys.contains(key) {
+            if state.playlistKeys.contains(key) || state.playlistProfileKeys[parsed.profile] != nil {
                 return active.contains { $0.isRecovering(at: uptime) }
             }
             return active.filter { $0.matchesStreamKey(key) }.max { $0.serial < $1.serial }?.isRecovering(at: uptime) == true
@@ -387,12 +425,17 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
         return readHealth { state in
             let streamID = state.profileStreamIDs[parsed.profile] ?? nil
-            let key = streamID ?? parsed.url.absoluteString
+            let key = streamID ?? state.playlistProfileKeys[parsed.profile] ?? parsed.url.absoluteString
             if state.refreshingRenewalKeys.contains(key) || state.refreshingPlaylistKeys.contains(key) {
                 return true
             }
+            let isPlaylistProfile = state.playlistKeys.contains(key) || state.playlistProfileKeys[parsed.profile] != nil
+            if isPlaylistProfile && state.hlsPrefetchHealthyProfiles.contains(parsed.profile) {
+                return true
+            }
             return state.connections.values.contains {
-                $0.matchesStreamKey(key) && $0.profile == parsed.profile
+                $0.profile == parsed.profile
+                    && (isPlaylistProfile || $0.matchesStreamKey(key))
                     && ($0.isActivelyReceivingOrRecovering(at: now, minHealthySpeed: state.minHealthySpeed) || $0.isRecovering(at: now))
             }
         }
@@ -508,7 +551,36 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     }
 
     func setResponseHeaderTimeoutsForTesting(_ timeouts: [TimeInterval]) {
-        queue.sync { responseHeaderTimeouts = timeouts }
+        queue.sync {
+            responseHeaderTimeouts = timeouts
+            usesCustomResponseHeaderTimeouts = true
+        }
+    }
+
+    func setHLSPrefetchForTesting(
+        enabled: Bool,
+        concurrency: Int = 4,
+        maxTotalBytes: Int = 20 * 1_048_576,
+        playlistCacheTTL: TimeInterval? = nil
+    ) {
+        queue.sync {
+            hlsPrefetchEnabled = enabled
+            hlsPrefetchConcurrency = max(1, concurrency)
+            hlsMaxTotalCacheBytes = max(1024, maxTotalBytes)
+            if let playlistCacheTTL {
+                hlsPlaylistCacheTTL = max(0, playlistCacheTTL)
+            }
+            if !enabled {
+                cancelHLSPrefetch(exceptProfile: nil)
+            }
+        }
+    }
+
+    func hlsPrefetchStatsForTesting() -> (cachedSegments: Int, cachedBytes: Int, inFlight: Int) {
+        queue.sync {
+            guard let state = hlsPrefetchState else { return (0, 0, 0) }
+            return (state.completed.count, state.cachedBytes, state.inFlight.count)
+        }
     }
 
     func setYieldResumeDelayForTesting(_ seconds: TimeInterval) {
@@ -731,9 +803,9 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         }
     }
 
-    private func register(_ headers: [String: String], streamID: String?, generation: Int) -> String {
-        if streamID == nil,
-           let existing = profiles.first(where: { $0.value.streamID == nil && $0.value.headers == headers })?.key {
+    private func register(_ headers: [String: String], streamID: String?, generation: Int, forceUnique: Bool = false) -> String {
+        if streamID == nil && !forceUnique,
+           let existing = profiles.first(where: { $0.value.streamID == nil && playlistProfiles[$0.key] == nil && $0.value.headers == headers })?.key {
             return existing
         }
         let id = String(UUID().uuidString.prefix(8)).lowercased()
@@ -743,13 +815,31 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         if profileOrder.count > 32 {
             let evicted = profileOrder.removeFirst()
             profiles.removeValue(forKey: evicted)
+            playlistProfiles.removeValue(forKey: evicted)
+            invalidateCachedPlaylists(forProfile: evicted)
+            if hlsPrefetchState?.profile == evicted {
+                cancelHLSPrefetch(exceptProfile: nil)
+            }
             evictedProfile = evicted
         }
         updateHealth {
             $0.profileStreamIDs[id] = streamID
-            if let evictedProfile { $0.profileStreamIDs.removeValue(forKey: evictedProfile) }
+            if let evictedProfile {
+                $0.profileStreamIDs.removeValue(forKey: evictedProfile)
+                $0.playlistProfileKeys.removeValue(forKey: evictedProfile)
+                $0.hlsPrefetchHealthyProfiles.remove(evictedProfile)
+            }
         }
         return id
+    }
+
+    fileprivate func markProfileAsPlaylist(_ profile: String, key: String) {
+        playlistProfiles[profile] = key
+        updateHealth { $0.playlistProfileKeys[profile] = key }
+    }
+
+    fileprivate func playlistKey(forProfile profile: String) -> String? {
+        playlistProfiles[profile]
     }
 
     private func registerRenewal(forKey key: String, _ renew: @escaping () async throws -> RenewedUpstream) {
@@ -782,16 +872,22 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     }
 
     fileprivate func ensurePlaylistEntry(forKey key: String, rootURL: URL, headers: [String: String]) {
-        guard playlistEntries[key] == nil, let renewal = renewals[key] else { return }
-        let fetch = renewal.fetch
-        playlistEntries[key] = PlaylistEntry(rootURL: rootURL, headers: headers, fetchRoot: { try await fetch().url })
+        guard playlistEntries[key] == nil else { return }
+        let fetchRoot: (() async throws -> URL)? = renewals[key].map { renewal in
+            let fetch = renewal.fetch
+            return { try await fetch().url }
+        }
+        playlistEntries[key] = PlaylistEntry(rootURL: rootURL, headers: headers, fetchRoot: fetchRoot)
         updateHealth { $0.playlistKeys.insert(key) }
     }
 
-    fileprivate func isPlaylistChild(url: URL, forKey key: String) -> Bool {
-        guard let entry = playlistEntries[key] else { return false }
+    fileprivate func isPlaylistChild(url: URL, forProfile profile: String, streamKey: String?) -> Bool {
+        let resolvedKey = streamKey ?? playlistProfiles[profile]
+        guard let resolvedKey, let entry = playlistEntries[resolvedKey] else { return false }
         if url == entry.rootURL || Self.looksLikePlaylistURL(url) { return false }
-        return entry.originalByChildURL[url.absoluteString] != nil || !entry.latestByOriginalURL.isEmpty
+        return entry.originalByChildURL[url.absoluteString] != nil
+            || !entry.latestByOriginalURL.isEmpty
+            || playlistProfiles[profile] != nil
     }
 
     /// 原始地址现在该用哪个地址去连（换过新地址就用新的）
@@ -815,7 +911,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     }
 
     fileprivate func canRenew(forKey key: String) -> Bool {
-        renewals[key] != nil || playlistEntries[key] != nil
+        renewals[key] != nil || playlistEntries[key]?.fetchRoot != nil
     }
 
     /// 地址 `failed` 被拒绝了，值不值得换新地址：正在换、或者别的连接已经换好了 → 值得（直接用）；
@@ -885,7 +981,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
 
     /// m3u8 分片（.ts / init / key）403 过期时：重新拉取最新的 m3u8 播放列表并定位到同一个分片的新签名地址。
     fileprivate func renewPlaylistSegment(forKey key: String, originalSegment: URL, failed: URL, completion: @escaping (URL?) -> Void) {
-        guard let entry = playlistEntries[key] else {
+        guard let entry = playlistEntries[key], let fetchRoot = entry.fetchRoot else {
             completion(nil)
             return
         }
@@ -899,7 +995,6 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         guard !entry.refreshing else { return }
         entry.refreshing = true
         updateHealth { $0.refreshingPlaylistKeys.insert(key) }
-        let fetchRoot = entry.fetchRoot
         let headers = entry.headers
         let session = self.session!
         Task {
@@ -940,6 +1035,10 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                         renewal.renewedAt = Date()
                     }
                     entry.applyRefreshedSegments(updatedSegments)
+                    self.invalidateCachedPlaylists(forStreamKey: key)
+                    if self.hlsPrefetchState?.streamKey == key {
+                        self.cancelHLSPrefetch(exceptProfile: nil)
+                    }
                     self.note("已刷新 m3u8 分片地址（共 \(updatedSegments.count) 段）")
                 } else {
                     self.note("刷新 m3u8 分片失败：\(failure.isEmpty ? "空列表" : failure)")
@@ -951,34 +1050,104 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         }
     }
 
-    private static func parsePath(_ path: String) -> (url: URL, profile: String)? {
-        let pathOnly = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+    private static func parsePath(_ path: String) -> (url: URL, profile: String, byteRange: ByteRangeSpan?)? {
+        let components = path.split(separator: "?", maxSplits: 1)
+        let pathOnly = components.first.map(String.init) ?? path
+        var byteRange: ByteRangeSpan?
+        if components.count == 2 {
+            for pair in components[1].split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                if kv.count == 2, kv[0] == "br" {
+                    let bounds = kv[1].split(separator: "-")
+                    if bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]), start >= 0, end >= start {
+                        byteRange = ByteRangeSpan(start: start, end: end)
+                    }
+                }
+            }
+        }
         let parts = pathOnly.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard parts.count >= 3, parts[0] == "v" else { return nil }
         var encoded = parts[2].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         while encoded.count % 4 != 0 { encoded += "=" }
         guard let data = Data(base64Encoded: encoded), let text = String(data: data, encoding: .utf8),
               let url = URL(string: text) else { return nil }
-        return (url, parts[1])
+        return (url, parts[1], byteRange)
     }
 
-    fileprivate func resolve(path: String) -> (url: URL, headers: [String: String], profile: String, streamID: String?, generation: Int)? {
+    fileprivate func resolve(path: String) -> (url: URL, headers: [String: String], profile: String, streamID: String?, playlistKey: String?, generation: Int, byteRange: ByteRangeSpan?)? {
         guard let parsed = Self.parsePath(path) else { return nil }
         let profile = profiles[parsed.profile]
-        return (parsed.url, profile?.headers ?? [:], parsed.profile, profile?.streamID, profile?.generation ?? 0)
+        return (parsed.url, profile?.headers ?? [:], parsed.profile, profile?.streamID, playlistProfiles[parsed.profile], profile?.generation ?? 0, parsed.byteRange)
     }
 
-    /// m3u8 里的一行：分片地址、以及 URI="…"（密钥、字幕、初始化分片）都换成本机中转地址
-    fileprivate func rewritePlaylist(_ text: String, base: URL, profile: String, streamKey: String?) -> String {
-        var index = 0
+    private static func parseHlsByteRangeSpec(_ spec: String) -> (length: Int64, offset: Int64?)? {
+        let cleaned = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let parts = cleaned.split(separator: "@", maxSplits: 1)
+        guard let length = Int64(parts[0]), length > 0 else { return nil }
+        if parts.count == 2 {
+            guard let offset = Int64(parts[1]), offset >= 0 else { return nil }
+            return (length, offset)
+        }
+        return (length, nil)
+    }
+
+    /// m3u8 里的一行：分片地址、以及 URI="…"（密钥、字幕、初始化分片）都换成本机中转地址；
+    /// 同时将 `#EXT-X-BYTERANGE` 虚拟化进本机代理 URL 的 `?br=start-end` 查询参数中并移除该标签，
+    /// 避免伪装 PNG/图片尾字节导致 FFmpeg `http.c` 在 `reconnect=1` 下把分片结束误判为提前 EOF 陷入循环重连。
+    fileprivate func rewritePlaylist(_ text: String, base: URL, profile: String, streamKey: String?, headers: [String: String]) -> String {
         var recorded: [URL] = []
-        let lines = text.components(separatedBy: "\n").map { line -> String in
+        var prefetchKeys: [HLSSegmentSpec] = []
+        var prefetchMedia: [HLSSegmentSpec] = []
+        var isMasterPlaylist = false
+        var pendingByteRange: (length: Int64, offset: Int64?)?
+        var lastByteRangeEndByURI: [String: Int64] = [:]
+        var outLines: [String] = []
+        let rawLines = text.components(separatedBy: "\n")
+        outLines.reserveCapacity(rawLines.count)
+
+        for line in rawLines {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return line }
+            guard !trimmed.isEmpty else {
+                outLines.append(line)
+                continue
+            }
             if trimmed.hasPrefix("#") {
-                guard trimmed.contains("URI=\"") else { return line }
+                if trimmed.hasPrefix("#EXT-X-STREAM-INF:") {
+                    isMasterPlaylist = true
+                }
+                if trimmed.hasPrefix("#EXT-X-BYTERANGE:") {
+                    let spec = String(trimmed.dropFirst("#EXT-X-BYTERANGE:".count))
+                    if let parsed = Self.parseHlsByteRangeSpec(spec) {
+                        pendingByteRange = parsed
+                        // 剥离 EXT-X-BYTERANGE，改由本机代理 URL `?br=start-end` 提供等长虚拟分片
+                        continue
+                    }
+                    outLines.append(line)
+                    continue
+                }
+                guard trimmed.contains("URI=\"") else {
+                    outLines.append(line)
+                    continue
+                }
+                let isKeyTag = trimmed.hasPrefix("#EXT-X-KEY:")
+                let isMapTag = trimmed.hasPrefix("#EXT-X-MAP:")
+                var mapByteRange: ByteRangeSpan?
+                var workingLine = trimmed
+                if isMapTag, let brRange = workingLine.range(of: #",?\s*BYTERANGE="([^"]+)""#, options: .regularExpression) {
+                    let matched = String(workingLine[brRange])
+                    if let q1 = matched.firstIndex(of: "\""),
+                       let q2 = matched[matched.index(after: q1)...].firstIndex(of: "\"") {
+                        let spec = String(matched[matched.index(after: q1)..<q2])
+                        if let parsed = Self.parseHlsByteRangeSpec(spec) {
+                            let start = parsed.offset ?? 0
+                            mapByteRange = ByteRangeSpan(start: start, end: start + parsed.length - 1)
+                            workingLine.removeSubrange(brRange)
+                        }
+                    }
+                }
                 var result = ""
-                var rest = Substring(trimmed)
+                var rest = Substring(workingLine)
                 while let start = rest.range(of: "URI=\"") {
                     result += rest[..<start.upperBound]
                     rest = rest[start.upperBound...]
@@ -987,24 +1156,48 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                     if let abs = URL(string: ref, relativeTo: base)?.absoluteURL,
                        let scheme = abs.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                         recorded.append(abs)
-                        index += 1
+                        if isKeyTag || isMapTag {
+                            prefetchKeys.append(HLSSegmentSpec(url: abs, byteRange: mapByteRange, isKey: true))
+                        }
                     }
-                    result += proxied(ref, base: base, profile: profile)
+                    result += proxied(ref, base: base, profile: profile, byteRange: mapByteRange)
                     rest = rest[end...]
                 }
-                return result + rest
+                outLines.append(result + rest)
+                continue
             }
+
+            var resolvedByteRange: ByteRangeSpan?
             if let abs = URL(string: trimmed, relativeTo: base)?.absoluteURL,
                let scheme = abs.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                 recorded.append(abs)
-                index += 1
+                if let pending = pendingByteRange {
+                    let start = pending.offset ?? (lastByteRangeEndByURI[abs.absoluteString].map { $0 + 1 } ?? 0)
+                    let end = start + pending.length - 1
+                    lastByteRangeEndByURI[abs.absoluteString] = end
+                    resolvedByteRange = ByteRangeSpan(start: start, end: end)
+                }
+                pendingByteRange = nil
+                prefetchMedia.append(HLSSegmentSpec(url: abs, byteRange: resolvedByteRange, isKey: false))
+            } else {
+                pendingByteRange = nil
             }
-            return proxied(trimmed, base: base, profile: profile)
+            outLines.append(proxied(trimmed, base: base, profile: profile, byteRange: resolvedByteRange))
         }
+
         if let streamKey, !recorded.isEmpty, let entry = playlistEntries[streamKey] {
             entry.recordInitialSegments(recorded)
         }
-        return lines.joined(separator: "\n")
+        if hlsPrefetchEnabled, !isMasterPlaylist, (!prefetchKeys.isEmpty || !prefetchMedia.isEmpty) {
+            configureHLSPrefetch(
+                profile: profile,
+                streamKey: streamKey ?? playlistProfiles[profile],
+                headers: headers,
+                keys: prefetchKeys,
+                media: prefetchMedia
+            )
+        }
+        return outLines.joined(separator: "\n")
     }
 
     private static func extractPlaylistSegmentURLs(from text: String, base: URL) -> [URL] {
@@ -1032,7 +1225,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         return urls
     }
 
-    private func proxied(_ reference: String, base: URL, profile: String) -> String {
+    private func proxied(_ reference: String, base: URL, profile: String, byteRange: ByteRangeSpan? = nil) -> String {
         guard let absolute = URL(string: reference, relativeTo: base)?.absoluteURL,
               let scheme = absolute.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return reference }
         let encoded = Data(absolute.absoluteString.utf8).base64EncodedString()
@@ -1040,7 +1233,256 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
         let name = absolute.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? "segment"
-        return "http://127.0.0.1:\(port)/v/\(profile)/\(encoded)/\(name.isEmpty ? "segment" : name)"
+        let baseStr = "http://127.0.0.1:\(port)/v/\(profile)/\(encoded)/\(name.isEmpty ? "segment" : name)"
+        if let byteRange {
+            return "\(baseStr)?br=\(byteRange.start)-\(byteRange.end)"
+        }
+        return baseStr
+    }
+
+    // MARK: HLS 播放列表缓存与并发预取
+
+    fileprivate func cachedPlaylistResponse(profile: String, originalURL: URL) -> Data? {
+        guard hlsPlaylistCacheTTL > 0 else { return nil }
+        let cacheKey = "\(profile)|\(originalURL.absoluteString)"
+        guard let cached = cachedPlaylists[cacheKey] else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - cached.cachedAt < hlsPlaylistCacheTTL else {
+            cachedPlaylists.removeValue(forKey: cacheKey)
+            cachedPlaylistOrder.removeAll { $0 == cacheKey }
+            return nil
+        }
+        return cached.body
+    }
+
+    fileprivate func cachePlaylistResponse(profile: String, streamKey: String?, originalURL: URL, body: Data) {
+        guard hlsPlaylistCacheTTL > 0, !body.isEmpty, body.count <= 2 * 1_048_576 else { return }
+        let cacheKey = "\(profile)|\(originalURL.absoluteString)"
+        cachedPlaylists[cacheKey] = CachedPlaylistResponse(
+            profile: profile,
+            streamKey: streamKey,
+            body: body,
+            cachedAt: ProcessInfo.processInfo.systemUptime
+        )
+        cachedPlaylistOrder.removeAll { $0 == cacheKey }
+        cachedPlaylistOrder.append(cacheKey)
+        while cachedPlaylistOrder.count > 8 {
+            let evicted = cachedPlaylistOrder.removeFirst()
+            cachedPlaylists.removeValue(forKey: evicted)
+        }
+    }
+
+    private func invalidateCachedPlaylists(forProfile profile: String) {
+        let keys = cachedPlaylists.filter { $0.value.profile == profile }.map(\.key)
+        for key in keys {
+            cachedPlaylists.removeValue(forKey: key)
+            cachedPlaylistOrder.removeAll { $0 == key }
+        }
+    }
+
+    private func invalidateCachedPlaylists(forStreamKey streamKey: String) {
+        let keys = cachedPlaylists.filter { $0.value.streamKey == streamKey }.map(\.key)
+        for key in keys {
+            cachedPlaylists.removeValue(forKey: key)
+            cachedPlaylistOrder.removeAll { $0 == key }
+        }
+    }
+
+    private func configureHLSPrefetch(
+        profile: String,
+        streamKey: String?,
+        headers: [String: String],
+        keys: [HLSSegmentSpec],
+        media: [HLSSegmentSpec]
+    ) {
+        if let existing = hlsPrefetchState, existing.profile == profile, existing.media == media, existing.keys == keys {
+            return
+        }
+        cancelHLSPrefetch(exceptProfile: nil)
+        let state = HLSPrefetchState(
+            profile: profile,
+            streamKey: streamKey,
+            headers: headers,
+            keys: keys,
+            media: media
+        )
+        hlsPrefetchState = state
+        // 立即并行预取加密密钥（如 key.bin）及片头前 N 个分片，让 mpv 解析完清单后几乎零等待开播
+        for spec in keys {
+            launchHLSPrefetch(spec: spec, in: state)
+        }
+        scheduleHLSMediaPrefetches(from: 0, in: state)
+        syncHLSPrefetchHealth()
+    }
+
+    fileprivate func noteHLSSegmentRequested(profile: String, key: HLSPrefetchKey) {
+        guard hlsPrefetchEnabled, let state = hlsPrefetchState, state.profile == profile else { return }
+        guard let index = state.mediaIndexByKey[key] else { return }
+        state.cursorIndex = index
+        let keepLo = max(0, index - 1)
+        let keepHi = min(state.media.count - 1, index + hlsPrefetchConcurrency)
+
+        // 淘汰已经播放过去的旧分片（保留加密密钥与前 1 个分片以应对回读）
+        let obsoleteCompleted = state.completed.keys.filter { cachedKey in
+            guard let cachedIdx = state.mediaIndexByKey[cachedKey] else { return false }
+            return cachedIdx < keepLo || cachedIdx > keepHi
+        }
+        for obsolete in obsoleteCompleted {
+            if let removed = state.completed.removeValue(forKey: obsolete) {
+                state.cachedBytes = max(0, state.cachedBytes - removed.data.count)
+                state.completedOrder.removeAll { $0 == obsolete }
+            }
+        }
+
+        // 拖动跳转时立刻取消旧窗口外的在途预取，把全部带宽让给新目标位置
+        let staleInFlight = state.inFlight.keys.filter { inFlightKey in
+            guard let segIdx = state.mediaIndexByKey[inFlightKey] else { return false }
+            return segIdx < index || segIdx > keepHi
+        }
+        for stale in staleInFlight {
+            state.inFlight.removeValue(forKey: stale)?.cancel()
+        }
+
+        scheduleHLSMediaPrefetches(from: index + 1, in: state)
+        syncHLSPrefetchHealth()
+    }
+
+    fileprivate func takeCompletedHLSSegment(for key: HLSPrefetchKey) -> CachedHLSSegment? {
+        guard let state = hlsPrefetchState, state.profile == key.profile else { return nil }
+        return state.completed[key]
+    }
+
+    fileprivate func takeAdoptableHLSPrefetch(for key: HLSPrefetchKey) -> HLSPrefetchTransfer? {
+        guard let state = hlsPrefetchState, state.profile == key.profile,
+              let transfer = state.inFlight[key], transfer.canBeAdopted else { return nil }
+        state.inFlight.removeValue(forKey: key)
+        syncHLSPrefetchHealth()
+        return transfer
+    }
+
+    fileprivate func hlsPrefetchDidFinish(_ transfer: HLSPrefetchTransfer, cached: CachedHLSSegment?) {
+        guard let state = hlsPrefetchState, state.profile == transfer.key.profile else { return }
+        if state.inFlight[transfer.key] === transfer {
+            state.inFlight.removeValue(forKey: transfer.key)
+        }
+        if let cached, cached.data.count <= hlsMaxSinglePrefetchBytes {
+            if let existing = state.completed.removeValue(forKey: transfer.key) {
+                state.cachedBytes = max(0, state.cachedBytes - existing.data.count)
+                state.completedOrder.removeAll { $0 == transfer.key }
+            }
+            state.completed[transfer.key] = cached
+            state.cachedBytes += cached.data.count
+            if !transfer.isKey {
+                state.completedOrder.append(transfer.key)
+            }
+            evictHLSPrefetchCacheIfNeeded(in: state)
+        }
+        let nextStart = state.cursorIndex.map { $0 + 1 } ?? 0
+        scheduleHLSMediaPrefetches(from: nextStart, in: state)
+        syncHLSPrefetchHealth()
+    }
+
+    private func scheduleHLSMediaPrefetches(from startIndex: Int, in state: HLSPrefetchState) {
+        guard hlsPrefetchEnabled, !state.media.isEmpty else { return }
+        let limit = min(state.media.count, startIndex + hlsPrefetchConcurrency)
+        guard startIndex < limit else { return }
+        for idx in startIndex..<limit {
+            let activeMediaInFlight = state.inFlight.values.reduce(0) { $0 + ($1.isKey ? 0 : 1) }
+            if activeMediaInFlight >= hlsPrefetchConcurrency { break }
+            if state.cachedBytes >= hlsMaxTotalCacheBytes { break }
+            let spec = state.media[idx]
+            let key = HLSPrefetchKey(profile: state.profile, url: spec.url.absoluteString, byteRange: spec.byteRange)
+            if state.completed[key] != nil || state.inFlight[key] != nil { continue }
+            launchHLSPrefetch(spec: spec, in: state)
+        }
+    }
+
+    private func launchHLSPrefetch(spec: HLSSegmentSpec, in state: HLSPrefetchState) {
+        let effectiveURL: URL
+        if let sk = state.streamKey {
+            effectiveURL = currentUpstream(forKey: sk, fallback: spec.url)
+        } else {
+            effectiveURL = spec.url
+        }
+        let key = HLSPrefetchKey(profile: state.profile, url: effectiveURL.absoluteString, byteRange: spec.byteRange)
+        guard state.completed[key] == nil, state.inFlight[key] == nil else { return }
+        var request = URLRequest(url: effectiveURL)
+        request.httpMethod = "GET"
+        let effectiveHeaders = state.streamKey.map { currentUpstreamHeaders(forKey: $0, fallback: state.headers) } ?? state.headers
+        for (name, value) in effectiveHeaders {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if let br = spec.byteRange {
+            request.setValue("bytes=\(br.start)-\(br.end)", forHTTPHeaderField: "Range")
+        }
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let transfer = HLSPrefetchTransfer(
+            key: key,
+            url: effectiveURL,
+            byteRange: spec.byteRange,
+            isKey: spec.isKey,
+            maxBytes: hlsMaxSinglePrefetchBytes,
+            proxy: self
+        )
+        state.inFlight[key] = transfer
+        transfer.start(request: request)
+    }
+
+    private func evictHLSPrefetchCacheIfNeeded(in state: HLSPrefetchState) {
+        while state.cachedBytes > hlsMaxTotalCacheBytes, !state.completedOrder.isEmpty {
+            let victim = state.completedOrder.removeFirst()
+            if let removed = state.completed.removeValue(forKey: victim) {
+                state.cachedBytes = max(0, state.cachedBytes - removed.data.count)
+            }
+        }
+    }
+
+    private func cancelHLSPrefetch(exceptProfile keepProfile: String?) {
+        guard let state = hlsPrefetchState else { return }
+        if let keepProfile, state.profile == keepProfile { return }
+        for transfer in state.inFlight.values {
+            transfer.cancel()
+        }
+        state.inFlight.removeAll()
+        state.completed.removeAll()
+        state.completedOrder.removeAll()
+        state.cachedBytes = 0
+        hlsPrefetchState = nil
+        syncHLSPrefetchHealth()
+    }
+
+    private func cancelHLSPrefetchIfOwnedByOtherProfile(forStreamKey streamKey: String, activeProfile: String) {
+        guard let state = hlsPrefetchState, state.streamKey == streamKey, state.profile != activeProfile else { return }
+        cancelHLSPrefetch(exceptProfile: activeProfile)
+    }
+
+    private func purgeHLSCachesOnMemoryWarning() {
+        cachedPlaylists.removeAll()
+        cachedPlaylistOrder.removeAll()
+        if let state = hlsPrefetchState {
+            for key in state.completedOrder {
+                if let removed = state.completed.removeValue(forKey: key) {
+                    state.cachedBytes = max(0, state.cachedBytes - removed.data.count)
+                }
+            }
+            state.completedOrder.removeAll()
+        }
+        syncHLSPrefetchHealth()
+    }
+
+    private func syncHLSPrefetchHealth() {
+        let activeProfile: String?
+        if let state = hlsPrefetchState, !state.inFlight.isEmpty || state.completed.values.contains(where: { !$0.isKey }) {
+            activeProfile = state.profile
+        } else {
+            activeProfile = nil
+        }
+        updateHealth {
+            $0.hlsPrefetchHealthyProfiles.removeAll()
+            if let activeProfile {
+                $0.hlsPrefetchHealthyProfiles.insert(activeProfile)
+            }
+        }
     }
 
     // MARK: 上游请求
@@ -1103,10 +1545,72 @@ private struct HealthState {
     var port: UInt16 = 0
     var minHealthySpeed: Double = 8 * 1024
     var profileStreamIDs: [String: String?] = [:]
+    var playlistProfileKeys: [String: String] = [:]
+    var hlsPrefetchHealthyProfiles: Set<String> = []
     var playlistKeys: Set<String> = []
     var refreshingRenewalKeys: Set<String> = []
     var refreshingPlaylistKeys: Set<String> = []
     var connections: [ObjectIdentifier: ConnectionHealth] = [:]
+}
+
+fileprivate struct ByteRangeSpan: Hashable {
+    let start: Int64
+    let end: Int64
+    var length: Int64 { end - start + 1 }
+}
+
+private struct CachedPlaylistResponse {
+    let profile: String
+    let streamKey: String?
+    let body: Data
+    let cachedAt: TimeInterval
+}
+
+fileprivate struct HLSPrefetchKey: Hashable {
+    let profile: String
+    let url: String
+    let byteRange: ByteRangeSpan?
+}
+
+fileprivate struct HLSSegmentSpec: Equatable {
+    let url: URL
+    let byteRange: ByteRangeSpan?
+    let isKey: Bool
+}
+
+fileprivate struct CachedHLSSegment {
+    let data: Data
+    let contentType: String?
+    let isKey: Bool
+}
+
+private final class HLSPrefetchState {
+    let profile: String
+    let streamKey: String?
+    let headers: [String: String]
+    let keys: [HLSSegmentSpec]
+    let media: [HLSSegmentSpec]
+    let mediaIndexByKey: [HLSPrefetchKey: Int]
+    var cursorIndex: Int?
+    var inFlight: [HLSPrefetchKey: HLSPrefetchTransfer] = [:]
+    var completed: [HLSPrefetchKey: CachedHLSSegment] = [:]
+    var completedOrder: [HLSPrefetchKey] = []
+    var cachedBytes: Int = 0
+
+    init(profile: String, streamKey: String?, headers: [String: String], keys: [HLSSegmentSpec], media: [HLSSegmentSpec]) {
+        self.profile = profile
+        self.streamKey = streamKey
+        self.headers = headers
+        self.keys = keys
+        self.media = media
+        var map: [HLSPrefetchKey: Int] = [:]
+        map.reserveCapacity(media.count)
+        for (idx, spec) in media.enumerated() {
+            let k = HLSPrefetchKey(profile: profile, url: spec.url.absoluteString, byteRange: spec.byteRange)
+            if map[k] == nil { map[k] = idx }
+        }
+        self.mediaIndexByKey = map
+    }
 }
 
 private struct StreamProfile {
@@ -1133,7 +1637,7 @@ private final class UpstreamRenewal: @unchecked Sendable {
 private final class PlaylistEntry: @unchecked Sendable {
     let rootURL: URL
     let headers: [String: String]
-    let fetchRoot: () async throws -> URL
+    let fetchRoot: (() async throws -> URL)?
     var renewedAt: Date?
     var refreshing = false
     var waiters: [(Bool) -> Void] = []
@@ -1142,7 +1646,7 @@ private final class PlaylistEntry: @unchecked Sendable {
     var latestByIndex: [Int: URL] = [:]
     var latestByLastPath: [String: URL] = [:]
 
-    init(rootURL: URL, headers: [String: String], fetchRoot: @escaping () async throws -> URL) {
+    init(rootURL: URL, headers: [String: String], fetchRoot: (() async throws -> URL)?) {
         self.rootURL = rootURL
         self.headers = headers
         self.fetchRoot = fetchRoot
@@ -1907,6 +2411,208 @@ private final class PrewarmTransfer: UpstreamTaskHandler {
     }
 }
 
+/// HLS 密钥/分片后台并发预取传输：在 `LocalStreamProxy.queue` 上提前拉取未来若干分片进内存，
+/// 若 mpv 请求到达时仍在下载，可直接无缝接管同一条 `URLSessionDataTask`，零重复建连。
+private final class HLSPrefetchTransfer: UpstreamTaskHandler {
+    let key: HLSPrefetchKey
+    var url: URL
+    let byteRange: ByteRangeSpan?
+    let isKey: Bool
+    let maxBytes: Int
+    private weak var proxy: LocalStreamProxy?
+
+    private(set) var task: URLSessionDataTask?
+    private(set) var responseReceived = false
+    private(set) var statusCode = 0
+    private(set) var contentType: String?
+    private(set) var expectedLength: Int64?
+    private(set) var upstreamTotal: Int64?
+    private(set) var discardRemaining: Int64 = 0
+    private(set) var bufferedData = Data()
+    private var finished = false
+
+    init(key: HLSPrefetchKey, url: URL, byteRange: ByteRangeSpan?, isKey: Bool, maxBytes: Int, proxy: LocalStreamProxy) {
+        self.key = key
+        self.url = url
+        self.byteRange = byteRange
+        self.isKey = isKey
+        self.maxBytes = maxBytes
+        self.proxy = proxy
+    }
+
+    func start(request: URLRequest) {
+        guard let proxy, !finished else { return }
+        task = proxy.startTask(request, for: self)
+    }
+
+    var canBeAdopted: Bool {
+        guard !finished, task != nil else { return false }
+        if responseReceived {
+            guard let expectedLength, expectedLength > 0 else { return false }
+            return true
+        }
+        return true
+    }
+
+    func detachTaskForAdoption() -> URLSessionDataTask? {
+        finished = true
+        let running = task
+        task = nil
+        return running
+    }
+
+    func cancel() {
+        guard !finished else { return }
+        finished = true
+        if let task {
+            proxy?.detach(task)
+            task.cancel()
+        }
+        task = nil
+    }
+
+    func didRedirect(to url: URL) {
+        self.url = url
+    }
+
+    func didReceive(_ response: URLResponse, from dataTask: URLSessionDataTask) -> Bool {
+        guard !finished, let http = response as? HTTPURLResponse else {
+            finish(cached: nil)
+            return false
+        }
+        statusCode = http.statusCode
+        contentType = http.value(forHTTPHeaderField: "Content-Type")
+
+        if let br = byteRange {
+            if http.statusCode == 206, let range = Self.contentRange(of: http), range.start == br.start {
+                let effectiveEnd = min(range.end, br.end)
+                let len = effectiveEnd - range.start + 1
+                guard len > 0, len <= Int64(maxBytes) else {
+                    finish(cached: nil)
+                    return false
+                }
+                expectedLength = len
+                upstreamTotal = Self.totalLength(of: http)
+                discardRemaining = 0
+                responseReceived = true
+                return true
+            } else if http.statusCode == 200 {
+                guard br.length <= Int64(maxBytes) else {
+                    finish(cached: nil)
+                    return false
+                }
+                expectedLength = br.length
+                upstreamTotal = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+                discardRemaining = br.start
+                responseReceived = true
+                return true
+            } else {
+                finish(cached: nil)
+                return false
+            }
+        }
+
+        guard (200..<300).contains(http.statusCode) else {
+            finish(cached: nil)
+            return false
+        }
+        if let cl = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) {
+            guard cl > 0, cl <= Int64(maxBytes) else {
+                finish(cached: nil)
+                return false
+            }
+            expectedLength = cl
+            upstreamTotal = cl
+        } else {
+            expectedLength = nil
+            upstreamTotal = nil
+        }
+        discardRemaining = 0
+        responseReceived = true
+        return true
+    }
+
+    func didReceive(_ data: Data) {
+        guard !finished, !data.isEmpty else { return }
+        var slice = data
+        if discardRemaining > 0 {
+            let skip = Int(min(discardRemaining, Int64(slice.count)))
+            discardRemaining -= Int64(skip)
+            if skip >= slice.count { return }
+            slice = slice.subdata(in: skip..<slice.count)
+        }
+        if let expectedLength {
+            let remain = expectedLength - Int64(bufferedData.count)
+            if remain <= 0 {
+                completeEarlyWithFullSlice()
+                return
+            }
+            if Int64(slice.count) > remain {
+                slice = slice.prefix(Int(remain))
+            }
+        }
+        guard bufferedData.count + slice.count <= maxBytes else {
+            finish(cached: nil)
+            return
+        }
+        bufferedData.append(slice)
+        if let expectedLength, Int64(bufferedData.count) >= expectedLength, byteRange != nil, statusCode == 200 {
+            completeEarlyWithFullSlice()
+        }
+    }
+
+    private func completeEarlyWithFullSlice() {
+        let cached = CachedHLSSegment(data: bufferedData, contentType: contentType, isKey: isKey)
+        finish(cached: cached)
+    }
+
+    func didComplete(_ error: Error?) {
+        task = nil
+        guard !finished else { return }
+        guard error == nil, responseReceived else {
+            finish(cached: nil)
+            return
+        }
+        if let expectedLength, Int64(bufferedData.count) < expectedLength {
+            finish(cached: nil)
+            return
+        }
+        guard !bufferedData.isEmpty else {
+            finish(cached: nil)
+            return
+        }
+        let cached = CachedHLSSegment(data: bufferedData, contentType: contentType, isKey: isKey)
+        finish(cached: cached)
+    }
+
+    private func finish(cached: CachedHLSSegment?) {
+        guard !finished else { return }
+        finished = true
+        if let task {
+            proxy?.detach(task)
+            task.cancel()
+            self.task = nil
+        }
+        proxy?.hlsPrefetchDidFinish(self, cached: cached)
+    }
+
+    private static func totalLength(of response: HTTPURLResponse) -> Int64? {
+        guard let value = response.value(forHTTPHeaderField: "Content-Range"),
+              let total = value.split(separator: "/").last else { return nil }
+        return Int64(total.trimmingCharacters(in: .whitespaces))
+    }
+
+    private static func contentRange(of response: HTTPURLResponse) -> (start: Int64, end: Int64)? {
+        guard let value = response.value(forHTTPHeaderField: "Content-Range") else { return nil }
+        let parts = value.split(separator: " ")
+        guard parts.count == 2, parts[0].lowercased() == "bytes" else { return nil }
+        guard let span = parts[1].split(separator: "/", maxSplits: 1).first else { return nil }
+        let bounds = span.split(separator: "-")
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]), end >= start else { return nil }
+        return (start, end)
+    }
+}
+
 /// mpv 发来的一个请求：读请求头，转成 URLSession 请求，再把响应原样写回去。一个连接只服务一个请求。
 private final class ProxyConnection: UpstreamTaskHandler {
     /// 写给 mpv 的数据积压超过 4MB 就暂停下载，降到 1MB 再继续，减少快速 seek 取消时的下行队列积压
@@ -1931,6 +2637,13 @@ private final class ProxyConnection: UpstreamTaskHandler {
     private var originalURL: URL?
     private var requestHeaders: [String: String] = [:]
     private var explicitStreamID: String?
+    private var playlistKey: String?
+    private var virtualByteRange: ByteRangeSpan?
+    private var virtualClientStart: Int64 = 0
+    private var virtualClientEnd: Int64 = 0
+    private var virtualClientUsedRange = false
+    private var upstreamDiscardRemaining: Int64 = 0
+    private var trimUpstreamAtBodyEnd = false
     fileprivate var profileGeneration = 0
     private var connectionReady = true
     /// 这条连接已经因为地址被拒换过几次地址、等过几次再试
@@ -1995,20 +2708,22 @@ private final class ProxyConnection: UpstreamTaskHandler {
 
     private var renewalKey: String? {
         if let explicitStreamID { return explicitStreamID }
+        if let playlistKey { return playlistKey }
         return originalURL?.absoluteString
     }
 
     fileprivate var hasExplicitStreamID: Bool { explicitStreamID != nil }
 
     fileprivate func matchesStreamKey(_ key: String) -> Bool {
-        explicitStreamID == key || originalURL?.absoluteString == key
+        explicitStreamID == key || playlistKey == key || originalURL?.absoluteString == key
     }
 
     fileprivate func matchesProfile(_ id: String) -> Bool { profile == id }
 
     private var isPlaylistChildStream: Bool {
-        guard let originalURL, let key = renewalKey else { return false }
-        return proxy.isPlaylistChild(url: originalURL, forKey: key)
+        if virtualByteRange != nil { return true }
+        guard let originalURL else { return false }
+        return proxy.isPlaylistChild(url: originalURL, forProfile: profile, streamKey: explicitStreamID ?? playlistKey)
     }
 
     /// 同一个 115 视频的连接用同一个键（m3u8 子分片可并发，不参与单流抢占）
@@ -2249,6 +2964,8 @@ private final class ProxyConnection: UpstreamTaskHandler {
         isHead = parts[0] == "HEAD"
         originalURL = target.url
         explicitStreamID = target.streamID
+        playlistKey = target.playlistKey
+        virtualByteRange = target.byteRange
         profileGeneration = target.generation
         profile = target.profile
         let key = renewalKey ?? target.url.absoluteString
@@ -2270,12 +2987,79 @@ private final class ProxyConnection: UpstreamTaskHandler {
         clientRangeStart = parsedRange?.start
         clientRangeEnd = parsedRange?.end
 
+        let isLikelyPlaylistRoot = LocalStreamProxy.looksLikePlaylistURL(target.url) && !isPlaylistChildStream
+        // 命中短时 m3u8 改写缓存：直接回环返回，省去 FFmpeg 探测与 HLS 解复用器连续两次拉取同一列表的往返延迟
+        if isLikelyPlaylistRoot, let cachedPlaylist = proxy.cachedPlaylistResponse(profile: profile, originalURL: target.url) {
+            let head = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: application/vnd.apple.mpegurl\r\n"
+                + "Content-Length: \(cachedPlaylist.count)\r\n"
+                + "Connection: close\r\n\r\n"
+            headersSent = true
+            write(Data(head.utf8))
+            if !isHead { write(cachedPlaylist) }
+            finish()
+            return
+        }
+
+        // HLS 子分片（含 key.bin 与虚拟化 BYTERANGE 分片）先通知预取器滑动窗口，再尝试零延迟内存命中或在途接管
+        if !isHead, isPlaylistChildStream {
+            let prefetchKey = HLSPrefetchKey(profile: profile, url: upstream.absoluteString, byteRange: virtualByteRange)
+            proxy.noteHLSSegmentRequested(profile: profile, key: prefetchKey)
+            if let cached = proxy.takeCompletedHLSSegment(for: prefetchKey) {
+                serveMemorySegment(cached.data, contentType: cached.contentType, parsedRange: parsedRange)
+                return
+            }
+            let canAdoptStartZero: Bool
+            if let parsed = parsedRange {
+                if parsed.start == 0 {
+                    if let reqEnd = parsed.end {
+                        canAdoptStartZero = virtualByteRange.map { reqEnd >= $0.length - 1 } ?? false
+                    } else {
+                        canAdoptStartZero = true
+                    }
+                } else {
+                    canAdoptStartZero = false
+                }
+            } else {
+                canAdoptStartZero = true
+            }
+            if canAdoptStartZero,
+               let transfer = proxy.takeAdoptableHLSPrefetch(for: prefetchKey),
+               let runningTask = transfer.detachTaskForAdoption() {
+                adoptHLSPrefetch(transfer, task: runningTask, parsedRange: parsedRange, effectiveHeaders: effectiveHeaders)
+                return
+            }
+        }
+
         var request = URLRequest(url: upstream)
         request.httpMethod = isHead ? "HEAD" : "GET"
         for (name, value) in effectiveHeaders {
             request.setValue(value, forHTTPHeaderField: name)
         }
-        if let rawRange {
+        if let vbr = virtualByteRange {
+            let virtualTotal = vbr.length
+            let cStart: Int64
+            let cEnd: Int64
+            if let parsed = parsedRange {
+                guard parsed.start < virtualTotal else {
+                    let head = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(virtualTotal)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    headersSent = true
+                    write(Data(head.utf8))
+                    finish()
+                    return
+                }
+                cStart = parsed.start
+                cEnd = min(parsed.end ?? (virtualTotal - 1), virtualTotal - 1)
+                virtualClientUsedRange = true
+            } else {
+                cStart = 0
+                cEnd = virtualTotal - 1
+                virtualClientUsedRange = false
+            }
+            virtualClientStart = cStart
+            virtualClientEnd = cEnd
+            request.setValue("bytes=\(vbr.start + cStart)-\(vbr.start + cEnd)", forHTTPHeaderField: "Range")
+        } else if !isLikelyPlaylistRoot, let rawRange {
             request.setValue(rawRange, forHTTPHeaderField: "Range")
         }
         // 不要压缩：视频的字节位置要和 Range 对得上
@@ -2407,11 +3191,150 @@ private final class ProxyConnection: UpstreamTaskHandler {
         startUpstreamTask(request)
     }
 
+    private func serveMemorySegment(_ data: Data, contentType: String?, parsedRange: (start: Int64, end: Int64?)?) {
+        let total = Int64(data.count)
+        let ct = contentType ?? "application/octet-stream"
+        if let parsed = parsedRange {
+            guard parsed.start < total else {
+                let head = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(total)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                headersSent = true
+                write(Data(head.utf8))
+                finish()
+                return
+            }
+            let resolvedEnd = min(parsed.end ?? (total - 1), total - 1)
+            let slice = data.subdata(in: Int(parsed.start)..<Int(resolvedEnd + 1))
+            let head = "HTTP/1.1 206 Partial Content\r\n"
+                + "Content-Type: \(ct)\r\n"
+                + "Content-Length: \(slice.count)\r\n"
+                + "Content-Range: bytes \(parsed.start)-\(resolvedEnd)/\(total)\r\n"
+                + "Accept-Ranges: bytes\r\n"
+                + "Connection: close\r\n\r\n"
+            headersSent = true
+            bodyStart = parsed.start
+            bodyEnd = resolvedEnd
+            bodyTotal = total
+            deliveredBody = Int64(slice.count)
+            write(Data(head.utf8))
+            if !slice.isEmpty { write(slice) }
+            finish()
+        } else {
+            let head = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: \(ct)\r\n"
+                + "Content-Length: \(data.count)\r\n"
+                + "Accept-Ranges: bytes\r\n"
+                + "Connection: close\r\n\r\n"
+            headersSent = true
+            bodyStart = 0
+            bodyEnd = total - 1
+            bodyTotal = total
+            deliveredBody = total
+            write(Data(head.utf8))
+            if !data.isEmpty { write(data) }
+            finish()
+        }
+    }
+
+    private func adoptHLSPrefetch(
+        _ transfer: HLSPrefetchTransfer,
+        task runningTask: URLSessionDataTask,
+        parsedRange: (start: Int64, end: Int64?)?,
+        effectiveHeaders: [String: String]
+    ) {
+        upstreamURL = transfer.url
+        var fallbackRequest = URLRequest(url: transfer.url)
+        fallbackRequest.httpMethod = "GET"
+        for (name, value) in effectiveHeaders {
+            fallbackRequest.setValue(value, forHTTPHeaderField: name)
+        }
+        if let vbr = virtualByteRange {
+            virtualClientStart = 0
+            virtualClientEnd = vbr.length - 1
+            virtualClientUsedRange = (parsedRange != nil)
+            fallbackRequest.setValue("bytes=\(vbr.start)-\(vbr.end)", forHTTPHeaderField: "Range")
+        }
+        fallbackRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        baseRequest = fallbackRequest
+
+        let now = ProcessInfo.processInfo.systemUptime
+        lastProgressUptime = now
+        windowStartUptime = now
+        windowBytes = 0
+
+        if transfer.responseReceived, let expectedLength = transfer.expectedLength, expectedLength > 0 {
+            let ct = transfer.contentType ?? "application/octet-stream"
+            let head: String
+            if parsedRange != nil {
+                head = "HTTP/1.1 206 Partial Content\r\n"
+                    + "Content-Type: \(ct)\r\n"
+                    + "Content-Length: \(expectedLength)\r\n"
+                    + "Content-Range: bytes 0-\(expectedLength - 1)/\(expectedLength)\r\n"
+                    + "Accept-Ranges: bytes\r\n"
+                    + "Connection: close\r\n\r\n"
+            } else {
+                head = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: \(ct)\r\n"
+                    + "Content-Length: \(expectedLength)\r\n"
+                    + "Accept-Ranges: bytes\r\n"
+                    + "Connection: close\r\n\r\n"
+            }
+            headersSent = true
+            cachedContentType = ct
+            if let vbr = virtualByteRange {
+                bodyStart = vbr.start
+                bodyEnd = vbr.start + expectedLength - 1
+                bodyTotal = transfer.upstreamTotal
+                upstreamDiscardRemaining = transfer.discardRemaining
+                trimUpstreamAtBodyEnd = (transfer.statusCode == 200)
+            } else {
+                bodyStart = 0
+                bodyEnd = expectedLength - 1
+                bodyTotal = expectedLength
+                upstreamDiscardRemaining = 0
+                trimUpstreamAtBodyEnd = false
+            }
+            deliveredBody = Int64(transfer.bufferedData.count)
+            write(Data(head.utf8))
+            if !transfer.bufferedData.isEmpty {
+                lastReceivedBytesUptime = now
+                recentSampleStartUptime = now
+                recentSampleBytes = Int64(transfer.bufferedData.count)
+                write(transfer.bufferedData)
+            }
+            if bodyComplete {
+                proxy.detach(runningTask)
+                runningTask.cancel()
+                finish()
+                return
+            }
+            awaitingResponseHeader = false
+            task = runningTask
+            proxy.reassignTask(runningTask, to: self)
+            publishHealth()
+            startStallTimer()
+        } else {
+            awaitingResponseHeader = true
+            task = runningTask
+            proxy.reassignTask(runningTask, to: self)
+            publishHealth()
+            startStallTimer()
+        }
+    }
+
     private var effectiveStallTimeout: TimeInterval {
         let base = proxy.stallTimeout
         guard base > 0 else { return 0 }
         guard awaitingResponseHeader else { return base }
-        let headerTimeouts = proxy.responseHeaderTimeouts
+        let headerTimeouts: [TimeInterval]
+        if proxy.usesCustomResponseHeaderTimeouts {
+            headerTimeouts = proxy.responseHeaderTimeouts
+        } else if isPlaylistChildStream {
+            headerTimeouts = proxy.hlsSegmentHeaderTimeouts
+        } else if originalURL.map(LocalStreamProxy.looksLikePlaylistURL) == true {
+            headerTimeouts = proxy.hlsPlaylistHeaderTimeouts
+        } else {
+            headerTimeouts = proxy.responseHeaderTimeouts
+        }
         guard !headerTimeouts.isEmpty, retryCount < headerTimeouts.count else { return base }
         return min(base, headerTimeouts[retryCount])
     }
@@ -2481,9 +3404,12 @@ private final class ProxyConnection: UpstreamTaskHandler {
         running.cancel()
         task = nil
         if headerWait {
-            // 首包无响应往往源于底层连接池半关/HTTP2 黑洞：立即轮换全新 URLSession 走新 TCP+TLS
-            proxy.rotateSession()
-            forceFreshConnectionOnNextLaunch = true
+            // 非 HLS 子分片首包无响应往往源于 115 连接池半关/黑洞，立刻轮换连接池；
+            // HLS 子分片为多片并发拉取，首轮超时不全局轮换以免误伤同域其他分片的 HTTP/2 复用，第 2 轮起再轮换。
+            if !isPlaylistChildStream || retryCount >= 1 {
+                proxy.rotateSession()
+                forceFreshConnectionOnNextLaunch = true
+            }
         }
         publishHealth()
 
@@ -2579,10 +3505,49 @@ private final class ProxyConnection: UpstreamTaskHandler {
         cachedAcceptRanges = arHeader
         cachedLastModified = lmHeader
 
+        var forwardStatus = http.statusCode
         var forwardContentRange = http.value(forHTTPHeaderField: "Content-Range")
         var forwardContentLength = http.value(forHTTPHeaderField: "Content-Length")
+        var forwardAcceptRanges = arHeader
 
-        if http.statusCode == 206, let range = Self.contentRange(of: http) {
+        if let vbr = virtualByteRange, (200..<300).contains(http.statusCode) {
+            chunkingActive = false
+            let expectedUpstreamStart = vbr.start + virtualClientStart
+            let expectedUpstreamEnd = vbr.start + virtualClientEnd
+            if http.statusCode == 206, let range = Self.contentRange(of: http), range.start == expectedUpstreamStart {
+                bodyStart = range.start
+                let effectiveEnd = min(range.end, expectedUpstreamEnd)
+                bodyEnd = effectiveEnd
+                currentChunkActualEnd = effectiveEnd
+                bodyTotal = Self.totalLength(of: http)
+                upstreamDiscardRemaining = 0
+                trimUpstreamAtBodyEnd = range.end > expectedUpstreamEnd
+                cachedSupportsRanges = true
+            } else if http.statusCode == 200 {
+                bodyStart = expectedUpstreamStart
+                bodyEnd = expectedUpstreamEnd
+                currentChunkActualEnd = expectedUpstreamEnd
+                bodyTotal = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+                upstreamDiscardRemaining = expectedUpstreamStart
+                trimUpstreamAtBodyEnd = true
+                cachedSupportsRanges = false
+            } else {
+                proxy.note("虚拟分片 Range 响应不匹配：HTTP \(http.statusCode)")
+                respond(status: 502, text: "Bad Gateway")
+                return false
+            }
+            let outLen = max(0, (bodyEnd! - bodyStart) + 1)
+            let virtualTotal = vbr.length
+            forwardContentLength = String(outLen)
+            forwardAcceptRanges = "bytes"
+            if virtualClientUsedRange {
+                forwardStatus = 206
+                forwardContentRange = "bytes \(virtualClientStart)-\(virtualClientStart + outLen - 1)/\(virtualTotal)"
+            } else {
+                forwardStatus = 200
+                forwardContentRange = nil
+            }
+        } else if http.statusCode == 206, let range = Self.contentRange(of: http) {
             bodyStart = range.start
             currentChunkActualEnd = range.end
             let total = Self.totalLength(of: http)
@@ -2609,11 +3574,11 @@ private final class ProxyConnection: UpstreamTaskHandler {
             cachedSupportsRanges = http.statusCode == 206 || (arHeader ?? "").lowercased().contains("bytes")
         }
 
-        var head = "HTTP/1.1 \(http.statusCode) \(Self.reason(http.statusCode))\r\n"
+        var head = "HTTP/1.1 \(forwardStatus) \(Self.reason(forwardStatus))\r\n"
         if let ctHeader { head += "Content-Type: \(ctHeader)\r\n" }
         if let forwardContentLength { head += "Content-Length: \(forwardContentLength)\r\n" }
         if let forwardContentRange { head += "Content-Range: \(forwardContentRange)\r\n" }
-        if let arHeader { head += "Accept-Ranges: \(arHeader)\r\n" }
+        if let forwardAcceptRanges { head += "Accept-Ranges: \(forwardAcceptRanges)\r\n" }
         if let lmHeader { head += "Last-Modified: \(lmHeader)\r\n" }
         if let etagHeader { head += "ETag: \(etagHeader)\r\n" }
         head += "Connection: close\r\n\r\n"
@@ -2640,6 +3605,30 @@ private final class ProxyConnection: UpstreamTaskHandler {
         if isPlaylist {
             playlistData.append(data)
         } else if !isHead {
+            var payload = data
+            if upstreamDiscardRemaining > 0 {
+                let skip = Int(min(upstreamDiscardRemaining, Int64(payload.count)))
+                upstreamDiscardRemaining -= Int64(skip)
+                if skip >= payload.count { return }
+                payload = payload.subdata(in: skip..<payload.count)
+            }
+            if trimUpstreamAtBodyEnd, let end = bodyEnd {
+                let remaining = end - (bodyStart + deliveredBody) + 1
+                if remaining <= 0 {
+                    if let running = task {
+                        proxy.detach(running)
+                        running.cancel()
+                        task = nil
+                    }
+                    stopStallTimer()
+                    finish()
+                    return
+                }
+                if Int64(payload.count) > remaining {
+                    payload = payload.prefix(Int(remaining))
+                }
+            }
+            guard !payload.isEmpty else { return }
             let offset = bodyStart + deliveredBody
             if !isPlaylistChildStream, let key = renewalKey, let total = bodyTotal, total > 0 {
                 let isSmallRequest = bodyEnd.map { $0 - bodyStart + 1 <= 2 * 1_048_576 } ?? false
@@ -2651,9 +3640,9 @@ private final class ProxyConnection: UpstreamTaskHandler {
                     lastModified: cachedLastModified,
                     acceptRanges: cachedAcceptRanges
                 )
-                proxy.blockCache.record(key: key, meta: meta, offset: offset, data: data, onlyPinRegion: !isSmallRequest)
+                proxy.blockCache.record(key: key, meta: meta, offset: offset, data: payload, onlyPinRegion: !isSmallRequest)
             }
-            deliveredBody += Int64(data.count)
+            deliveredBody += Int64(payload.count)
             // 换地址/重试后已经稳定收到至少 64 KiB 实质视频数据，清零本次故障计数以支持多小时长片续命
             if renewCount > 0, deliveredBody - renewProgressMark >= 65_536 {
                 renewCount = 0
@@ -2661,7 +3650,16 @@ private final class ProxyConnection: UpstreamTaskHandler {
             }
             // 在把数据写入回环 socket 之前先发布健康快照，确保消费方读到字节后立刻能看到最新健康状态
             publishHealth()
-            write(data)
+            write(payload)
+            if trimUpstreamAtBodyEnd && bodyComplete {
+                if let running = task {
+                    proxy.detach(running)
+                    running.cancel()
+                    task = nil
+                }
+                stopStallTimer()
+                finish()
+            }
         }
     }
 
@@ -2985,12 +3983,18 @@ private final class ProxyConnection: UpstreamTaskHandler {
     private func sendPlaylist() {
         let base = responseURL ?? upstreamURL ?? URL(string: "http://127.0.0.1/")!
         if let key = renewalKey, let orig = originalURL {
+            playlistKey = key
+            proxy.markProfileAsPlaylist(profile, key: key)
             proxy.ensurePlaylistEntry(forKey: key, rootURL: orig, headers: requestHeaders)
         }
         let text = String(decoding: playlistData, as: UTF8.self)
-        let rewritten = proxy.rewritePlaylist(text, base: base, profile: profile, streamKey: renewalKey)
+        let rewritten = proxy.rewritePlaylist(text, base: base, profile: profile, streamKey: renewalKey, headers: requestHeaders)
         let body = Data(rewritten.utf8)
-        let head = "HTTP/1.1 \(playlistStatus) \(Self.reason(playlistStatus))\r\n"
+        if let orig = originalURL {
+            proxy.cachePlaylistResponse(profile: profile, streamKey: renewalKey, originalURL: orig, body: body)
+        }
+        // 改写后的 m3u8 字节数已与上游原始响应不同，始终返回标准 200 OK（避免透传无 Content-Range 的 206）
+        let head = "HTTP/1.1 200 OK\r\n"
             + "Content-Type: application/vnd.apple.mpegurl\r\n"
             + "Content-Length: \(body.count)\r\n"
             + "Connection: close\r\n\r\n"

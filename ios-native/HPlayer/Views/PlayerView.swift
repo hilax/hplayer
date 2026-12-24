@@ -413,7 +413,7 @@ struct PlayerView: View {
                 selectedQuality = !currentQuality.isEmpty ? currentQuality : (qualities.first?.title ?? "1080P 高清")
                 guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
-                    playback.open(url, customHeaders: headers, startTime: resume, title: title, deferAutoPlay: hold)
+                    playback.open(url, customHeaders: headers, startTime: resume, streamID: activeSource.id, title: title, deferAutoPlay: hold)
                 }
             case .anime(let ref):
                 // 详情页记住最后看的一集：在播放器里切集、连播也算数
@@ -429,7 +429,9 @@ struct PlayerView: View {
                 }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
-                                  refreshURL: refresher, title: ref.episodeTitle, deferAutoPlay: hold)
+                                  refreshURL: refresher, streamID: ref.id,
+                                  playlistRenew: resolved.format == "hls" ? refresher : nil,
+                                  title: ref.episodeTitle, deferAutoPlay: hold)
                 }
             case .juzhi(let ref):
                 ref.rememberAsLastWatched()
@@ -475,7 +477,7 @@ struct PlayerView: View {
                 }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
-                                  title: activeSource.title, deferAutoPlay: hold)
+                                  streamID: activeSource.id, title: activeSource.title, deferAutoPlay: hold)
                 }
             case .jable(let ref):
                 ref.rememberAsLastWatched()
@@ -483,7 +485,7 @@ struct PlayerView: View {
                 guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(jablePlayback.url, customHeaders: jablePlayback.headers, startTime: resume,
-                                  title: ref.title, subtitleIdentifier: ref.videoId, isAdultVideo: true, deferAutoPlay: hold)
+                                  streamID: activeSource.id, title: ref.title, subtitleIdentifier: ref.videoId, isAdultVideo: true, deferAutoPlay: hold)
                 }
             case .missav(let ref):
                 ref.rememberAsLastWatched()
@@ -491,7 +493,7 @@ struct PlayerView: View {
                 guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(missavPlayback.url, customHeaders: missavPlayback.headers, startTime: resume,
-                                  title: ref.title, subtitleIdentifier: ref.videoId, isAdultVideo: true, deferAutoPlay: hold)
+                                  streamID: activeSource.id, title: ref.title, subtitleIdentifier: ref.videoId, isAdultVideo: true, deferAutoPlay: hold)
                 }
             case .p115(let title, let pickCode):
                 guard let client = appState.directClient() else { throw APIError.server("请先登录 115") }
@@ -686,6 +688,7 @@ struct PlayerView: View {
                     customHeaders: resolved.headers,
                     preservingPosition: preservePosition,
                     startTime: savedPosition,
+                    streamID: activeSource.id,
                     title: updatedRef.episodeTitle
                 )
                 return request
@@ -738,7 +741,9 @@ struct PlayerView: View {
                         customHeaders: switched.headers,
                         preservingPosition: preservePosition,
                         startTime: savedPosition,
-                        refreshURL: refresher
+                        refreshURL: refresher,
+                        streamID: source.id,
+                        playlistRenew: switched.format == "hls" ? refresher : nil
                     )
                     return request
                 } catch {
@@ -762,7 +767,7 @@ struct PlayerView: View {
             loading = true; error = ""
             defer { if isCurrentRequest(request, source: source, session: session) { loading = false } }
             selectedQuality = chosen.title
-            playback.open(chosen.url, customHeaders: animeHeaders, preservingPosition: preservePosition, startTime: savedPosition)
+            playback.open(chosen.url, customHeaders: animeHeaders, preservingPosition: preservePosition, startTime: savedPosition, streamID: source.id)
             return request
         }
 
@@ -786,7 +791,7 @@ struct PlayerView: View {
                 currentQuality: chosen.title
             )
             current = updatedSource
-            playback.open(chosen.url, customHeaders: headers, preservingPosition: preservePosition, startTime: savedPosition)
+            playback.open(chosen.url, customHeaders: headers, preservingPosition: preservePosition, startTime: savedPosition, streamID: updatedSource.id)
             return request
         }
 
