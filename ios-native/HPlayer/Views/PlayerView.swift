@@ -30,6 +30,8 @@ struct PlayerView: View {
     @State private var selectedQualityID = ""
     @State private var visible = true
     @State private var requestID = UUID()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var historyAccount: Int?
     @State private var lastSavedAt = Date.distantPast
 
     init(source: PlaybackSource, playlist: [PlaybackSource] = []) {
@@ -94,6 +96,12 @@ struct PlayerView: View {
             saveProgress(force: false)
             if hasDanmaku { danmaku.update(time: time) }
         }
+        .onChange(of: playback.playing) { playing in
+            if !playing, animeRef != nil { saveProgress(force: true) }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background, animeRef != nil { saveProgress(force: true) }
+        }
         .onChange(of: playback.hasPlayed) { started in
             if started, !loading, selectedQuality == "原画", directQualitiesFetchedAt == nil {
                 scheduleDelayedDirectQualities()
@@ -146,7 +154,13 @@ struct PlayerView: View {
         guard tracksHistory, playback.duration > 0, let position = playback.confirmedTime else { return }
         guard force || Date().timeIntervalSince(lastSavedAt) >= 10 else { return }
         lastSavedAt = Date()
+        if animeRef != nil, historyAccount != AnimeAccount.shared.historyAccountID { return }
         RecentStore.shared.savePosition(for: current, seconds: position, duration: playback.duration)
+        if let historyAccount, animeRef != nil, let context = animeV1Context,
+           let point = AnimeHistoryPoint(context: context, seconds: position, duration: playback.duration,
+                                         ended: playback.ended, now: AnimeZhuqueClient.shared.currentTimestampMs) {
+            AnimeHistorySync.shared.submit(point, account: historyAccount)
+        }
     }
 
     private var loadingText: String {
@@ -320,6 +334,7 @@ struct PlayerView: View {
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 700_000_000)
             guard visible, current == source else { return }
+            if animeRef != nil, historyAccount != AnimeAccount.shared.historyAccountID { return }
             RecentStore.shared.record(source)
             // 连同这一集所在的整份列表一起记下：从「继续观看」打开时选集里还有上一集、下一集
             RecentPlaylistStore.shared.remember(playlist, current: source,
@@ -391,6 +406,7 @@ struct PlayerView: View {
         resetDirectQualities()
         loading = true; error = ""; animeQualities = []; animeHeaders = [:]; animeV1Context = nil; selectedQuality = ""; selectedQualityID = ""
         defer { if isCurrentRequest(request, source: activeSource, session: session) { loading = false } }
+        historyAccount = AnimeAccount.shared.historyAccountID
         let resume = tracksHistory ? RecentStore.shared.position(for: source) : nil
         if tracksHistory { recordWhenPresented(source) }
         lastSavedAt = Date()
@@ -430,7 +446,8 @@ struct PlayerView: View {
                     { try await AnimePlaybackResolver.shared.refreshV1StreamURL(context: ctx) }
                 }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
-                    playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
+                    let position = tracksHistory ? RecentStore.shared.position(for: source) : nil
+                    playback.open(resolved.url, customHeaders: resolved.headers, startTime: position,
                                   refreshURL: refresher, streamID: resolved.streamID(for: ref.id),
                                   playlistRenew: resolved.format == "hls" ? refresher : nil,
                                   title: ref.episodeTitle, deferAutoPlay: hold)

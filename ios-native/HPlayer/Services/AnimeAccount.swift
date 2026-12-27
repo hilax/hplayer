@@ -38,7 +38,7 @@ struct AnimeUser: Codable, Equatable {
     }
 
     init(json: [String: Any]) {
-        id = AnimeJSON.int(json, ["id"]) ?? 0
+        id = AnimeJSON.string(json, ["id", "userId"]).flatMap(Int.init) ?? 0
         name = AnimeJSON.string(json, ["user_name", "uname", "nickname", "name"]) ?? ""
         email = AnimeJSON.string(json, ["email"]) ?? ""
         phone = AnimeJSON.string(json, ["phone"]) ?? ""
@@ -542,6 +542,11 @@ final class AnimeAccount: ObservableObject {
         wallet?.coinBalance ?? vipInfo?.coinBalance ?? v1CoinBalance ?? user?.coin ?? 0
     }
 
+    var historyAccountID: Int? {
+        guard isSignedIn, let id = user?.id, id > 0 else { return nil }
+        return id
+    }
+
     var displayIsVip: Bool {
         vipInfo?.isVip ?? user?.isVip ?? false
     }
@@ -732,6 +737,7 @@ final class AnimeAccount: ObservableObject {
     private func clearSession(message: String) {
         AnimeSigner.shared.setUserToken(nil)
         AnimeZhuqueClient.shared.clearTokens()
+        AnimeHistorySync.shared.selectAccount(nil)
         isSignedIn = false
         user = nil
         tasks = []

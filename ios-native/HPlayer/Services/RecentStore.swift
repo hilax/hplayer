@@ -17,6 +17,7 @@ final class RecentStore: ObservableObject {
     private let defaults: UserDefaults
     private let storageKey = "hplayer.recent"
     private let limit = 30
+    private var animeOwner: Int?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -44,10 +45,83 @@ final class RecentStore: ObservableObject {
         byKey[key]
     }
 
+    func selectAnimeAccount(_ owner: Int?) {
+        // 切换账号时只收起旧账号的记录。保留离线进度，重新登录时仍可续看。
+        func archiveKey(_ id: Int) -> String { "hplayer.recent.anime.\(id)" }
+        var visible = items
+        for id in Set(items.compactMap(\.animeOwner)) where id != owner {
+            let hidden = visible.filter { $0.animeOwner == id }
+            if let data = try? JSONEncoder().encode(hidden) {
+                defaults.set(data, forKey: archiveKey(id))
+            }
+            visible.removeAll { $0.animeOwner == id }
+        }
+        if let owner, owner != animeOwner, let data = defaults.data(forKey: archiveKey(owner)),
+           let restored = try? JSONDecoder().decode([RecentItem].self, from: data) {
+            let existing = Set(visible.map(Self.key(of:)))
+            visible += restored.filter { $0.animeOwner == owner && !existing.contains(Self.key(of: $0)) }
+            visible.sort { $0.playedAt > $1.playedAt }
+            defaults.removeObject(forKey: archiveKey(owner))
+        }
+        animeOwner = owner
+        guard visible != items else { return }
+        items = Array(visible.prefix(limit))
+        save()
+    }
+
+    private func sameAnime(_ item: RecentItem, videoID: String, client: AnimeZhuqueClient) -> Bool {
+        guard let id = item.animeId else { return false }
+        return String(id) == videoID || client.cachedMappedV1Id(for: id) == videoID
+    }
+
+    func latestAnime(id: Int, client: AnimeZhuqueClient = .shared) -> RecentItem? {
+        let videoID = client.cachedMappedV1Id(for: id) ?? String(id)
+        return items.first { sameAnime($0, videoID: videoID, client: client) }
+    }
+
+    func mergeAnimeHistory(_ rows: [AnimeHistoryRow], owner: Int, client: AnimeZhuqueClient) {
+        guard owner == animeOwner else { return }
+        var merged = items
+        for row in rows {
+            let point = row.point
+            guard let id = Int(point.videoID) else { continue }
+            let index = merged.firstIndex {
+                sameAnime($0, videoID: point.videoID, client: client) && $0.animeRef?.inferredEpisodeNum == point.episode
+            }
+            if let index, merged[index].playedAt >= point.date { continue }
+            var entry = index.map { merged[$0] } ?? RecentItem(
+                id: UUID().uuidString, title: "\(row.name) \(row.part)", url: "", playedAt: point.date
+            )
+            entry.animeId = entry.animeId ?? id
+            entry.animeOwner = owner
+            entry.animeEpisodeNum = point.episode
+            entry.animePlay = entry.animePlay ?? point.source
+            entry.animePart = entry.animePart ?? row.part
+            entry.playedAt = point.date
+            entry.finished = point.finished
+            entry.position = point.finished ? nil : Double(point.positionMS) / 1000
+            entry.duration = point.finished ? nil : Double(point.durationMS) / 1000
+            if let index { merged[index] = entry } else { merged.append(entry) }
+        }
+        let result = Array(merged.sorted { $0.playedAt > $1.playedAt }.prefix(limit))
+        guard result != items else { return }
+        items = result
+        save()
+    }
+
+    private func matchedItem(for source: PlaybackSource) -> RecentItem? {
+        if let exact = byKey[Self.key(for: source)] { return exact }
+        guard case .anime(let ref) = source, let number = ref.inferredEpisodeNum else { return nil }
+        let client = AnimeZhuqueClient.shared
+        let id = client.cachedMappedV1Id(for: ref.animeId) ?? String(ref.animeId)
+        return items.first { $0.animeOwner != nil && sameAnime($0, videoID: id, client: client)
+            && $0.animeRef?.inferredEpisodeNum == number }
+    }
+
     /// 开始播放时调用：新建或刷新记录并移到最前面，保留已有的观看位置
     func record(_ source: PlaybackSource) {
         let key = Self.key(for: source)
-        var entry = items.first { Self.key(of: $0) == key }
+        var entry = matchedItem(for: source)
         // 老版本的动漫记录按带签名的流地址存，升级后按标题认领回来，续播位置和「已看完」不丢。
         if entry == nil, case .anime(let ref) = source {
             entry = items.first { $0.animeRef == nil && $0.isAnime && $0.title == ref.episodeTitle }
@@ -74,6 +148,8 @@ final class RecentStore: ObservableObject {
             updated.animePlay = ref.play
             updated.animeRoute = ref.routeIndex
             updated.animePart = ref.part
+            updated.animeEpisodeNum = ref.episodeNum
+            updated.animeOwner = animeOwner
         case .juzhi(let ref):
             updated.url = ref.recordURL
             updated.pickCode = nil
@@ -98,13 +174,17 @@ final class RecentStore: ObservableObject {
         record(.direct(title: title, url: url))
     }
 
+    func animeEpisode(_ ref: AnimeEpisodeRef) -> RecentItem? {
+        matchedItem(for: .anime(ref)) ?? animeEpisode(title: ref.episodeTitle)
+    }
+
     func position(for source: PlaybackSource) -> Double? {
-        byKey[Self.key(for: source)]?.position
+        matchedItem(for: source)?.position
     }
 
     /// 看到的比例（有续播位置时才有），播放页的选集里画成进度条
     func progress(for source: PlaybackSource) -> Double? {
-        byKey[Self.key(for: source)]?.progress
+        matchedItem(for: source)?.progress
     }
 
     /// 动漫单集记录。解析出的流地址带时效签名，每次解析都不一样，用 URL 做 key 必然查不到，
@@ -130,6 +210,10 @@ final class RecentStore: ObservableObject {
             if let old = entry.position, abs(old - seconds) < 1, entry.duration == duration { return }
             entry.position = seconds
             entry.duration = duration
+        }
+        if entry.animeRef != nil {
+            entry.playedAt = Date()
+            if entry.position != nil { entry.finished = false }
         }
         items[index] = entry
         save()

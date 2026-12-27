@@ -6,7 +6,7 @@ on:
       runner:
         description: macOS runner image
         type: choice
-        default: macos-15
+        default: macos-26
         options:
           - macos-15
           - macos-26
@@ -29,7 +29,7 @@ on:
 jobs:
   build:
     # Select an installed stable Xcode 26 toolchain on either supported architecture.
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     # 公开仓库的构建机速度差异很大（同一套测试 5～15 分钟都出现过），整体留足时间，免得跑到一半被取消
     timeout-minutes: 110
     env:
@@ -39,7 +39,8 @@ jobs:
 
       - name: Select Xcode 26
         run: |
-          for app in /Applications/Xcode_26.6.app /Applications/Xcode_26.5.app /Applications/Xcode_26.4.app /Applications/Xcode_26.3.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app; do
+          # Pow 1.0.5 fails to infer .pi with the Xcode 26.6 compiler. Prefer the locally verified toolchain.
+          for app in /Applications/Xcode_26.3.app /Applications/Xcode_26.4.app /Applications/Xcode_26.5.app /Applications/Xcode_26.2.app /Applications/Xcode_26.1.1.app /Applications/Xcode_26.0.1.app; do
             if [[ -d "$app/Contents/Developer" ]]; then
               echo "DEVELOPER_DIR=$app/Contents/Developer" >> "$GITHUB_ENV"
               exit 0

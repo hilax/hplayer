@@ -1043,6 +1043,94 @@ final class AnimeZhuqueTests: XCTestCase {
         XCTAssertEqual(detail.episodeRefs(routeIndex: 0).first?.inferredEpisodeNum, 1)
     }
 
+    @MainActor
+    func testAccountHistoryDownloadAndUploadUsesMillisecondsAndNewestRecord() async throws {
+        let secret = Data(testMasterSecret.utf8)
+        let bootstrapJPEG = try makeBootstrapJPEG(
+            configData: Data("""
+            {"masterSecret":"\(testMasterSecret)","signSecret":"\(testSignSecret)"}
+            """.utf8),
+            nowSeconds: testTimestamp
+        )
+        let suite = "test.anime.sync.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let token = InMemoryTokenStore(accessToken: "test-user")
+        let video = "318186697634738205"
+        let now = testTimestamp * 1000
+        let uploaded = expectation(description: "progress sent")
+        var bodies: [[String: Any]] = []
+        RoutedURLProtocol.install { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/v1/resolve" {
+                return .json(["code": 200, "data": ["endpoints": ["polyvision": [["protocol": "https", "host": "api.test.local", "port": 443]]]]])
+            }
+            if path == "/api/v1/app/client/auth/bootstrap.jpg" {
+                return RoutedURLProtocol.Reply(status: 200, headers: ["Content-Type": "image/jpeg"], body: bootstrapJPEG)
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-user")
+            let body = (try? self.decryptRequestBody(request.httpBody ?? Data(), secret: secret)) ?? [:]
+            if path == "/api/v1/app/client/history/list" {
+                XCTAssertEqual(body["distinctVideo"] as? Bool, true)
+                return self.encryptedReply(["code": 200, "data": ["playHistorys": [
+                    ["videoId": video, "videoName": "测试番剧", "episodeName": "02", "episodeNum": 2,
+                     "videoSource": "cn", "playProgress": 75125, "totalDuration": 900000, "lastPlayTime": now]
+                ]]], secret: secret)
+            }
+            if path == "/api/v1/app/client/history/upload" {
+                bodies.append(body)
+                uploaded.fulfill()
+                return self.encryptedReply(["code": 200, "data": ["id": "42"]], secret: secret)
+            }
+            return .init(status: 404)
+        }
+        let client = AnimeZhuqueClient(session: RoutedURLProtocol.session(), tokenStore: token,
+            legacyTokenProvider: { nil }, bootstrapNodes: ["http://resolve.test.local:8080"], fallbackHosts: [],
+            nowProvider: { Date(timeIntervalSince1970: TimeInterval(self.testTimestamp)) }, idMappingDefaults: defaults)
+        let recent = RecentStore(defaults: defaults)
+        let sync = AnimeHistorySync(client: client, recent: recent, defaults: defaults)
+        sync.selectAccount(17)
+        await sync.refresh()
+        let ref = AnimeEpisodeRef(animeId: try XCTUnwrap(Int(video)), seriesName: "测试番剧", play: "cn",
+                                  routeIndex: 0, part: "第02集", episodeNum: 2)
+        let source = PlaybackSource.anime(ref)
+        XCTAssertEqual(recent.position(for: source), 75.125)
+        recent.record(source)
+        recent.savePosition(for: source, seconds: 45, duration: 900)
+        await sync.refresh(force: true)
+        XCTAssertEqual(recent.position(for: source), 45, "新进度即使回退也优先于云端旧记录")
+        XCTAssertEqual(recent.items.count, 1)
+        let ctx = AnimeV1PlaybackContext(videoId: video, code: "cn", episodeNum: 2, activeQuality: "4k",
+            exchangeToken: "private", exchangeTokenExpiresAtMs: 0, qualities: [])
+        let point = try XCTUnwrap(AnimeHistoryPoint(context: ctx, seconds: 45.125, duration: 900, ended: false, now: now + 1))
+        sync.submit(point, account: 17)
+        await fulfillment(of: [uploaded], timeout: 3)
+        XCTAssertEqual(bodies.first?["videoId"] as? String, video)
+        XCTAssertEqual(bodies.first?["playProgress"] as? Int, 45125)
+        XCTAssertEqual(bodies.first?["totalDuration"] as? Int, 900000)
+        XCTAssertEqual(bodies.first?["episodeNum"] as? Int, 2)
+        XCTAssertEqual(bodies.first?["videoSource"] as? String, "cn")
+        XCTAssertEqual(bodies.first?["deviceId"] as? String, token.deviceId)
+        XCTAssertNil(bodies.first?["exchangeToken"])
+        sync.selectAccount(18)
+        sync.submit(point, account: 17)
+        XCTAssertTrue(recent.items.isEmpty)
+        XCTAssertNil(defaults.data(forKey: "hplayer.anime.pending.18"))
+        sync.selectAccount(17)
+        XCTAssertEqual(recent.position(for: source), 45)
+    }
+
+    func testAnimeHistoryFinishedAndInvalidPoints() throws {
+        let ctx = AnimeV1PlaybackContext(videoId: "1001", code: "cn", episodeNum: 2, activeQuality: "4k",
+            exchangeToken: "", exchangeTokenExpiresAtMs: 0, qualities: [])
+        XCTAssertNil(AnimeHistoryPoint(context: ctx, seconds: .nan, duration: 100, ended: false, now: 1))
+        let point = try XCTUnwrap(AnimeHistoryPoint(context: ctx, seconds: 99, duration: 100, ended: true, now: 1))
+        XCTAssertEqual(point.payload(deviceID: "test")["playStatus"] as? Int, 3)
+        XCTAssertEqual(point.positionMS, 100000)
+        XCTAssertNil(AnimeHistoryPoint(json: ["videoId": "123"]))
+        XCTAssertEqual(AnimeUser(json: ["id": "318186697634738205"]).id, 318186697634738205)
+    }
+
     func testVipCenterPlansSubscribeCoinRecordsAndCardRedeem() async throws {
         let secret = Data(testMasterSecret.utf8)
         let bootstrapJPEG = try makeBootstrapJPEG(

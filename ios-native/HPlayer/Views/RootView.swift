@@ -2,6 +2,8 @@ import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var animeAccount = AnimeAccount.shared
     @State private var incomingMagnet: MagnetPlaybackRequest?
     @ObservedObject private var magnetRelay = MagnetRelayCenter.shared
 
@@ -13,6 +15,13 @@ struct RootView: View {
                 let accountTask = Task { await AnimeAccount.shared.refreshIfNeeded() }
                 await authTask.value
                 await accountTask.value
+            }
+            .task(id: animeAccount.historyAccountID) {
+                AnimeHistorySync.shared.selectAccount(animeAccount.historyAccountID)
+                await AnimeHistorySync.shared.refresh()
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { Task { await AnimeHistorySync.shared.refresh(force: true) } }
             }
             .onOpenURL { url in
                 guard url.scheme?.lowercased() == "magnet" else { return }

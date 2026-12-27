@@ -258,6 +258,8 @@ final class AnimeZhuqueClient {
         self.idMappingCache = idMappingDefaults.dictionary(forKey: Self.defaultIdMappingKey) as? [String: String] ?? [:]
     }
 
+    var historyDeviceID: String { tokenStore.deviceId }
+
     var currentTimestampMs: Int64 {
         Int64(nowProvider().timeIntervalSince1970 * 1000)
     }
@@ -697,6 +699,7 @@ final class AnimeZhuqueClient {
         legacyExchanged: Bool = false
     ) async throws -> AnimeZhuqueEnvelope {
         let state = try await ensureBootstrap()
+        try Task.checkCancellation()
         guard let url = URL(string: state.apiHost + path) else {
             throw AnimeZhuqueError.invalidURL
         }

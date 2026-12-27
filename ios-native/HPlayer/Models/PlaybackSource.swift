@@ -106,6 +106,8 @@ struct RecentItem: Codable, Identifiable, Hashable {
     var animePlay: String? = nil
     var animeRoute: Int? = nil
     var animePart: String? = nil
+    var animeEpisodeNum: Int? = nil
+    var animeOwner: Int? = nil
 
     /// 番剧名从标题里还原（标题固定是「番剧名 第XX集」），不额外存一份。
     var animeRef: AnimeEpisodeRef? {
@@ -113,7 +115,7 @@ struct RecentItem: Codable, Identifiable, Hashable {
         let suffix = " \(part)"
         let name = title.hasSuffix(suffix) ? String(title.dropLast(suffix.count)) : title
         return AnimeEpisodeRef(animeId: animeId, seriesName: name, play: play,
-                               routeIndex: animeRoute ?? 0, part: part)
+                               routeIndex: animeRoute ?? 0, part: part, episodeNum: animeEpisodeNum)
     }
 
     /// 橘汁影视记录存的是占位地址（hpjuzhi://video/影片ID/集数?...），打开时还原成单集引用再现取播放地址。

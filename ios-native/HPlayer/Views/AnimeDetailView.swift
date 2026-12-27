@@ -83,6 +83,8 @@ struct AnimeDetailView: View {
         .task {
             watchlist.markUpdateChecked(id: animeId)
             await loadDetail()
+            await AnimeHistorySync.shared.refresh()
+            if let detail, playingQueue == nil, !Task.isCancelled { restoreLastWatched(detail: detail) }
         }
         .onAppear {
             if let detail {
@@ -521,15 +523,24 @@ struct AnimeDetailView: View {
         }
     }
 
-    /// 单集进度：流地址带时效签名不能用 URL 查，按稳定标题「番剧名 第XX集」找最近一条记录。
+    private func recentEpisode(_ part: String, detail: AnimeVideoDetail) -> RecentItem? {
+        guard detail.parts.indices.contains(selectedRouteIndex) else { return nil }
+        let route = detail.parts[selectedRouteIndex]
+        let index = route.part.firstIndex(of: part)
+        let number = index.flatMap { i in route.episodeNums.flatMap { $0.indices.contains(i) ? $0[i] : nil } }
+        let ref = AnimeEpisodeRef(animeId: animeId, seriesName: detail.name, play: route.play,
+                                  routeIndex: selectedRouteIndex, part: part, episodeNum: number)
+        return RecentStore.shared.animeEpisode(ref)
+    }
+
     private func episodeProgress(_ episode: String, detail: AnimeVideoDetail) -> Double? {
-        guard let item = RecentStore.shared.animeEpisode(title: "\(detail.name) \(episode)") else { return nil }
+        guard let item = recentEpisode(episode, detail: detail) else { return nil }
         if item.finished == true { return 1 }
         return item.progress
     }
 
     private func episodeDetailLine(_ episode: String, detail: AnimeVideoDetail) -> String? {
-        guard let item = RecentStore.shared.animeEpisode(title: "\(detail.name) \(episode)") else { return nil }
+        guard let item = recentEpisode(episode, detail: detail) else { return nil }
         if item.finished == true { return "\(episode) · 已看完" }
         guard let position = item.position, position > 5 else { return nil }
         return "\(episode) · 看到 \(formatTime(position))"
@@ -551,6 +562,21 @@ struct AnimeDetailView: View {
     }
 
     private func restoreLastWatched(detail: AnimeVideoDetail) {
+        // 同一集在不同客户端可能叫「01」或「第01集」，按线路和集号定位。
+        if let latest = RecentStore.shared.latestAnime(id: animeId), latest.animeOwner != nil,
+           let number = latest.animeRef?.inferredEpisodeNum {
+            let preferred = detail.parts.firstIndex { $0.play == latest.animePlay }
+            let routes = [preferred].compactMap { $0 } + detail.parts.indices.filter { $0 != preferred }
+            for index in routes {
+                if let ref = detail.episodeRefs(routeIndex: index).first(where: { $0.inferredEpisodeNum == number }) {
+                    selectedRouteIndex = index
+                    activeEpisode = ref.part
+                    hasWatchedBefore = true
+                    lastPosition = latest.position
+                    return
+                }
+            }
+        }
         let savedRoute = UserDefaults.standard.integer(forKey: "anime.last_route.\(animeId)")
         if detail.parts.indices.contains(savedRoute) {
             self.selectedRouteIndex = savedRoute
