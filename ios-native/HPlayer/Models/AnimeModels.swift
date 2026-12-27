@@ -354,6 +354,12 @@ struct AnimeResolvedStream: Equatable {
     let qualities: [PlaybackQualityItem]
     let v1Context: AnimeV1PlaybackContext?
 
+    // 画质之间不能复用同一份字节缓存或续签地址。观看记录仍按集保存。
+    func streamID(for episodeID: String) -> String {
+        let code = v1Context?.activeQuality ?? qualities.first(where: { $0.url == url })?.id ?? "default"
+        return "\(episodeID)|\(code)"
+    }
+
     init(
         url: URL,
         headers: [String: String],

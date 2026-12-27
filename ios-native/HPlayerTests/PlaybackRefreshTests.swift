@@ -17,6 +17,31 @@ final class PlaybackRefreshTests: XCTestCase {
         return player
     }
 
+    func testAnimePlaylistSeekRecoversAtLatestTargetDespiteBackgroundTraffic() throws {
+        let player = PlaybackController()
+        defer { player.stop() }
+        let playlist = URL(fileURLWithPath: "/tmp/v2.m3u8")
+        player.open(playlist, refreshURL: { playlist }, playlistRenew: { playlist })
+        XCTAssertFalse(player.isLocalFile)
+        player.receiveEventForTesting(.fileLoaded)
+        player.receiveEventForTesting(.property("duration", .double(600)))
+        player.receiveEventForTesting(.property("seekable", .flag(true)))
+        player.receiveEventForTesting(.playbackRestart)
+        player.seek(to: 80)
+        player.receiveEventForTesting(.property("seeking", .flag(true)))
+        func tick() {
+            player.receiveEventForTesting(.property("cache-speed", .int(1_000_000)))
+            player.checkHealthForTesting()
+        }
+        for _ in 0..<12 { tick() }
+        player.seek(to: 310)
+        for _ in 0..<14 { tick() }
+        XCTAssertEqual(player.recoveryCountForTesting, 0)
+        tick()
+        XCTAssertEqual(player.recoveryCountForTesting, 1)
+        XCTAssertTrue(player.diagnostics.contains("从 05:10"), player.diagnostics)
+    }
+
     func test115WaitsForPlaybackStartAfterLoadingTheFile() throws {
         let player = PlaybackController()
         defer { player.stop() }

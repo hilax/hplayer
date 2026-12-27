@@ -630,6 +630,27 @@ final class AnimeZhuqueTests: XCTestCase {
         XCTAssertEqual(mappingCalls, 2)
     }
 
+    func testAutoQualityRanksAllowedResolutionsAndHonorsExplicitSelection() {
+        let choices: [AnimeV1QualityOption] = [
+            .init(quality: "720p", label: "高清", isDefault: true),
+            .init(quality: "4k", label: "4K 超清", isVipOnly: true, requiredLevelId: "vip"),
+            .init(quality: "fhd", label: "1080P 高清"),
+            .init(quality: "premium", label: "8K", isVipOnly: true, requiredLevelId: "svip")
+        ]
+        func best(_ level: String, preferred: String? = nil) -> String? {
+            let info = AnimeVipCenterInfo(json: [
+                "isVip": !level.isEmpty, "currentLevelId": level,
+                "tiers": [["levelId": "vip", "levelCode": 1], ["levelId": "svip", "levelCode": 2]]
+            ])
+            let access = AnimeQualityAccess(isVip: info.isVip, info: info)
+            return AnimePlaybackResolver.qualityCandidates(choices, preferred: preferred, access: access).first?.quality
+        }
+        XCTAssertEqual(best(""), "fhd")
+        XCTAssertEqual(best("vip"), "4k")
+        XCTAssertEqual(best("svip"), "premium")
+        XCTAssertEqual(best("svip", preferred: "720p"), "720p")
+    }
+
     func testResolvePlaybackEndToEndAndMultiQualitySwitch() async throws {
         let store = InMemoryTokenStore(accessToken: "expired-token")
         let secret = Data(testMasterSecret.utf8)
@@ -640,6 +661,7 @@ final class AnimeZhuqueTests: XCTestCase {
             nowSeconds: testTimestamp
         )
         var exchangeQualities: [String] = []
+        var allow4K = false
         var sawAnonymousRetry = false
 
         RoutedURLProtocol.install { request in
@@ -690,7 +712,7 @@ final class AnimeZhuqueTests: XCTestCase {
                 let body = (try? self.decryptRequestBody(request.httpBody ?? Data(), secret: secret)) ?? [:]
                 let quality = body["quality"] as? String ?? ""
                 exchangeQualities.append(quality)
-                if quality == "4k" {
+                if quality == "4k" && !allow4K {
                     return self.encryptedReply(["code": 4032, "success": false, "msg": "该清晰度需要开通会员"], secret: secret)
                 }
                 return self.encryptedReply([
@@ -743,6 +765,19 @@ final class AnimeZhuqueTests: XCTestCase {
             }
         }
         XCTAssertEqual(exchangeQualities, ["1080p", "4k"])
+
+        let vip = AnimeQualityAccess(isVip: true)
+        let fallback = try await AnimePlaybackResolver.shared.resolve(episode: ref, access: vip, client: client)
+        XCTAssertEqual(fallback.v1Context?.activeQuality, "1080p")
+        XCTAssertEqual(exchangeQualities.suffix(2), ["4k", "1080p"])
+
+        allow4K = true
+        let premium = try await AnimePlaybackResolver.shared.resolve(episode: ref, access: vip, client: client)
+        XCTAssertEqual(premium.v1Context?.activeQuality, "4k")
+        XCTAssertEqual(premium.qualityTitle, "4K 超清 · VIP")
+        XCTAssertNotEqual(premium.streamID(for: ref.id), resolved.streamID(for: ref.id))
+        _ = try await AnimePlaybackResolver.shared.refreshV1StreamURL(context: XCTUnwrap(premium.v1Context), client: client)
+        XCTAssertEqual(exchangeQualities.suffix(2), ["4k", "4k"])
     }
 
     func testV2PlaylistBuilderValidationAndFileWrite() throws {

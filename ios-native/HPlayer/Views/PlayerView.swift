@@ -418,7 +418,9 @@ struct PlayerView: View {
             case .anime(let ref):
                 // 详情页记住最后看的一集：在播放器里切集、连播也算数
                 ref.rememberAsLastWatched()
-                let resolved = try await AnimePlaybackResolver.shared.resolve(episode: ref)
+                let account = AnimeAccount.shared
+                let access = AnimeQualityAccess(isVip: account.isSignedIn && account.displayIsVip, info: account.vipInfo)
+                let resolved = try await AnimePlaybackResolver.shared.resolve(episode: ref, access: access)
                 guard isCurrentRequest(request, source: activeSource, session: session), !Task.isCancelled else { return }
                 animeQualities = resolved.qualities
                 animeHeaders = resolved.headers
@@ -429,7 +431,7 @@ struct PlayerView: View {
                 }
                 await openAndReleaseWhenRevealed(request, source: activeSource, session: session) { hold in
                     playback.open(resolved.url, customHeaders: resolved.headers, startTime: resume,
-                                  refreshURL: refresher, streamID: ref.id,
+                                  refreshURL: refresher, streamID: resolved.streamID(for: ref.id),
                                   playlistRenew: resolved.format == "hls" ? refresher : nil,
                                   title: ref.episodeTitle, deferAutoPlay: hold)
                 }
@@ -742,7 +744,7 @@ struct PlayerView: View {
                         preservingPosition: preservePosition,
                         startTime: savedPosition,
                         refreshURL: refresher,
-                        streamID: source.id,
+                        streamID: switched.streamID(for: source.id),
                         playlistRenew: switched.format == "hls" ? refresher : nil
                     )
                     return request
@@ -767,7 +769,7 @@ struct PlayerView: View {
             loading = true; error = ""
             defer { if isCurrentRequest(request, source: source, session: session) { loading = false } }
             selectedQuality = chosen.title
-            playback.open(chosen.url, customHeaders: animeHeaders, preservingPosition: preservePosition, startTime: savedPosition, streamID: source.id)
+            playback.open(chosen.url, customHeaders: animeHeaders, preservingPosition: preservePosition, startTime: savedPosition, streamID: "\(source.id)|\(chosen.id)")
             return request
         }
 

@@ -109,6 +109,11 @@ final class LocalStreamProxyTests: XCTestCase {
         var body = Data()
     }
 
+    /// 本机代理用查询参数定位 HLS 字节范围，必须与 mpv 一样发送完整的请求目标。
+    private func requestTarget(_ url: URL) -> String {
+        url.path(percentEncoded: true) + (url.query(percentEncoded: true).map { "?" + $0 } ?? "")
+    }
+
     /// 像 mpv 一样直接向中转发一个 HTTP 请求，读到对方关闭连接为止（读不到数据 15 秒后放弃）。
     private func fetch(_ url: URL, range: String?) throws -> Fetched {
         let descriptor = socket(AF_INET, SOCK_STREAM, 0)
@@ -127,7 +132,7 @@ final class LocalStreamProxyTests: XCTestCase {
             }
         }
         XCTAssertEqual(connected, 0)
-        var request = "GET \(url.path) HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        var request = "GET \(requestTarget(url)) HTTP/1.1\r\nHost: 127.0.0.1\r\n"
         if let range { request += "Range: \(range)\r\n" }
         request += "\r\n"
         let bytes = Array(request.utf8)
@@ -365,7 +370,7 @@ final class LocalStreamProxyTests: XCTestCase {
             }
         }
         XCTAssertEqual(connected, 0)
-        let bytes = Array("GET \(url.path) HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: \(range)\r\n\r\n".utf8)
+        let bytes = Array("GET \(requestTarget(url)) HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: \(range)\r\n\r\n".utf8)
         XCTAssertEqual(send(descriptor, bytes, bytes.count, 0), bytes.count)
         return descriptor
     }
@@ -594,6 +599,58 @@ final class LocalStreamProxyTests: XCTestCase {
         let response = try readToEnd(older)
         XCTAssertEqual(Data(response.suffix(full.count)), full)
         XCTAssertEqual(ScriptedUpstream.receivedURLs(), [original, original, fresh])
+    }
+
+    func testLocalAnimePlaylistSeeksAndRenewsOnlyRequestedSegment() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func makePlaylist(_ token: String) throws -> URL {
+            let segments = (0..<8).map {
+                AnimeV1V2Segment(seq: $0, duration: 5, url: "https://cdn.example.com/seg\($0).ts?sign=\(token)")
+            }
+            let playlist = AnimeV1V2Playlist(type: "hls_ts", totalDuration: 40, segments: segments)
+            let text = try AnimeV2PlaylistBuilder.toHlsMediaPlaylist(playlist)
+            return try AnimeV2PlaylistBuilder.writeTemporaryPlaylist(text, directory: dir)
+        }
+        let old = try makePlaylist("old")
+        let fresh = try makePlaylist("fresh")
+        let payload = Data("target segment".utf8)
+        ScriptedUpstream.install([
+            .reply(status: 403, headers: [:], body: Data()),
+            .reply(status: 200, headers: ["Content-Type": "video/mp2t", "Content-Length": "\(payload.count)"], body: payload)
+        ])
+        let proxy = LocalStreamProxy(protocolClasses: [ScriptedUpstream.self])
+        let relayed = await proxy.localURL(for: old, headers: [:], streamID: "anime|4k", playlistRenew: { fresh })
+        let local = try XCTUnwrap(relayed)
+        let text = String(decoding: try fetch(local, range: nil).body, as: UTF8.self)
+        let lines = text.components(separatedBy: "\n").filter { $0.hasPrefix("http://127.0.0.1:") }
+        XCTAssertEqual(lines.count, 8)
+        let target = try XCTUnwrap(lines.first(where: { $0.contains("seg6.ts") }).flatMap(URL.init(string:)))
+        XCTAssertEqual(try fetch(target, range: nil).body, payload)
+        XCTAssertEqual(ScriptedUpstream.receivedURLs().map(\.absoluteString), [
+            "https://cdn.example.com/seg6.ts?sign=old", "https://cdn.example.com/seg6.ts?sign=fresh"
+        ])
+        XCTAssertEqual(try fetch(local, range: nil).body, Data(text.utf8))
+    }
+
+    func testOversized4KPrefetchDoesNotLoopOrMaskStall() async throws {
+        let text = "#EXTM3U\n#EXTINF:6,\nhttps://cdn.example.com/large.ts\n#EXT-X-ENDLIST\n"
+        RoutedURLProtocol.install { request in
+            if request.url?.pathExtension == "m3u8" {
+                return .init(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(text.utf8))
+            }
+            return .init(status: 200, headers: ["Content-Length": "10000000"], body: Data(), delay: 0.01)
+        }
+        let proxy = LocalStreamProxy(protocolClasses: [RoutedURLProtocol.self])
+        proxy.setHLSPrefetchForTesting(enabled: true)
+        let url = try XCTUnwrap(URL(string: "https://cdn.example.com/4k.m3u8"))
+        let relayed = await proxy.localURL(for: url, headers: [:])
+        let local = try XCTUnwrap(relayed)
+        XCTAssertEqual(try fetch(local, range: nil).status, 200)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(RoutedURLProtocol.requests().filter { $0.url?.lastPathComponent == "large.ts" }.count, 1)
+        XCTAssertEqual(proxy.hlsPrefetchStatsForTesting().inFlight, 0)
+        XCTAssertFalse(proxy.isStreamHealthyOrRecovering(for: local))
     }
 
     /// m3u8 转码播放期间分片（.ts）返回 403：重拉最新 m3u8 列表，匹配同一分片的新签名地址重下，不能把 m3u8 文本塞给 .ts 请求。

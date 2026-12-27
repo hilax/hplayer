@@ -46,6 +46,18 @@ struct AnimeV1QualityOption: Equatable, Hashable, Codable {
         requiredLevelId = AnimeJSON.string(json, ["requiredLevelId"]) ?? ""
     }
 
+    var resolution: Int {
+        let name = "\(quality) \(label)".lowercased()
+        if name.contains("8k") || name.contains("4320") { return 4320 }
+        if name.contains("4k") || name.contains("2160") || name.contains("uhd") { return 2160 }
+        if name.contains("2k") || name.contains("1440") { return 1440 }
+        if name.contains("1080") || name.contains("fhd") || name.contains("蓝光") { return 1080 }
+        if name.contains("720") || name.contains("超清") { return 720 }
+        if name.contains("480") || name.contains("高清") { return 480 }
+        if name.contains("360") || name.contains("标清") { return 360 }
+        return 0
+    }
+
     var menuTitle: String {
         if isVipOnly && !label.uppercased().contains("VIP") {
             return "\(label) · VIP"
@@ -574,7 +586,7 @@ extension AnimeZhuqueClient {
             throw AnimePlaybackError.noPlayableURL
         }
         let rewritten = AnimePlaybackResolver.applyRewrites(raw)
-        guard let url = URL(string: rewritten) else {
+        guard let url = URL(string: rewritten), ["http", "https"].contains(url.scheme?.lowercased()) else {
             throw AnimePlaybackError.noPlayableURL
         }
         let isMp4 = url.absoluteString.lowercased().contains(".mp4")

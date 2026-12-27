@@ -276,7 +276,7 @@ final class PlaybackController: ObservableObject {
 
     private var currentURL: URL?
     /// 正在播的是本机文件（下载好的、导入的）：播放页右上角不显示网络和网速
-    var isLocalFile: Bool { currentURL?.isFileURL ?? false }
+    var isLocalFile: Bool { currentURL?.isFileURL == true && currentPlaylistRenew == nil }
     private var currentDirect115 = false
     private var currentCookie = ""
     private var currentCustomHeaders: [String: String] = [:]
@@ -337,6 +337,7 @@ final class PlaybackController: ObservableObject {
     private var awaitingStartup: Bool { !loaded || (currentDirect115 && !hasPlayed) }
     private var pendingSeek: Double?
     private var pendingSeekStarted = Date.distantPast
+    private var pendingSeekTicks = 0
     /// A requested position is not confirmed until mpv has restarted playback for the seek.
     private var seekAwaitingRestart = false
     private var seekObservedTime: Double?
@@ -796,6 +797,7 @@ final class PlaybackController: ObservableObject {
         seekBusyTask = nil
         slowSeekBuffering = false
         pendingSeek = nil
+        pendingSeekTicks = 0
         seekAwaitingRestart = false
         seekObservedTime = nil
         seekUsesKeyframes = false
@@ -1105,6 +1107,7 @@ final class PlaybackController: ObservableObject {
         eofReached = false
         eofDuringSeek = false
         pendingSeek = target
+        pendingSeekTicks = 0
         pendingSeekStarted = Date()
         seekAwaitingRestart = true
         seekObservedTime = nil
@@ -1116,8 +1119,8 @@ final class PlaybackController: ObservableObject {
         noDataSeconds = 0
         cacheDurationAtLastTick = rawCachedSeconds
         if recoveryTask != nil || (!loaded && !opening) {
-            // 115 正在换地址时，让这次请求继续。地址就绪后会从最新的目标位置打开。
-            if currentDirect115, recoveryTask != nil {
+            // 115 或 HLS 正在换地址时，让这次请求继续。地址就绪后会从最新的目标位置打开。
+            if (currentDirect115 || currentPlaylistRenew != nil), recoveryTask != nil {
                 updateFlags()
                 return
             }
@@ -2654,7 +2657,7 @@ final class PlaybackController: ObservableObject {
         }
         dataSinceTick = false
 
-        if loaded, playing, !pausedForCache, !seeking, !ended, error.isEmpty {
+        if loaded, playing, pendingSeek == nil, !pausedForCache, !seeking, !ended, error.isEmpty {
             healthyPlaybackSeconds += 1
             if healthyPlaybackSeconds >= 25 {
                 if !recoveryAttempts.isEmpty { recoveryAttempts = [] }
@@ -2696,6 +2699,14 @@ final class PlaybackController: ObservableObject {
         if eofReached, engine?.flag("eof-reached") != false {
             if !waitForDirect115Recovery() { recover(reason: pendingSeek == nil ? "网络连接断了" : "跳转未完成") }
             return
+        }
+        // 分片预取或旧连接仍有流量，不代表跳转已出画。只统计主动播放时的等待。
+        if pendingSeek != nil, !currentDirect115, urlRefresher != nil || currentPlaylistRenew != nil {
+            pendingSeekTicks += 1
+            if pendingSeekTicks >= 15 {
+                recover(reason: "跳转超时")
+                return
+            }
         }
         // A failed seek need not leave seeking/cache/EOF set. Retain the pending
         // target until it is confirmed, and recover even when those flags clear.
@@ -2883,7 +2894,13 @@ final class PlaybackController: ObservableObject {
                                       streamID: String? = nil, renew: (() async throws -> URL)? = nil,
                                       renewStream: (() async throws -> LocalStreamProxy.RenewedUpstream)? = nil,
                                       playlistRenew: (() async throws -> URL)? = nil) async -> String {
-        if url.isFileURL { return url.path }
+        if url.isFileURL {
+            // 动漫 v2 只有清单在本地，媒体分片仍需走网络中转、预取和续签。
+            guard let playlistRenew, url.pathExtension.lowercased() == "m3u8" else { return url.path }
+            return await LocalStreamProxy.shared.localURL(
+                for: url, headers: customHeaders, streamID: streamID, playlistRenew: playlistRenew
+            )?.absoluteString ?? url.path
+        }
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return url.absoluteString }
         let host = url.host?.lowercased() ?? ""
         var loopback = host == "127.0.0.1" || host == "localhost" || host == "::1"

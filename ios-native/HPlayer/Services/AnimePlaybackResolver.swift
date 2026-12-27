@@ -16,6 +16,22 @@ enum AnimePlaybackError: LocalizedError {
     }
 }
 
+struct AnimeQualityAccess {
+    let isVip: Bool
+    var info: AnimeVipCenterInfo?
+
+    func allows(_ option: AnimeV1QualityOption) -> Bool {
+        guard option.isVipOnly else { return true }
+        guard isVip else { return false }
+        // 旧版账号可能只有会员标记，具体权限仍由兑换接口校验。
+        guard !option.requiredLevelId.isEmpty, let info,
+              let current = info.tiers.first(where: { $0.levelId == info.currentLevelId || $0.isCurrent }),
+              let required = info.tiers.first(where: { $0.levelId == option.requiredLevelId }),
+              current.levelCode > 0, required.levelCode > 0 else { return true }
+        return current.levelCode >= required.levelCode
+    }
+}
+
 final class AnimePlaybackResolver {
     static let shared = AnimePlaybackResolver()
 
@@ -41,6 +57,7 @@ final class AnimePlaybackResolver {
     func resolve(
         episode ref: AnimeEpisodeRef,
         preferredQuality: String? = nil,
+        access: AnimeQualityAccess = .init(isVip: false),
         client: AnimeZhuqueClient = .shared
     ) async throws -> AnimeResolvedStream {
         let videoId = await client.resolveV1VideoId(for: ref.animeId)
@@ -50,6 +67,7 @@ final class AnimePlaybackResolver {
                     videoId: videoId,
                     ref: ref,
                     preferredQuality: preferredQuality,
+                    access: access,
                     client: client
                 )
             } catch let serverErr as AnimeClientError {
@@ -76,6 +94,7 @@ final class AnimePlaybackResolver {
         videoId: String,
         ref: AnimeEpisodeRef,
         preferredQuality: String? = nil,
+        access: AnimeQualityAccess = .init(isVip: false),
         client: AnimeZhuqueClient = .shared,
         playlistDirectory: URL? = nil
     ) async throws -> AnimeResolvedStream {
@@ -129,46 +148,25 @@ final class AnimePlaybackResolver {
             throw AnimePlaybackError.noPlayableURL
         }
 
-        let resolvedEpNum = epNum ?? targetEpNum
-        let chosen = Self.pickQuality(from: qResp.qualities, preferred: preferredQuality)
-        let exchanged = try await client.resolvePlayableExchange(
-            videoId: videoId,
-            code: code,
-            episodeNum: resolvedEpNum,
-            quality: chosen.quality,
-            exchangeToken: qResp.exchangeToken,
-            caps: AnimeZhuqueClient.defaultPlaybackCaps,
-            prefetch: false,
-            playlistDirectory: playlistDirectory
-        )
-
-        let context = AnimeV1PlaybackContext(
-            videoId: videoId,
-            code: code,
-            episodeNum: resolvedEpNum,
-            activeQuality: chosen.quality,
-            exchangeToken: qResp.exchangeToken,
-            exchangeTokenExpiresAtMs: qResp.expiresAt,
-            qualities: qResp.qualities
-        )
-        let items = qResp.qualities.map { option in
-            PlaybackQualityItem(
-                id: option.quality,
-                title: option.menuTitle,
-                url: exchanged.url,
-                qualityCode: option.quality,
-                isVipOnly: option.isVipOnly
+        let options = Self.qualityCandidates(qResp.qualities, preferred: preferredQuality, access: access)
+        for (index, option) in options.enumerated() {
+            try Task.checkCancellation()
+            let context = AnimeV1PlaybackContext(
+                videoId: videoId, code: code, episodeNum: epNum ?? targetEpNum,
+                activeQuality: option.quality, exchangeToken: qResp.exchangeToken,
+                exchangeTokenExpiresAtMs: qResp.expiresAt, qualities: qResp.qualities
             )
+            do {
+                return try await switchV1Quality(
+                    to: option.quality, context: context, title: ref.episodeTitle,
+                    client: client, playlistDirectory: playlistDirectory
+                )
+            } catch AnimeClientError.serverError(let code, _) where code == 4032 && index + 1 < options.count {
+                // 本地会员信息可能过期。仅自动选档遇到权限不足时尝试下一档。
+                continue
+            }
         }
-        return AnimeResolvedStream(
-            url: exchanged.url,
-            headers: ["User-Agent": ""],
-            format: exchanged.format,
-            title: ref.episodeTitle,
-            qualityTitle: chosen.menuTitle,
-            qualities: items,
-            v1Context: context
-        )
+        throw AnimePlaybackError.noPlayableURL
     }
 
     func switchV1Quality(
@@ -255,18 +253,19 @@ final class AnimePlaybackResolver {
         return refreshed.url
     }
 
-    private static func pickQuality(from qualities: [AnimeV1QualityOption], preferred: String?) -> AnimeV1QualityOption {
-        if let preferred, !preferred.isEmpty,
-           let match = qualities.first(where: { $0.quality == preferred }) {
-            return match
+    static func qualityCandidates(
+        _ qualities: [AnimeV1QualityOption], preferred: String?, access: AnimeQualityAccess
+    ) -> [AnimeV1QualityOption] {
+        if let preferred, let match = qualities.first(where: { $0.quality == preferred }) {
+            return [match]
         }
-        if let defaultFree = qualities.first(where: { $0.isDefault && !$0.isVipOnly }) {
-            return defaultFree
+        let available = qualities.filter(access.allows)
+        // 全部受限时保留一次正常兑换，让服务端给出会员提示。
+        if available.isEmpty { return Array(qualities.prefix(1)) }
+        return available.sorted {
+            if $0.resolution != $1.resolution { return $0.resolution > $1.resolution }
+            return $0.isDefault && !$1.isDefault
         }
-        if let firstFree = qualities.first(where: { !$0.isVipOnly }) {
-            return firstFree
-        }
-        return qualities.first(where: \.isDefault) ?? qualities[0]
     }
 
     private static func matchEpisode(
@@ -471,7 +470,7 @@ final class AnimePlaybackResolver {
             let height = addrItem["height"] as? Int ?? 0
 
             var score = width * height
-            if qualityName.contains("4K") || qualityName.contains("2160") {
+            if qualityName.uppercased().contains("4K") || qualityName.contains("2160") {
                 score = max(score, 3840 * 2160)
             } else if qualityName.contains("1080") || qualityName.contains("原画") || qualityName.contains("蓝光") {
                 score = max(score, 1920 * 1080)

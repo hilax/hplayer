@@ -340,6 +340,19 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                             continuation.resume(returning: nil)
                             return
                         }
+                        // 只读取调用方登记的本地清单，不对回环请求传入的文件地址做磁盘访问。
+                        let localText: String?
+                        if upstream.isFileURL {
+                            guard playlistRenew != nil, Self.looksLikePlaylistURL(upstream),
+                                  let text = try? String(contentsOf: upstream, encoding: .utf8),
+                                  text.hasPrefix("#EXTM3U") else {
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                            localText = text
+                        } else {
+                            localText = nil
+                        }
                         self.lastProblem = ""
                         let generation = streamID.map { self.advanceGeneration(for: $0) } ?? 0
                         let isPlaylistRoot = playlistRenew != nil || Self.looksLikePlaylistURL(upstream)
@@ -363,6 +376,10 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                         }
                         if isPlaylistRoot {
                             self.cancelHLSPrefetch(exceptProfile: profile)
+                        }
+                        if let localText {
+                            let body = self.rewritePlaylist(localText, base: upstream, profile: profile, streamKey: key, headers: headers)
+                            self.profiles[profile]?.localPlaylist = (upstream, Data(body.utf8))
                         }
                         continuation.resume(returning: Self.localURL(for: upstream, port: port, profile: profile))
                     }
@@ -430,9 +447,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                 return true
             }
             let isPlaylistProfile = state.playlistKeys.contains(key) || state.playlistProfileKeys[parsed.profile] != nil
-            if isPlaylistProfile && state.hlsPrefetchHealthyProfiles.contains(parsed.profile) {
-                return true
-            }
+            // 只有实际播放请求的进度才算健康，旁路预取和缓存命中不能掩盖目标分片卡死。
             return state.connections.values.contains {
                 $0.profile == parsed.profile
                     && (isPlaylistProfile || $0.matchesStreamKey(key))
@@ -827,7 +842,6 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             if let evictedProfile {
                 $0.profileStreamIDs.removeValue(forKey: evictedProfile)
                 $0.playlistProfileKeys.removeValue(forKey: evictedProfile)
-                $0.hlsPrefetchHealthyProfiles.remove(evictedProfile)
             }
         }
         return id
@@ -1003,18 +1017,21 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             var failure = ""
             do {
                 let freshPlaylistURL = try await fetchRoot()
-                playlistBase = freshPlaylistURL
-                var req = URLRequest(url: freshPlaylistURL)
-                for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
-                req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                let (data, response) = try await session.data(for: req)
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    throw URLError(.badServerResponse)
+                if freshPlaylistURL.isFileURL {
+                    let text = try String(contentsOf: freshPlaylistURL, encoding: .utf8)
+                    updatedSegments = Self.extractPlaylistSegmentURLs(from: text, base: freshPlaylistURL)
+                } else {
+                    var req = URLRequest(url: freshPlaylistURL)
+                    for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
+                    req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                    let (data, response) = try await session.data(for: req)
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        throw URLError(.badServerResponse)
+                    }
+                    let finalBase = response.url ?? freshPlaylistURL
+                    playlistBase = finalBase
+                    updatedSegments = Self.extractPlaylistSegmentURLs(from: String(decoding: data, as: UTF8.self), base: finalBase)
                 }
-                let finalBase = (response as? HTTPURLResponse)?.url ?? freshPlaylistURL
-                playlistBase = finalBase
-                let text = String(decoding: data, as: UTF8.self)
-                updatedSegments = LocalStreamProxy.extractPlaylistSegmentURLs(from: text, base: finalBase)
             } catch {
                 failure = LocalStreamProxy.summary(of: error)
             }
@@ -1243,6 +1260,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     // MARK: HLS 播放列表缓存与并发预取
 
     fileprivate func cachedPlaylistResponse(profile: String, originalURL: URL) -> Data? {
+        if let local = profiles[profile]?.localPlaylist, local.url == originalURL { return local.body }
         guard hlsPlaylistCacheTTL > 0 else { return nil }
         let cacheKey = "\(profile)|\(originalURL.absoluteString)"
         guard let cached = cachedPlaylists[cacheKey] else { return nil }
@@ -1312,16 +1330,15 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             launchHLSPrefetch(spec: spec, in: state)
         }
         scheduleHLSMediaPrefetches(from: 0, in: state)
-        syncHLSPrefetchHealth()
     }
 
     fileprivate func noteHLSSegmentRequested(profile: String, key: HLSPrefetchKey) {
         guard hlsPrefetchEnabled, let state = hlsPrefetchState, state.profile == profile else { return }
         guard let index = state.mediaIndexByKey[key] else { return }
-        state.cursorIndex = index
         let keepLo = max(0, index - 1)
         let keepHi = min(state.media.count - 1, index + hlsPrefetchConcurrency)
 
+        state.attemptedIndices = state.attemptedIndices.filter { $0 >= index && $0 <= keepHi }
         // 淘汰已经播放过去的旧分片（保留加密密钥与前 1 个分片以应对回读）
         let obsoleteCompleted = state.completed.keys.filter { cachedKey in
             guard let cachedIdx = state.mediaIndexByKey[cachedKey] else { return false }
@@ -1344,7 +1361,6 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         }
 
         scheduleHLSMediaPrefetches(from: index + 1, in: state)
-        syncHLSPrefetchHealth()
     }
 
     fileprivate func takeCompletedHLSSegment(for key: HLSPrefetchKey) -> CachedHLSSegment? {
@@ -1356,7 +1372,6 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         guard let state = hlsPrefetchState, state.profile == key.profile,
               let transfer = state.inFlight[key], transfer.canBeAdopted else { return nil }
         state.inFlight.removeValue(forKey: key)
-        syncHLSPrefetchHealth()
         return transfer
     }
 
@@ -1377,9 +1392,6 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             }
             evictHLSPrefetchCacheIfNeeded(in: state)
         }
-        let nextStart = state.cursorIndex.map { $0 + 1 } ?? 0
-        scheduleHLSMediaPrefetches(from: nextStart, in: state)
-        syncHLSPrefetchHealth()
     }
 
     private func scheduleHLSMediaPrefetches(from startIndex: Int, in state: HLSPrefetchState) {
@@ -1390,6 +1402,8 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             let activeMediaInFlight = state.inFlight.values.reduce(0) { $0 + ($1.isKey ? 0 : 1) }
             if activeMediaInFlight >= hlsPrefetchConcurrency { break }
             if state.cachedBytes >= hlsMaxTotalCacheBytes { break }
+            // 4K 大分片可能超过单片限制，或因总量限制被淘汰。窗口不动时禁止循环重下。
+            guard state.attemptedIndices.insert(idx).inserted else { continue }
             let spec = state.media[idx]
             let key = HLSPrefetchKey(profile: state.profile, url: spec.url.absoluteString, byteRange: spec.byteRange)
             if state.completed[key] != nil || state.inFlight[key] != nil { continue }
@@ -1448,7 +1462,6 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         state.completedOrder.removeAll()
         state.cachedBytes = 0
         hlsPrefetchState = nil
-        syncHLSPrefetchHealth()
     }
 
     private func cancelHLSPrefetchIfOwnedByOtherProfile(forStreamKey streamKey: String, activeProfile: String) {
@@ -1466,22 +1479,6 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
                 }
             }
             state.completedOrder.removeAll()
-        }
-        syncHLSPrefetchHealth()
-    }
-
-    private func syncHLSPrefetchHealth() {
-        let activeProfile: String?
-        if let state = hlsPrefetchState, !state.inFlight.isEmpty || state.completed.values.contains(where: { !$0.isKey }) {
-            activeProfile = state.profile
-        } else {
-            activeProfile = nil
-        }
-        updateHealth {
-            $0.hlsPrefetchHealthyProfiles.removeAll()
-            if let activeProfile {
-                $0.hlsPrefetchHealthyProfiles.insert(activeProfile)
-            }
         }
     }
 
@@ -1546,7 +1543,6 @@ private struct HealthState {
     var minHealthySpeed: Double = 8 * 1024
     var profileStreamIDs: [String: String?] = [:]
     var playlistProfileKeys: [String: String] = [:]
-    var hlsPrefetchHealthyProfiles: Set<String> = []
     var playlistKeys: Set<String> = []
     var refreshingRenewalKeys: Set<String> = []
     var refreshingPlaylistKeys: Set<String> = []
@@ -1591,7 +1587,7 @@ private final class HLSPrefetchState {
     let keys: [HLSSegmentSpec]
     let media: [HLSSegmentSpec]
     let mediaIndexByKey: [HLSPrefetchKey: Int]
-    var cursorIndex: Int?
+    var attemptedIndices = Set<Int>()
     var inFlight: [HLSPrefetchKey: HLSPrefetchTransfer] = [:]
     var completed: [HLSPrefetchKey: CachedHLSSegment] = [:]
     var completedOrder: [HLSPrefetchKey] = []
@@ -1617,6 +1613,7 @@ private struct StreamProfile {
     let headers: [String: String]
     let streamID: String?
     let generation: Int
+    var localPlaylist: (url: URL, body: Data)?
 }
 
 /// 一个视频的换地址办法和换来的最新地址（只在中转队列上读写）
@@ -2998,6 +2995,11 @@ private final class ProxyConnection: UpstreamTaskHandler {
             write(Data(head.utf8))
             if !isHead { write(cachedPlaylist) }
             finish()
+            return
+        }
+
+        if target.url.isFileURL {
+            respond(status: 404, text: "Not Found")
             return
         }
 
