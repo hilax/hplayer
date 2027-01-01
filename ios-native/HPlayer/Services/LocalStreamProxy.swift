@@ -41,6 +41,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     private var connections: [ObjectIdentifier: ProxyConnection] = [:]
     private var pendingYieldResumes: [String: DispatchWorkItem] = [:]
     private var prewarms: [String: PrewarmTransfer] = [:]
+    private var backgroundFills: [String: BackgroundChunkFill] = [:]
     private var serialCounter = 0
     private var lastProblem = ""
     /// 最近几次上游出错的记录（带时间）。自动重试好几次之后，最初的出错原因不会被后面的覆盖掉。
@@ -50,19 +51,32 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     fileprivate var retryDelays: [TimeInterval] = [0.3, 0.8, 1.6, 3.0]
     /// 新换的地址也被 115 拒绝（同一个文件的下载连接太多、请求太密）时，等这么久再试
     fileprivate var refusalDelays: [TimeInterval] = [0.4, 1.0, 2.0]
-    /// 115 大文件分段拉取大小（16 MiB）：避免单条超长连接被限速，同时大幅降低高码率原画的 Range 请求频次，防止触发 115 QPS 限流。
+    /// 115 大文件分段拉取基准大小（16 MiB）：首段 2 MiB 快启，随后按 16 → 32 → 48 MiB 平滑放大，
+    /// 既避免单条超长连接被限速，又大幅降低高码率原画的 Range 切换频次与边界停顿。
     fileprivate var chunkSize: Int64 = 16 * 1_048_576
-    /// 新连接首个 Range 分段大小（2 MiB）：快速拿到首包出画并降低连续快滑取消大块传输导致 115 边缘节点挂起的概率；后续分段无缝升回 16 MiB。
+    fileprivate var maxChunkSize: Int64 = 48 * 1_048_576
+    fileprivate var usesCustomChunkSize = false
+    /// 新连接首个 Range 分段大小（2 MiB）：快速拿到首包出画并降低连续快滑取消大块传输导致 115 边缘节点挂起的概率；后续分段无缝升回大块。
     fileprivate var initialChunkSize: Int64 = 2 * 1_048_576
+    /// 每条中段新建连接默认缓存前 2 MiB 到 StreamBlockCache 的非固定 LRU 热点区，
+    /// 既避免纯顺序播放整片时产生无意义拷贝与淘汰抖动，又让音视频交错不良的 MP4/MKV 在多轨偏移间回跳时直接命中内存。
+    fileprivate var midFileHotCacheBytes: Int64 = 2 * 1_048_576
+    /// 内存块缓存局部命中达到 64 KiB 时，短暂等待确认 mpv 确实会继续顺序读取再发起续传，
+    /// 避免交错不良文件每次仅回读几十 KB 就触发多余的 115 Range 请求与连接抢占。
+    fileprivate static let lazyCacheRelaunchMinBytes = 64 * 1024
+    fileprivate var cacheHitRelaunchDelay: TimeInterval = 0.03
     fileprivate var effectiveInitialChunkSize: Int64 {
         guard chunkSize > 0 else { return 0 }
         return initialChunkSize > 0 ? min(chunkSize, initialChunkSize) : chunkSize
     }
     /// 单次上游请求停滞（已收到响应头后的 0 字节停滞）超时时间；比 URLSession 默认 30s 更早恢复，同时留出 115 CDN 偶发抖动余量。
     fileprivate var stallTimeout: TimeInterval = 10.0
-    /// 尚未收到上游 HTTP 响应头（0 字节首包黑洞）时的阶梯超时：
+    /// 尚未收到上游 HTTP 响应头（首次打开 / 冷 seek 0 字节首包黑洞）时的阶梯超时：
     /// 首轮 2.0s 立刻轮换连接池重试，第 2 轮 3.5s 仍 0 字节则立刻换 115 新直链切 CDN 节点，避免长卡。
     fileprivate var responseHeaderTimeouts: [TimeInterval] = [2.0, 3.5]
+    /// 已在播流的中段续块（headersSent == true）响应头超时：
+    /// 个别冷门 115 文件需边缘节点回源，中段续块 TTFB 偶发 2~4 秒；放宽阈值避免在 2.0s 误杀正常续传并销毁连接池。
+    fileprivate var continuationHeaderTimeouts: [TimeInterval] = [4.5, 7.0]
     fileprivate var usesCustomResponseHeaderTimeouts = false
     /// HLS 播放列表与分片常位于第三方图床/对象存储 CDN，冷启动与边缘回源偶发 2~6s 首包；
     /// 放宽首包阈值避免误杀正常响应与频繁轮换连接池。
@@ -219,10 +233,14 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
             } else if let renew {
                 self.registerRenewal(forKey: key) { RenewedUpstream(url: try await renew()) }
             }
-            // 取消其他视频残留的预热任务，避免占用带宽和连接
+            // 取消其他视频残留的预热与中段收尾缓存任务，避免占用带宽和连接
             for (otherKey, other) in self.prewarms where otherKey != key {
                 other.cancel()
                 self.prewarms.removeValue(forKey: otherKey)
+            }
+            for (otherKey, otherFill) in self.backgroundFills where otherKey != key {
+                otherFill.cancel()
+                self.backgroundFills.removeValue(forKey: otherKey)
             }
             // 这个视频已经有活跃播放连接时不再发预热请求，避免和 115 并发数冲突
             let hasActive = self.connections.values.contains { $0.matchesStreamKey(key) && $0.isActiveMediaRequest }
@@ -310,6 +328,28 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     fileprivate func cancelPrewarm(forKey key: String) {
         guard let transfer = prewarms.removeValue(forKey: key) else { return }
         transfer.cancel()
+    }
+
+    fileprivate func cancelBackgroundFill(forKey key: String) {
+        guard let fill = backgroundFills.removeValue(forKey: key) else { return }
+        fill.cancel()
+    }
+
+    fileprivate func adoptBackgroundChunkFill(_ fill: BackgroundChunkFill, task: URLSessionDataTask) {
+        backgroundFills[fill.key]?.cancel()
+        backgroundFills[fill.key] = fill
+        reassignTask(task, to: fill)
+        fill.beginTimeout()
+    }
+
+    fileprivate func backgroundFillDidFinish(_ fill: BackgroundChunkFill) {
+        if backgroundFills[fill.key] === fill {
+            backgroundFills.removeValue(forKey: fill.key)
+        }
+    }
+
+    fileprivate func hasOtherConnections(forKey key: String, excluding handler: ProxyConnection) -> Bool {
+        connections.values.contains { $0 !== handler && $0.streamKey == key && $0.isClientAlive && ($0.holdsUpstream || $0.isYielding) }
     }
 
     fileprivate func reassignTask(_ task: URLSessionDataTask, to handler: UpstreamTaskHandler) {
@@ -554,7 +594,28 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     func setChunkSizeForTesting(_ bytes: Int64, initial: Int64? = nil) {
         queue.sync {
             chunkSize = bytes
+            usesCustomChunkSize = true
             if let initial { initialChunkSize = initial }
+        }
+    }
+
+    func setAdaptiveChunkSizesForTesting(initial: Int64, base: Int64, max maxBytes: Int64) {
+        queue.sync {
+            initialChunkSize = initial
+            chunkSize = base
+            maxChunkSize = max(base, maxBytes)
+            usesCustomChunkSize = false
+        }
+    }
+
+    func setCacheHitRelaunchDelayForTesting(_ seconds: TimeInterval) {
+        queue.sync { cacheHitRelaunchDelay = max(0, seconds) }
+    }
+
+    func setContinuationHeaderTimeoutsForTesting(_ timeouts: [TimeInterval]) {
+        queue.sync {
+            continuationHeaderTimeouts = timeouts
+            usesCustomResponseHeaderTimeouts = false
         }
     }
 
@@ -768,6 +829,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         guard let key = handler.streamKey else { return }
         pendingYieldResumes.removeValue(forKey: key)?.cancel()
         cancelPrewarm(forKey: key)
+        cancelBackgroundFill(forKey: key)
         var yieldedOthers: [ProxyConnection] = []
         for other in Array(connections.values) where other !== handler && other.streamKey == key {
             if handler.hasExplicitStreamID && other.profileGeneration < handler.profileGeneration {
@@ -813,6 +875,7 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     }
 
     private func preemptOlderConnections(forKey key: String, activeGeneration: Int) {
+        cancelBackgroundFill(forKey: key)
         for other in Array(connections.values) where other.matchesStreamKey(key) && other.profileGeneration < activeGeneration {
             other.forceClosePreempted()
         }
@@ -1332,11 +1395,22 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
         scheduleHLSMediaPrefetches(from: 0, in: state)
     }
 
+    fileprivate func effectiveHLSPrefetchConcurrency(for state: HLSPrefetchState) -> Int {
+        if let sk = state.streamKey, sk.hasPrefix("p115:") {
+            return min(hlsPrefetchConcurrency, 1)
+        }
+        if let firstHost = state.media.first?.url.host, Direct115Client.is115CookieHost(firstHost) {
+            return min(hlsPrefetchConcurrency, 1)
+        }
+        return hlsPrefetchConcurrency
+    }
+
     fileprivate func noteHLSSegmentRequested(profile: String, key: HLSPrefetchKey) {
         guard hlsPrefetchEnabled, let state = hlsPrefetchState, state.profile == profile else { return }
         guard let index = state.mediaIndexByKey[key] else { return }
+        let concurrency = effectiveHLSPrefetchConcurrency(for: state)
         let keepLo = max(0, index - 1)
-        let keepHi = min(state.media.count - 1, index + hlsPrefetchConcurrency)
+        let keepHi = min(state.media.count - 1, index + concurrency)
 
         state.attemptedIndices = state.attemptedIndices.filter { $0 >= index && $0 <= keepHi }
         // 淘汰已经播放过去的旧分片（保留加密密钥与前 1 个分片以应对回读）
@@ -1396,11 +1470,12 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
 
     private func scheduleHLSMediaPrefetches(from startIndex: Int, in state: HLSPrefetchState) {
         guard hlsPrefetchEnabled, !state.media.isEmpty else { return }
-        let limit = min(state.media.count, startIndex + hlsPrefetchConcurrency)
+        let concurrency = effectiveHLSPrefetchConcurrency(for: state)
+        let limit = min(state.media.count, startIndex + concurrency)
         guard startIndex < limit else { return }
         for idx in startIndex..<limit {
             let activeMediaInFlight = state.inFlight.values.reduce(0) { $0 + ($1.isKey ? 0 : 1) }
-            if activeMediaInFlight >= hlsPrefetchConcurrency { break }
+            if activeMediaInFlight >= concurrency { break }
             if state.cachedBytes >= hlsMaxTotalCacheBytes { break }
             // 4K 大分片可能超过单片限制，或因总量限制被淘汰。窗口不动时禁止循环重下。
             guard state.attemptedIndices.insert(idx).inserted else { continue }
@@ -1472,6 +1547,10 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
     private func purgeHLSCachesOnMemoryWarning() {
         cachedPlaylists.removeAll()
         cachedPlaylistOrder.removeAll()
+        for fill in backgroundFills.values {
+            fill.cancel()
+        }
+        backgroundFills.removeAll()
         if let state = hlsPrefetchState {
             for key in state.completedOrder {
                 if let removed = state.completed.removeValue(forKey: key) {
@@ -1486,8 +1565,9 @@ final class LocalStreamProxy: NSObject, @unchecked Sendable {
 
     fileprivate func startTask(_ request: URLRequest, for handler: UpstreamTaskHandler) -> URLSessionDataTask {
         var normalized = request
-        // 国内 CDN 边缘节点常丢弃 UDP/QUIC 443，显式关闭 HTTP/3 探测避免首包挂起
+        // 国内 CDN 边缘节点常丢弃 UDP/QUIC 443，显式关闭 HTTP/3 探测与系统自动 Cookie 存储避免首包挂起与串号
         normalized.assumesHTTP3Capable = false
+        normalized.httpShouldHandleCookies = false
         let task = session.dataTask(with: normalized)
         tasks[ObjectIdentifier(task)] = handler
         task.resume()
@@ -1830,14 +1910,49 @@ private final class StreamBlockCache {
             return
         }
 
-        // 丢弃完全被覆盖的旧块或与新块区间重叠的旧块（简单清晰，不留碎片）
-        var removedBytes = 0
-        entry.blocks.removeAll { block in
-            let overlaps = !(block.end < start || block.start > end)
-            if overlaps { removedBytes += block.data.count }
-            return overlaps
+        // 若现有块已完整覆盖 [start, end]，直接刷新 LRU 热度并保留原块，避免小片段写入抹掉整个 2 MiB 热块。
+        if let coveredIdx = entry.blocks.firstIndex(where: { $0.start <= start && $0.end >= end }) {
+            entry.blocks[coveredIdx].lastUsed = clock
+            entry.blocks[coveredIdx].pinned = entry.blocks[coveredIdx].pinned || pinned
+            entries[key] = entry
+            return
         }
-        totalBytes -= removedBytes
+
+        // 部分重叠时保留旧块未重叠的前后缀，避免覆盖边界抹掉已有热点字节。
+        var rebuilt: [Block] = []
+        rebuilt.reserveCapacity(entry.blocks.count + 2)
+        var removedBytes = 0
+        var addedPrefixSuffixBytes = 0
+        for block in entry.blocks {
+            if block.end < start || block.start > end {
+                rebuilt.append(block)
+                continue
+            }
+            removedBytes += block.data.count
+            if block.start < start {
+                let prefixLen = Int(start - block.start)
+                let prefixData = Data(block.data.prefix(prefixLen))
+                if !prefixData.isEmpty {
+                    let prefixEnd = block.start + Int64(prefixData.count) - 1
+                    let prefixPinned = block.start < Self.headPinBytes || prefixEnd >= tailFloor
+                    rebuilt.append(Block(start: block.start, data: prefixData, lastUsed: block.lastUsed, pinned: prefixPinned))
+                    addedPrefixSuffixBytes += prefixData.count
+                }
+            }
+            if block.end > end {
+                let suffixOffset = Int(end + 1 - block.start)
+                let suffixData = Data(block.data.dropFirst(suffixOffset))
+                if !suffixData.isEmpty {
+                    let suffixStart = end + 1
+                    let suffixEnd = suffixStart + Int64(suffixData.count) - 1
+                    let suffixPinned = suffixStart < Self.headPinBytes || suffixEnd >= tailFloor
+                    rebuilt.append(Block(start: suffixStart, data: suffixData, lastUsed: block.lastUsed, pinned: suffixPinned))
+                    addedPrefixSuffixBytes += suffixData.count
+                }
+            }
+        }
+        entry.blocks = rebuilt
+        totalBytes = totalBytes - removedBytes + addedPrefixSuffixBytes
 
         // 尽量与相邻且未超限的前一个块合并，减少数组碎片
         if let prevIdx = entry.blocks.lastIndex(where: { $0.end + 1 == start && $0.data.count + slice.count <= Self.maxSingleBlockBytes }) {
@@ -1927,6 +2042,8 @@ extension LocalStreamProxy: URLSessionDataDelegate {
             return
         }
         var next = request
+        next.assumesHTTP3Capable = false
+        next.httpShouldHandleCookies = false
         if !Direct115Client.is115CookieHost(host) {
             next.setValue(nil, forHTTPHeaderField: "Cookie")
         }
@@ -2610,6 +2727,88 @@ private final class HLSPrefetchTransfer: UpstreamTaskHandler {
     }
 }
 
+/// 中段连接关闭后接管已收到 206 响应且剩余 <= 2 MiB 的在途分段，将其平滑下完写入 `StreamBlockCache`：
+/// 绝不发起新连接，严格遵守 115 单连接约束（任何新上游请求调用 `claimUpstream` 或超时 2 秒立即取消），
+/// 让音视频交错不良的 MP4/MKV 在多轨偏移间回跳时直接命中内存缓存。
+private final class BackgroundChunkFill: UpstreamTaskHandler {
+    let key: String
+    private let meta: StreamBlockCache.Metadata
+    private var nextOffset: Int64
+    private let maxEnd: Int64
+    private var task: URLSessionDataTask?
+    private var timeoutWork: DispatchWorkItem?
+    private var finished = false
+    private weak var proxy: LocalStreamProxy?
+
+    init(
+        key: String,
+        meta: StreamBlockCache.Metadata,
+        nextOffset: Int64,
+        maxEnd: Int64,
+        task: URLSessionDataTask,
+        proxy: LocalStreamProxy
+    ) {
+        self.key = key
+        self.meta = meta
+        self.nextOffset = nextOffset
+        self.maxEnd = maxEnd
+        self.task = task
+        self.proxy = proxy
+    }
+
+    func beginTimeout() {
+        guard !finished, let proxy else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.cancel()
+        }
+        timeoutWork = work
+        proxy.queue.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    func cancel() {
+        finish()
+    }
+
+    func didRedirect(to url: URL) {}
+
+    func didReceive(_ response: URLResponse, from dataTask: URLSessionDataTask) -> Bool {
+        false
+    }
+
+    func didReceive(_ data: Data) {
+        guard !finished, let proxy, !data.isEmpty else { return }
+        let remaining = maxEnd - nextOffset + 1
+        guard remaining > 0 else {
+            finish()
+            return
+        }
+        let slice = Int64(data.count) > remaining ? Data(data.prefix(Int(remaining))) : data
+        proxy.blockCache.record(key: key, meta: meta, offset: nextOffset, data: slice, onlyPinRegion: false)
+        nextOffset += Int64(slice.count)
+        if nextOffset > maxEnd {
+            finish()
+        }
+    }
+
+    func didComplete(_ error: Error?) {
+        task = nil
+        finish()
+    }
+
+    private func finish() {
+        guard !finished else { return }
+        finished = true
+        timeoutWork?.cancel()
+        timeoutWork = nil
+        if let task {
+            proxy?.detach(task)
+            task.cancel()
+            self.task = nil
+        }
+        proxy?.backgroundFillDidFinish(self)
+    }
+}
+
 /// mpv 发来的一个请求：读请求头，转成 URLSession 请求，再把响应原样写回去。一个连接只服务一个请求。
 private final class ProxyConnection: UpstreamTaskHandler {
     /// 写给 mpv 的数据积压超过 4MB 就暂停下载，降到 1MB 再继续，减少快速 seek 取消时的下行队列积压
@@ -2683,8 +2882,11 @@ private final class ProxyConnection: UpstreamTaskHandler {
     private var clientRangeStart: Int64?
     private var clientRangeEnd: Int64?
     private var chunkingActive = false
+    private var completedChunks = 0
     private var currentChunkActualEnd: Int64?
     private var deferredChunkOffset: Int64?
+    private var deferredFromCacheHit = false
+    private var deferredRelaunchWork: DispatchWorkItem?
     private var fellBackFromBoundedRange = false
     private var awaitingResponseHeader = false
     /// 首包超时或 `-1005` 轮换连接池后，给下一次重试显式加 `Connection: close`，确保走全新底层 TCP+TLS。
@@ -2733,7 +2935,7 @@ private final class ProxyConnection: UpstreamTaskHandler {
 
     /// 这条连接的下载正在进行（或者马上要重发）
     fileprivate var holdsUpstream: Bool {
-        !closed && (task != nil || retryWork != nil || renewalID != nil || deferredChunkOffset != nil)
+        !closed && (task != nil || retryWork != nil || renewalID != nil || deferredChunkOffset != nil || deferredRelaunchWork != nil)
     }
 
     fileprivate var isYielding: Bool { !closed && yielded }
@@ -2821,7 +3023,10 @@ private final class ProxyConnection: UpstreamTaskHandler {
         let resumeAt: Int64? = headersSent ? (bodyStart + deliveredBody) : nil
         retryWork?.cancel()
         retryWork = nil
+        deferredRelaunchWork?.cancel()
+        deferredRelaunchWork = nil
         deferredChunkOffset = nil
+        deferredFromCacheHit = false
         awaitingResponseHeader = false
         stopStallTimer()
         if let task {
@@ -2866,8 +3071,11 @@ private final class ProxyConnection: UpstreamTaskHandler {
         guard !headersSent || bodyEnd != nil else { return }
         retryWork?.cancel()
         retryWork = nil
+        deferredRelaunchWork?.cancel()
+        deferredRelaunchWork = nil
         renewalID = nil
         deferredChunkOffset = nil
+        deferredFromCacheHit = false
         awaitingResponseHeader = false
         stopStallTimer()
         if let task {
@@ -3170,8 +3378,19 @@ private final class ProxyConnection: UpstreamTaskHandler {
                 finish()
                 return
             }
-            if !isHead { proxy.claimUpstream(for: self) }
-            relaunch(resumingAt: parsed.start + Int64(hit.data.count))
+            let nextOffset = parsed.start + Int64(hit.data.count)
+            if hit.data.count >= LocalStreamProxy.lazyCacheRelaunchMinBytes, proxy.cacheHitRelaunchDelay > 0 {
+                if pending >= Self.resumeBytes {
+                    deferredChunkOffset = nextOffset
+                    deferredFromCacheHit = true
+                    publishHealth()
+                } else {
+                    scheduleDeferredCacheRelaunch(at: nextOffset)
+                }
+            } else {
+                if !isHead { proxy.claimUpstream(for: self) }
+                relaunch(resumingAt: nextOffset)
+            }
             return
         }
 
@@ -3334,6 +3553,8 @@ private final class ProxyConnection: UpstreamTaskHandler {
             headerTimeouts = proxy.hlsSegmentHeaderTimeouts
         } else if originalURL.map(LocalStreamProxy.looksLikePlaylistURL) == true {
             headerTimeouts = proxy.hlsPlaylistHeaderTimeouts
+        } else if headersSent {
+            headerTimeouts = proxy.continuationHeaderTimeouts
         } else {
             headerTimeouts = proxy.responseHeaderTimeouts
         }
@@ -3634,6 +3855,7 @@ private final class ProxyConnection: UpstreamTaskHandler {
             let offset = bodyStart + deliveredBody
             if !isPlaylistChildStream, let key = renewalKey, let total = bodyTotal, total > 0 {
                 let isSmallRequest = bodyEnd.map { $0 - bodyStart + 1 <= 2 * 1_048_576 } ?? false
+                let withinHotPrefix = deliveredBody < proxy.midFileHotCacheBytes
                 let meta = StreamBlockCache.Metadata(
                     totalSize: total,
                     supportsRanges: cachedSupportsRanges,
@@ -3642,7 +3864,7 @@ private final class ProxyConnection: UpstreamTaskHandler {
                     lastModified: cachedLastModified,
                     acceptRanges: cachedAcceptRanges
                 )
-                proxy.blockCache.record(key: key, meta: meta, offset: offset, data: payload, onlyPinRegion: !isSmallRequest)
+                proxy.blockCache.record(key: key, meta: meta, offset: offset, data: payload, onlyPinRegion: !(isSmallRequest || withinHotPrefix))
             }
             deliveredBody += Int64(payload.count)
             // 换地址/重试后已经稳定收到至少 64 KiB 实质视频数据，清零本次故障计数以支持多小时长片续命
@@ -3706,14 +3928,16 @@ private final class ProxyConnection: UpstreamTaskHandler {
             finish()
         } else if chunkingActive, headersSent, let targetEnd = bodyEnd, let chunkEnd = currentChunkActualEnd,
                   bodyStart + deliveredBody == chunkEnd + 1, chunkEnd < targetEnd {
-            // 当前分段完整收完且未到文件请求终点：若本地缓冲区还有较多数据等待 mpv 消费，先暂缓下一段，
-            // 等 mpv 消费降到水位线后再平滑发起请求，避免暂停或缓存满时挂起多余 115 连接。
+            // 当前分段完整收完且未到文件请求终点：仅在本地写队列真正触发背压（>= pauseBytes 4 MiB）时才暂缓下一段，
+            // 避免高码率播放时 1~4 MiB 正常波动提前暂停造出空窗；随后平滑放大分段尺寸减少 115 Range 切换频次。
+            completedChunks += 1
             retryCount = 0
             refusalWaits = 0
             retryProgressMark = deliveredBody
             let nextOffset = chunkEnd + 1
-            if pending >= Self.resumeBytes {
+            if pending >= Self.pauseBytes {
                 deferredChunkOffset = nextOffset
+                deferredFromCacheHit = false
                 publishHealth()
             } else {
                 relaunch(resumingAt: nextOffset)
@@ -3759,6 +3983,7 @@ private final class ProxyConnection: UpstreamTaskHandler {
         }
         let delay = (immediateFirstRetry && retryCount == 0) ? min(0.05, delays[0]) : delays[retryCount]
         retryCount += 1
+        if completedChunks > 1 { completedChunks = 1 }
         beginRecovery()
         proxy.note("\(detail)；\(delay) 秒后第 \(retryCount) 次重试" + (resume.map { "，从 \($0) 字节接着下" } ?? ""))
         if let running { proxy.detach(running) }
@@ -3895,9 +4120,39 @@ private final class ProxyConnection: UpstreamTaskHandler {
         }
     }
 
+    private func scheduleDeferredCacheRelaunch(at nextOffset: Int64) {
+        deferredRelaunchWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.deferredRelaunchWork = nil
+            guard !self.closed, !self.yielded, self.task == nil, self.retryWork == nil else { return }
+            self.relaunch(resumingAt: nextOffset)
+        }
+        deferredRelaunchWork = work
+        publishHealth()
+        proxy.queue.asyncAfter(deadline: .now() + proxy.cacheHitRelaunchDelay, execute: work)
+    }
+
+    private func effectiveContinuationChunkSize() -> Int64 {
+        let base = proxy.chunkSize
+        guard base > 0 else { return 0 }
+        guard !proxy.usesCustomChunkSize else { return base }
+        let cap = max(base, proxy.maxChunkSize)
+        if completedChunks >= 3 {
+            return cap
+        }
+        if completedChunks >= 2 {
+            return min(cap, base * 2)
+        }
+        return base
+    }
+
     private func relaunch(resumingAt start: Int64?) {
         retryWork = nil
+        deferredRelaunchWork?.cancel()
+        deferredRelaunchWork = nil
         deferredChunkOffset = nil
+        deferredFromCacheHit = false
         guard !closed, !yielded, var request = baseRequest else { return }
         if forceFreshConnectionOnNextLaunch {
             forceFreshConnectionOnNextLaunch = false
@@ -3910,7 +4165,7 @@ private final class ProxyConnection: UpstreamTaskHandler {
         if let start {
             let endBound: Int64?
             if chunkingActive, proxy.chunkSize > 0 {
-                let chunkLimit = start + proxy.chunkSize - 1
+                let chunkLimit = start + effectiveContinuationChunkSize() - 1
                 endBound = bodyEnd.map { min($0, chunkLimit) } ?? chunkLimit
             } else {
                 endBound = bodyEnd
@@ -3968,7 +4223,7 @@ private final class ProxyConnection: UpstreamTaskHandler {
     }
 
     private static func isTransient(status: Int) -> Bool {
-        status == 500 || status == 502 || status == 503 || status == 504
+        status == 408 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504
     }
 
     /// 解析 `Content-Range: bytes 100-199/1000`
@@ -4036,8 +4291,14 @@ private final class ProxyConnection: UpstreamTaskHandler {
                     self.windowBytes = 0
                     self.task?.resume()
                 } else if let nextOffset = self.deferredChunkOffset, !self.closed, !self.yielded, self.task == nil, self.retryWork == nil {
+                    let fromCache = self.deferredFromCacheHit
                     self.deferredChunkOffset = nil
-                    self.relaunch(resumingAt: nextOffset)
+                    self.deferredFromCacheHit = false
+                    if fromCache, self.proxy.cacheHitRelaunchDelay > 0 {
+                        self.scheduleDeferredCacheRelaunch(at: nextOffset)
+                    } else {
+                        self.relaunch(resumingAt: nextOffset)
+                    }
                 }
             }
             let after = self.suspended || self.pending >= Self.resumeBytes
@@ -4064,13 +4325,46 @@ private final class ProxyConnection: UpstreamTaskHandler {
         connectionReady = false
         renewalID = nil
         deferredChunkOffset = nil
+        deferredFromCacheHit = false
+        deferredRelaunchWork?.cancel()
+        deferredRelaunchWork = nil
         awaitingResponseHeader = false
         stopStallTimer()
         retryWork?.cancel()
         retryWork = nil
         if let task {
-            proxy.detach(task)
-            task.cancel()
+            // 中段开放式 Range 连接在收尾前被关闭（如音视频交错不良的 MP4/MKV 切轨回读）时，
+            // 若当前小块剩余 <= 2 MiB 且没有其他连接竞争，将该条已建好连的任务移交给后台收尾写入热缓存。
+            let currentOffset = bodyStart + deliveredBody
+            if !isPlaylist, !isPlaylistChildStream, !isHead,
+               headersSent, chunkingActive, bodyStart > 0,
+               let key = streamKey,
+               let chunkEnd = currentChunkActualEnd,
+               let total = bodyTotal, total > 0,
+               chunkEnd >= currentOffset,
+               chunkEnd - currentOffset + 1 <= proxy.midFileHotCacheBytes,
+               !proxy.hasOtherConnections(forKey: key, excluding: self) {
+                let meta = StreamBlockCache.Metadata(
+                    totalSize: total,
+                    supportsRanges: cachedSupportsRanges,
+                    contentType: cachedContentType,
+                    etag: validator,
+                    lastModified: cachedLastModified,
+                    acceptRanges: cachedAcceptRanges
+                )
+                let fill = BackgroundChunkFill(
+                    key: key,
+                    meta: meta,
+                    nextOffset: currentOffset,
+                    maxEnd: chunkEnd,
+                    task: task,
+                    proxy: proxy
+                )
+                proxy.adoptBackgroundChunkFill(fill, task: task)
+            } else {
+                proxy.detach(task)
+                task.cancel()
+            }
         }
         task = nil
         publishHealth()
