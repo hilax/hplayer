@@ -495,6 +495,16 @@ final class JavBusSource: MagnetSearchSource, @unchecked Sendable {
     // MARK: - 获取影片详情（含参演女优与磁力列表）
 
     func fetchDetailInfo(for item: MagnetSearchItem) async throws -> (stars: [MagnetStarItem], magnets: [MagnetTorrentItem]) {
+        let info = try await fetchDetailInfoWithVRCheck(for: item, skipMagnetsIfVR: false)
+        return (info.stars, info.magnets)
+    }
+
+    /// 获取影片详情（含参演女优、磁力列表，以及详情页是否带有 VR 类别标签）。
+    /// `skipMagnetsIfVR` 为 true 时，详情页已被标记为 VR 则跳过磁力 AJAX 请求，节省网络往返。
+    func fetchDetailInfoWithVRCheck(
+        for item: MagnetSearchItem,
+        skipMagnetsIfVR: Bool = true
+    ) async throws -> (stars: [MagnetStarItem], magnets: [MagnetTorrentItem], isVR: Bool) {
         guard let detailURL = makeURL(path: item.detailPath) else {
             throw JavBusError.invalidURL
         }
@@ -502,11 +512,15 @@ final class JavBusSource: MagnetSearchSource, @unchecked Sendable {
         let host = currentHost
         let detailHTML = try await fetchData(from: detailURL)
         let stars = Self.parseStarsFromMovieDetail(detailHTML, baseURLString: host)
+        let isVR = Self.isVRDetailHTML(detailHTML)
+        if skipMagnetsIfVR && isVR {
+            return (stars, [], true)
+        }
 
         // 解析详情页里的 AJAX 参数：gid, uc, img
         guard let gid = Self.extractRegex(pattern: #"var\s+gid\s*=\s*(\d+);"#, text: detailHTML),
               let uc = Self.extractRegex(pattern: #"var\s+uc\s*=\s*(\d+);"#, text: detailHTML) else {
-            return (stars, Self.sortMagnets(Self.parseMagnetsFromHTML(detailHTML)))
+            return (stars, Self.sortMagnets(Self.parseMagnetsFromHTML(detailHTML)), isVR)
         }
 
         let img = Self.extractRegex(pattern: #"var\s+img\s*=\s*'([^']*)';"#, text: detailHTML) ?? ""
@@ -520,7 +534,7 @@ final class JavBusSource: MagnetSearchSource, @unchecked Sendable {
                 let ajaxHTML = try await fetchData(from: ajaxURL, referer: detailURL.absoluteString, isAJAX: true)
                 let parsed = Self.parseMagnetsFromHTML(ajaxHTML)
                 if !parsed.isEmpty {
-                    return (stars, Self.sortMagnets(parsed))
+                    return (stars, Self.sortMagnets(parsed), isVR)
                 }
             } catch JavBusError.notFound {
                 continue
@@ -528,7 +542,7 @@ final class JavBusSource: MagnetSearchSource, @unchecked Sendable {
         }
 
         // AJAX 都没有结果时，退回详情页里直接写着的磁力。
-        return (stars, Self.sortMagnets(Self.parseMagnetsFromHTML(detailHTML)))
+        return (stars, Self.sortMagnets(Self.parseMagnetsFromHTML(detailHTML)), isVR)
     }
 
     /// 只取影片详情页里的参演女优，不取磁力（少一次 AJAX 请求）。列表卡片显示女优名用。
@@ -781,6 +795,22 @@ final class JavBusSource: MagnetSearchSource, @unchecked Sendable {
             detailPath: detailPath,
             bio: bioLines.isEmpty ? nil : bioLines.joined(separator: " · ")
         )
+    }
+
+    /// 检查 JavBus 影片详情页的类别标签中是否包含 VR（例如「VR專用」「ハイクオリティVR」）。
+    static func isVRDetailHTML(_ html: String) -> Bool {
+        guard let regex = makeRegex(#"<a[^>]*href="[^"]*\/genre\/[^"]*"[^>]*>([\s\S]*?)<\/a>"#, caseInsensitive: true) else {
+            return false
+        }
+        let ns = html as NSString
+        for match in regex.matches(in: html, options: [], range: fullRange(ns)) {
+            guard let raw = capture(match, 1, in: ns) else { continue }
+            let label = plainText(raw)
+            if StarMagnetSelector.isVRText(label) {
+                return true
+            }
+        }
+        return false
     }
 
     static func parseStarsFromMovieDetail(_ html: String, baseURLString: String) -> [MagnetStarItem] {

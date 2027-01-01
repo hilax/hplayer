@@ -114,7 +114,12 @@ private struct StarModePicker: View {
 
 struct StarMoviesView: View {
     let star: MagnetStarItem
+    @EnvironmentObject private var appState: AppState
     @ObservedObject private var favorites = FavoriteStarStore.shared
+    @ObservedObject private var batchSaver = StarMagnetBatchSaver.shared
+
+    @AppStorage("hplayer.offline.saveFolderID") private var savedFolderID = ""
+    @AppStorage("hplayer.offline.saveFolderPath") private var savedFolderPath = ""
 
     @State private var mode: StarWorksMode = .lead
     @State private var movies: [MagnetSearchItem] = []
@@ -124,8 +129,14 @@ struct StarMoviesView: View {
     @State private var paging = PagingState()
     /// 抬头里的大名字滚出屏幕后，导航栏中间才显示名字
     @State private var showsBarTitle = false
+    @State private var showFolderPicker = false
+    @State private var showBatchDetails = false
 
     private var shownStar: MagnetStarItem { detailedStar ?? star }
+    private var batchJob: StarMagnetBatchSaver.JobState { batchSaver.state(for: star.id) }
+    private var resolvedFolderLabel: String {
+        savedFolderPath.isEmpty ? StarMagnetBatchSaver.defaultFolderLabel : savedFolderPath
+    }
 
     var body: some View {
         ScrollView {
@@ -140,6 +151,31 @@ struct StarMoviesView: View {
                 }
                 .padding(.horizontal, Theme.contentInset)
                 .padding(.top, 20)
+
+                if mode == .lead || batchJob.phase != .idle {
+                    StarBatchSave115Card(
+                        job: batchJob,
+                        isAuthenticated: appState.isAuthenticated,
+                        folderLabel: resolvedFolderLabel,
+                        hasCustomFolder: !savedFolderID.isEmpty,
+                        showDetails: $showBatchDetails,
+                        onStart: startBatchSave,
+                        onCancel: { batchSaver.cancel(for: star.id) },
+                        onRetry: retryBatchSave,
+                        onDismiss: {
+                            showBatchDetails = false
+                            batchSaver.dismissResult(for: star.id)
+                        },
+                        onPickFolder: { showFolderPicker = true },
+                        onResetFolder: {
+                            Haptics.select()
+                            savedFolderID = ""
+                            savedFolderPath = ""
+                        }
+                    )
+                    .padding(.horizontal, Theme.contentInset)
+                    .padding(.top, 14)
+                }
 
                 MagnetMovieGridFeed(
                     emptyText: mode == .lead ? "没有找到她主演的作品，可以切换到「全部参演」查看" : "暂无参演作品",
@@ -174,6 +210,14 @@ struct StarMoviesView: View {
         }
         .coordinateSpace(name: HeaderTitleSpace.name)
         .collapsingHeaderTitle(shownStar.name, visible: $showsBarTitle)
+        .navigationDestination(isPresented: $showFolderPicker) {
+            SaveFolderPickerSheet(client: appState.directClient()) { id, path in
+                savedFolderID = id
+                savedFolderPath = path
+            }
+        }
+        .onAppear { batchSaver.markVisible(star.id) }
+        .onDisappear { batchSaver.markHidden(star.id) }
         .onChange(of: mode) { _ in
             Task { await loadFirstPage() }
         }
@@ -308,6 +352,495 @@ struct StarMoviesView: View {
             let (info, list) = try await JavBusSource.shared.fetchStarDetail(starPath: star.detailPath, page: page)
             if detailedStar == nil, let info { detailedStar = info }
             return list
+        }
+    }
+
+    private func startBatchSave() {
+        guard appState.isAuthenticated, let client = appState.directClient() else {
+            Haptics.warning()
+            HUD.show("请先在「网盘」登录 115 账号", .warning)
+            return
+        }
+        Haptics.tap()
+        showBatchDetails = false
+        let reuseLoaded = mode == .lead && !isLoading && errorText == nil && !movies.isEmpty
+        batchSaver.start(
+            star: star,
+            initialMovies: reuseLoaded ? movies : [],
+            initialPage: reuseLoaded ? paging.page : 0,
+            hasMorePages: reuseLoaded ? paging.hasMore : true,
+            client: client,
+            folderID: savedFolderID.isEmpty ? nil : savedFolderID,
+            folderLabel: resolvedFolderLabel
+        )
+    }
+
+    private func retryBatchSave() {
+        guard appState.isAuthenticated, let client = appState.directClient() else {
+            Haptics.warning()
+            HUD.show("请先在「网盘」登录 115 账号", .warning)
+            return
+        }
+        Haptics.tap()
+        switch batchJob.phase {
+        case .failed(_, let partial) where partial == nil:
+            startBatchSave()
+        default:
+            batchSaver.retryFailed(
+                for: star,
+                client: client,
+                folderID: savedFolderID.isEmpty ? nil : savedFolderID,
+                folderLabel: resolvedFolderLabel
+            )
+        }
+    }
+}
+
+// MARK: - 女优主演一键转存 115 卡片
+
+private struct StarBatchSave115Card: View {
+    let job: StarMagnetBatchSaver.JobState
+    let isAuthenticated: Bool
+    let folderLabel: String
+    let hasCustomFolder: Bool
+    @Binding var showDetails: Bool
+    let onStart: () -> Void
+    let onCancel: () -> Void
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+    let onPickFolder: () -> Void
+    let onResetFolder: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            switch job.phase {
+            case .idle:
+                idleContent
+            case .collectingMovies(let loadedPages, let foundCount):
+                runningContent(
+                    title: "正在获取全部主演作品…",
+                    fraction: 0.08,
+                    primaryDetail: "已发现 \(foundCount) 部主演（第 \(max(loadedPages, 1)) 页）",
+                    secondaryDetail: nil
+                )
+            case .fetchingMagnets(let processed, let total, let selected, let skippedVR, let skippedOther, let failed, let currentCode):
+                let ratio = total > 0 ? 0.10 + 0.75 * Double(processed) / Double(total) : 0.15
+                let summaryParts = [
+                    "已选 \(selected) 条",
+                    skippedVR > 0 ? "排除 VR \(skippedVR)" : nil,
+                    skippedOther > 0 ? "跳过 \(skippedOther)" : nil,
+                    failed > 0 ? "失败 \(failed)" : nil,
+                ].compactMap { $0 }.joined(separator: " · ")
+                runningContent(
+                    title: "正在获取磁力 \(processed) / \(total)",
+                    fraction: ratio,
+                    primaryDetail: summaryParts,
+                    secondaryDetail: currentCode.isEmpty ? nil : "当前：\(currentCode)"
+                )
+            case .submitting115(let submittedBatches, let totalBatches, let submittedCount, let totalToSubmit):
+                let ratio = totalToSubmit > 0 ? 0.85 + 0.15 * Double(submittedCount) / Double(totalToSubmit) : 0.90
+                let batchIndex = min(submittedBatches + 1, max(totalBatches, 1))
+                runningContent(
+                    title: "正在提交到 115（\(batchIndex) / \(max(totalBatches, 1)) 批）",
+                    fraction: ratio,
+                    primaryDetail: "已提交 \(submittedCount) / \(totalToSubmit) 条",
+                    secondaryDetail: "保存到：\(job.folderLabel)"
+                )
+            case .finished(let summary):
+                resultContent(summary: summary, cancelled: false, topError: nil)
+            case .cancelled(let partial):
+                resultContent(summary: partial, cancelled: true, topError: nil)
+            case .failed(let message, let partial):
+                resultContent(summary: partial, cancelled: false, topError: message)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .surfaceCard()
+        .animation(Motion.smooth, value: job.phase)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("magnet.star.batchSaveCard")
+    }
+
+    // MARK: 待机态
+
+    private var idleContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                IconTile(icon: .cloudDownload, size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("批量保存主演到 115")
+                        .font(Theme.Typo.row.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text("优先 LTX › -C › ch › 完整番号 · ≥1GB · 排除 VR")
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if isAuthenticated {
+                folderRow
+            }
+
+            Button(action: onStart) {
+                HStack(spacing: 6) {
+                    Image(icon: .cloudDownload)
+                        .font(.scaled(14, weight: .semibold))
+                    Text("一键保存主演到 115")
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(MagnetActionStyle(prominent: true))
+            .accessibilityIdentifier("magnet.star.batchSave115")
+
+            if !isAuthenticated {
+                Text("需先在「网盘」登录 115 账号后才能保存到网盘")
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textTertiary)
+            }
+        }
+    }
+
+    private var folderRow: some View {
+        HStack(spacing: 8) {
+            Button(action: onPickFolder) {
+                HStack(spacing: 6) {
+                    Image(icon: .folder)
+                        .font(.scaled(13, weight: Theme.iconWeight))
+                        .foregroundStyle(Theme.accent)
+                    Text("保存到：\(folderLabel)")
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text("更改")
+                        .font(Theme.Typo.caption.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    Image(icon: .forward)
+                        .font(.scaled(10, weight: .semibold))
+                        .foregroundStyle(Theme.textTertiary)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 34)
+                .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("magnet.star.batchSave.folder")
+
+            if hasCustomFolder {
+                Button(action: onResetFolder) {
+                    Image(icon: .restore)
+                        .font(.scaled(13, weight: Theme.iconWeight))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("恢复默认保存位置")
+                .accessibilityIdentifier("magnet.star.batchSave.resetFolder")
+            }
+        }
+    }
+
+    // MARK: 进行中态
+
+    private func runningContent(
+        title: String,
+        fraction: Double,
+        primaryDetail: String,
+        secondaryDetail: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Theme.accent)
+                Text(title)
+                    .font(Theme.Typo.meta.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button(action: onCancel) {
+                    Text("取消")
+                        .font(Theme.Typo.meta)
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(minWidth: 44, minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, -4)
+                .accessibilityIdentifier("magnet.star.batchSave.cancel")
+            }
+
+            ThinProgressBar(fraction: min(max(fraction, 0.03), 1))
+
+            Text(primaryDetail)
+                .font(Theme.Typo.caption.monospacedDigit())
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let secondaryDetail, !secondaryDetail.isEmpty {
+                Text(secondaryDetail)
+                    .font(Theme.Typo.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
+            }
+
+            Text("离开本页也会在后台继续，完成后会提醒你。")
+                .font(Theme.Typo.caption)
+                .foregroundStyle(Theme.textTertiary)
+        }
+        .accessibilityIdentifier("magnet.star.batchSave.progress")
+    }
+
+    // MARK: 结果态
+
+    private func resultContent(
+        summary: StarBatchSaveSummary?,
+        cancelled: Bool,
+        topError: String?
+    ) -> some View {
+        let header = resultHeader(summary: summary, cancelled: cancelled, topError: topError)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(icon: header.icon)
+                    .font(.scaled(16, weight: .semibold))
+                    .foregroundStyle(header.color)
+                Text(header.title)
+                    .font(Theme.Typo.row.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Theme.textPrimary)
+                Spacer(minLength: 8)
+                Button(action: onDismiss) {
+                    Image(icon: .close)
+                        .font(.scaled(12, weight: .semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭结果")
+                .accessibilityIdentifier("magnet.star.batchSave.dismiss")
+            }
+
+            if let topError, !topError.isEmpty {
+                DesignNotice(symbol: AppIcon.alert.name, text: topError, warning: true)
+            }
+
+            if let summary {
+                if let tierLine = tierBreakdownText(summary), !tierLine.isEmpty {
+                    Text(tierLine)
+                        .font(Theme.Typo.caption.monospacedDigit())
+                        .foregroundStyle(Theme.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text(statsBreakdownText(summary))
+                    .font(Theme.Typo.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if summary.submittedCount > 0 {
+                    Text("保存位置：\(summary.folderLabel)")
+                        .font(Theme.Typo.caption)
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                if let warning = summary.warningMessage, !warning.isEmpty {
+                    DesignNotice(symbol: AppIcon.alert.name, text: warning, warning: true)
+                }
+            }
+
+            HStack(spacing: 8) {
+                if cancelled {
+                    Button("重新开始", action: onStart)
+                        .buttonStyle(MagnetActionStyle(prominent: true))
+                        .accessibilityIdentifier("magnet.star.batchSave.restart")
+                } else if let summary, summary.hasRetryableFailures {
+                    Button(action: onRetry) {
+                        HStack(spacing: 5) {
+                            Image(icon: .refresh)
+                                .font(.scaled(13, weight: .semibold))
+                            Text("重试失败（\(summary.failedCount)）")
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(MagnetActionStyle(prominent: true))
+                    .accessibilityIdentifier("magnet.star.batchSave.retry")
+                } else if topError != nil && summary == nil {
+                    Button("重新尝试", action: onRetry)
+                        .buttonStyle(MagnetActionStyle(prominent: true))
+                        .accessibilityIdentifier("magnet.star.batchSave.retry")
+                }
+
+                if let summary, !summary.items.isEmpty {
+                    Button {
+                        Haptics.select()
+                        withAnimation(Motion.snappy) { showDetails.toggle() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(showDetails ? "收起明细" : "查看明细（\(summary.items.count)）")
+                                .lineLimit(1)
+                            Image(icon: showDetails ? .collapse : .expand)
+                                .font(.scaled(11, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(MagnetActionStyle(prominent: false))
+                    .accessibilityIdentifier("magnet.star.batchSave.toggleDetails")
+                }
+            }
+
+            if showDetails, let summary, !summary.items.isEmpty {
+                detailList(summary.items)
+            }
+        }
+    }
+
+    private func detailList(_ items: [StarBatchMovieResult]) -> some View {
+        let rows = LazyVStack(alignment: .leading, spacing: 8) {
+            ForEach(items) { item in
+                detailRow(item)
+            }
+        }
+        return Group {
+            if items.count > 6 {
+                ScrollView {
+                    rows
+                }
+                .frame(maxHeight: 280)
+            } else {
+                rows
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    private func detailRow(_ item: StarBatchMovieResult) -> some View {
+        let code = item.movie.code.isEmpty ? item.movie.title : item.movie.code
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(code)
+                    .font(.scaled(12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+
+                if let tier = tierFor(item.status) {
+                    TagBadge(text: tier.badgeTitle, style: tier == .ltx ? .accent : .neutral)
+                }
+
+                Spacer(minLength: 6)
+
+                Text(statusLabel(item.status))
+                    .font(Theme.Typo.caption.monospacedDigit())
+                    .foregroundStyle(statusColor(item.status))
+                    .lineLimit(1)
+            }
+
+            if let subtitle = detailSubtitle(item.status) {
+                Text(subtitle)
+                    .font(Theme.Typo.caption)
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Theme.surfaceRaised, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+    }
+
+    private func resultHeader(
+        summary: StarBatchSaveSummary?,
+        cancelled: Bool,
+        topError: String?
+    ) -> (icon: AppIcon, color: Color, title: String) {
+        if cancelled {
+            let count = summary?.submittedCount ?? 0
+            return (.alert, Theme.textSecondary, count > 0 ? "已取消，此前已提交 \(count) 部" : "已取消批量保存")
+        }
+        if let summary {
+            if summary.submittedCount > 0 && summary.failedCount == 0 {
+                return (.success, Theme.success, "已提交 \(summary.submittedCount) 部到 115")
+            }
+            if summary.submittedCount > 0 && summary.failedCount > 0 {
+                return (.alert, Theme.warning, "已提交 \(summary.submittedCount) 部，\(summary.failedCount) 部失败")
+            }
+            if summary.failedCount > 0 {
+                return (.failure, Theme.danger, "批量保存失败（\(summary.failedCount) 部）")
+            }
+            if summary.submittedCount == 0 && summary.failedCount == 0 && summary.alreadyInCloudCount > 0 {
+                return (.success, Theme.success, "主演作品均已在 115 中")
+            }
+            return (.info, Theme.textSecondary, "没有符合条件的磁力可保存")
+        }
+        return (.failure, Theme.danger, topError == nil ? "批量保存未完成" : "批量保存失败")
+    }
+
+    private func tierBreakdownText(_ summary: StarBatchSaveSummary) -> String? {
+        guard summary.submittedCount > 0 else { return nil }
+        let parts = StarMagnetSelector.PriorityTier.allCases.compactMap { tier -> String? in
+            guard let count = summary.tierCounts[tier], count > 0 else { return nil }
+            return "\(tier.badgeTitle) \(count)"
+        }
+        return parts.isEmpty ? nil : "命中优先级：" + parts.joined(separator: " · ")
+    }
+
+    private func statsBreakdownText(_ summary: StarBatchSaveSummary) -> String {
+        var parts = ["共 \(summary.totalMovies) 部主演"]
+        if summary.alreadyInCloudCount > 0 { parts.append("115 已有 \(summary.alreadyInCloudCount)") }
+        if summary.skippedVRCount > 0 { parts.append("排除 VR \(summary.skippedVRCount)") }
+        if summary.skippedBelowMinSizeCount > 0 { parts.append("小于 1G \(summary.skippedBelowMinSizeCount)") }
+        if summary.noMagnetsCount > 0 { parts.append("无磁力 \(summary.noMagnetsCount)") }
+        if summary.duplicateHashSkippedCount > 0 { parts.append("重复 \(summary.duplicateHashSkippedCount)") }
+        if summary.failedCount > 0 { parts.append("失败 \(summary.failedCount)") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func tierFor(_ status: StarBatchMovieResult.Status) -> StarMagnetSelector.PriorityTier? {
+        switch status {
+        case .submitted(_, let tier), .duplicateHash(_, let tier), .submitFailed(_, let tier, _):
+            return tier
+        case .alreadyInCloud, .excludedVR, .belowMinSize, .noMagnets, .fetchFailed:
+            return nil
+        }
+    }
+
+    private func statusLabel(_ status: StarBatchMovieResult.Status) -> String {
+        switch status {
+        case .submitted(let torrent, _): return "已提交 · \(torrent.size)"
+        case .alreadyInCloud: return "115 已有"
+        case .excludedVR: return "排除 VR"
+        case .belowMinSize: return "小于 1G"
+        case .noMagnets: return "暂无磁力"
+        case .duplicateHash: return "磁力重复已跳过"
+        case .fetchFailed: return "获取失败"
+        case .submitFailed: return "提交失败"
+        }
+    }
+
+    private func statusColor(_ status: StarBatchMovieResult.Status) -> Color {
+        switch status {
+        case .submitted: return Theme.success
+        case .fetchFailed, .submitFailed: return Theme.danger
+        case .alreadyInCloud, .excludedVR, .belowMinSize, .noMagnets, .duplicateHash: return Theme.textTertiary
+        }
+    }
+
+    private func detailSubtitle(_ status: StarBatchMovieResult.Status) -> String? {
+        switch status {
+        case .submitted(let torrent, _), .duplicateHash(let torrent, _):
+            return torrent.name
+        case .fetchFailed(let reason):
+            return reason
+        case .submitFailed(let torrent, _, let reason):
+            return "\(reason) · \(torrent.name)"
+        case .alreadyInCloud, .excludedVR, .belowMinSize, .noMagnets:
+            return nil
         }
     }
 }

@@ -449,6 +449,76 @@ final class MagnetAggregator: @unchecked Sendable {
         try await loadDetailInfo(for: item) { _ in }
     }
 
+    /// 供批量转存使用：同时检查 JavBus 详情页是否带 VR 类别标签，非 VR 时按需合并 Sukebei 磁力。
+    func fetchDetailInfoWithVRCheck(
+        for item: MagnetSearchItem
+    ) async throws -> (stars: [MagnetStarItem], magnets: [MagnetTorrentItem], isVR: Bool) {
+        guard isSukebeiEnabled() else {
+            let jb = try await javbus.fetchDetailInfoWithVRCheck(for: item, skipMagnetsIfVR: true)
+            try Task.checkCancellation()
+            if jb.isVR {
+                return (stars: jb.stars, magnets: [], isVR: true)
+            }
+            let merged = Self.mergeMagnets(javbus: jb.magnets, sukebei: [], prefetched: [])
+            return (stars: jb.stars, magnets: merged, isVR: false)
+        }
+
+        let jbTask = Task<Result<(stars: [MagnetStarItem], magnets: [MagnetTorrentItem], isVR: Bool), Error>, Never> {
+            do { return .success(try await self.javbus.fetchDetailInfoWithVRCheck(for: item, skipMagnetsIfVR: true)) }
+            catch { return .failure(error) }
+        }
+        let sbTask = Task<Result<[MagnetTorrentItem], Error>, Never> {
+            guard !item.code.isEmpty else { return .success([]) }
+            do { return .success(try await self.sukebei.fetchMagnets(code: item.code)) }
+            catch { return .failure(error) }
+        }
+
+        return try await withTaskCancellationHandler {
+            let jb = await jbTask.value
+            try Task.checkCancellation()
+
+            switch jb {
+            case .success(let jbValue):
+                if jbValue.isVR {
+                    sbTask.cancel()
+                    return (stars: jbValue.stars, magnets: [], isVR: true)
+                }
+                var sbMagnets: [MagnetTorrentItem] = []
+                if !item.code.isEmpty,
+                   let sb = await awaitWithSoftTimeout(sbTask, timeout: sukebeiSoftTimeout),
+                   case .success(let found) = sb {
+                    sbMagnets = found
+                }
+                let merged = Self.mergeMagnets(
+                    javbus: jbValue.magnets,
+                    sukebei: sbMagnets,
+                    prefetched: item.prefetchedMagnets
+                )
+                return (stars: jbValue.stars, magnets: merged, isVR: false)
+
+            case .failure(let jbError):
+                if jbError is CancellationError {
+                    sbTask.cancel()
+                    throw jbError
+                }
+                let sb = await sbTask.value
+                try Task.checkCancellation()
+                let sbMagnets = (try? sb.get()) ?? []
+                let merged = Self.mergeMagnets(javbus: [], sukebei: sbMagnets, prefetched: item.prefetchedMagnets)
+                if !merged.isEmpty {
+                    return (stars: [], magnets: merged, isVR: false)
+                }
+                if case JavBusError.notFound = jbError, case .success = sb {
+                    return (stars: [], magnets: [], isVR: false)
+                }
+                throw jbError
+            }
+        } onCancel: {
+            jbTask.cancel()
+            sbTask.cancel()
+        }
+    }
+
     private func awaitWithSoftTimeout<T: Sendable>(
         _ task: Task<Result<T, Error>, Never>,
         timeout: TimeInterval
