@@ -390,13 +390,15 @@ struct Direct115Client: @unchecked Sendable {
     func send(
         _ url: URL,
         form: [String: String]? = nil,
+        formPairs: [(String, String)]? = nil,
         userAgent: String? = nil,
         timeout: TimeInterval = 20,
         retryOnConnectionError: Bool? = nil,
         maxConnectionRetries: Int? = nil,
         preferFreshConnection: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
-        let shouldRetry = retryOnConnectionError ?? (form == nil)
+        let hasPostBody = form != nil || formPairs != nil
+        let shouldRetry = retryOnConnectionError ?? !hasPostBody
         let configuredDelays = shouldRetry ? retryDelaysNanoseconds : []
         let retryCount: Int
         if let maxConnectionRetries {
@@ -407,7 +409,14 @@ struct Direct115Client: @unchecked Sendable {
 
         let cleanedCookie = Self.cleanedCookieHeader(cookie)
         let cookieHeader = cleanedCookie.isEmpty ? cookie : cleanedCookie
-        let encodedBody = form.map { Self.formBody($0).data(using: .utf8) }
+        let encodedBody: Data?
+        if let formPairs {
+            encodedBody = Self.formBody(formPairs).data(using: .utf8)
+        } else if let form {
+            encodedBody = Self.formBody(form).data(using: .utf8)
+        } else {
+            encodedBody = nil
+        }
 
         func makeRequest(closeConnection: Bool) -> URLRequest {
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
@@ -485,13 +494,16 @@ struct Direct115Client: @unchecked Sendable {
     private static let formAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
     private static func formBody(_ form: [String: String]) -> String {
-        form.sorted { $0.key < $1.key }
-            .map { key, value in
-                let name = key.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? key
-                let encoded = value.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? value
-                return "\(name)=\(encoded)"
-            }
-            .joined(separator: "&")
+        formBody(form.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
+    }
+
+    static func formBody(_ pairs: [(String, String)]) -> String {
+        pairs.map { key, value in
+            let name = key.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? key
+            let encoded = value.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? value
+            return "\(name)=\(encoded)"
+        }
+        .joined(separator: "&")
     }
 
     private static func file(_ raw: [String: Any], parent: String) -> P115File {
@@ -499,9 +511,11 @@ struct Direct115Client: @unchecked Sendable {
         let isDir = fid.isEmpty || fid == "0"
         let name = string(raw["n"])
         let ext = (name as NSString).pathExtension.lowercased()
-        let video = integer(raw["isv"]) == 1 || string(raw["ico"]) == "video" || ["mp4", "mkv", "mov", "m4v", "avi", "ts", "webm", "wmv", "flv", "m2ts", "mpg", "mpeg"].contains(ext)
-        let audio = !isDir && !video && (string(raw["ico"]).lowercased() == "audio" || P115File.audioExtensions.contains(ext))
-        let kind = isDir ? "folder" : (video ? "video" : (audio ? "audio" : string(raw["ico"])))
+        let ico = string(raw["ico"]).lowercased()
+        let video = integer(raw["isv"]) == 1 || ico == "video" || ["mp4", "mkv", "mov", "m4v", "avi", "ts", "webm", "wmv", "flv", "m2ts", "mpg", "mpeg"].contains(ext)
+        let audio = !isDir && !video && (ico == "audio" || P115File.audioExtensions.contains(ext))
+        let archive = !isDir && !video && !audio && (P115File.archiveExtensions.contains(ext) || P115File.archiveExtensions.contains(ico) || P115File.matchesSplitArchiveName(name))
+        let kind = isDir ? "folder" : (video ? "video" : (audio ? "audio" : (archive ? "archive" : string(raw["ico"]))))
         return P115File(id: isDir ? string(raw["cid"]) : fid, parentId: string(raw["pid"]).isEmpty ? parent : string(raw["pid"]), name: name, isDir: isDir, kind: kind, size: integer(raw["s"]), pickCode: string(raw["pc"]), sha1: string(raw["sha"]), updatedAt: string(raw["t"]), thumbUrl: string(raw["u"]))
     }
 

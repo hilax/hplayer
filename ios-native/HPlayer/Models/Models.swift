@@ -25,11 +25,75 @@ struct P115File: Identifiable, Codable, Hashable {
 
     static let audioExtensions: Set<String> = losslessAudioExtensions.union(lossyAudioExtensions)
 
+    /// 常见压缩包与归档扩展名（网盘默认显示，并支持 115 在线云解压）。
+    static let archiveExtensions: Set<String> = [
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "iso", "cab", "zst"
+    ]
+
     var isAudio: Bool {
         guard !isDir, !isVideo else { return false }
         let ext = (name as NSString).pathExtension.lowercased()
         if Self.audioExtensions.contains(ext) { return true }
         return kind.lowercased() == "audio"
+    }
+
+    /// 判断文件名是否符合常见分卷压缩命名（如 `.part1.rar`、`.7z.001`、`.zip.001`、`.z01`、`.r01`）。
+    static func matchesSplitArchiveName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if lower.range(of: #"\.part\d+\.rar$"#, options: .regularExpression) != nil { return true }
+        if lower.range(of: #"\.(z\d{2}|r\d{2}|7z\.\d{3}|zip\.\d{3}|rar\.\d{3})$"#, options: .regularExpression) != nil { return true }
+        return false
+    }
+
+    var isArchive: Bool {
+        guard !isDir, !isVideo, !isAudio else { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        if Self.archiveExtensions.contains(ext) { return true }
+        if Self.matchesSplitArchiveName(name) { return true }
+        let lowerKind = kind.lowercased()
+        return lowerKind == "archive" || Self.archiveExtensions.contains(lowerKind)
+    }
+
+    /// 是否疑似分卷压缩包（115 云解压不支持分卷，界面给出明确提示）。
+    var isLikelySplitArchive: Bool {
+        guard isArchive else { return false }
+        return Self.matchesSplitArchiveName(name)
+    }
+
+    /// 规范化压缩包格式徽标（如 ZIP、RAR、7Z、TAR.GZ、ISO）。
+    var archiveFormatBadge: String {
+        guard isArchive else { return "" }
+        let lower = name.lowercased()
+        for compound in [".tar.gz", ".tar.bz2", ".tar.xz"] where lower.hasSuffix(compound) {
+            return String(compound.dropFirst()).uppercased()
+        }
+        if lower.range(of: #"\.7z\.\d{3}$"#, options: .regularExpression) != nil { return "7Z" }
+        if lower.range(of: #"\.zip\.\d{3}$"#, options: .regularExpression) != nil || lower.range(of: #"\.z\d{2}$"#, options: .regularExpression) != nil { return "ZIP" }
+        if lower.range(of: #"\.rar\.\d{3}$"#, options: .regularExpression) != nil || lower.range(of: #"\.r\d{2}$"#, options: .regularExpression) != nil { return "RAR" }
+        let ext = (name as NSString).pathExtension.uppercased()
+        return ext.isEmpty ? "压缩包" : ext
+    }
+
+    /// 去掉压缩包扩展名后的安全文件夹名，用于「解压到同名文件夹」。
+    var archiveBaseName: String {
+        let lower = name.lowercased()
+        var stripped = name
+        for compound in [".tar.gz", ".tar.bz2", ".tar.xz"] where lower.hasSuffix(compound) {
+            stripped = String(name.dropLast(compound.count))
+            break
+        }
+        if stripped == name, let range = lower.range(of: #"\.part\d+\.rar$"#, options: .regularExpression) {
+            stripped = String(name[..<range.lowerBound])
+        } else if stripped == name, let range = lower.range(of: #"\.(7z|zip|rar)\.\d{3}$"#, options: .regularExpression) {
+            stripped = String(name[..<range.lowerBound])
+        } else if stripped == name {
+            stripped = (name as NSString).deletingPathExtension
+        }
+        let cleaned = stripped
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "解压文件" : cleaned
     }
 
     var isLosslessAudio: Bool {

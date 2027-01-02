@@ -249,7 +249,10 @@ struct DeleteConfirmSheet: View {
 
     private func symbol(for file: P115File) -> AppIcon {
         if file.isDir { return .folder }
-        return file.isVideo ? .video : .file
+        if file.isVideo { return .video }
+        if file.isAudio { return .audio }
+        if file.isArchive { return .archive }
+        return .file
     }
 
     private var fileList: some View {
@@ -767,6 +770,7 @@ struct FileInfoSheet: View {
     let client: Direct115Client?
     let inLibrary: Bool
     let onPlay: (() -> Void)?
+    let onExtract: (() -> Void)?
     let onRename: (String) -> Void
     let onDownload: (() -> Void)?
     var preloaded: Direct115FileInfo?
@@ -780,11 +784,13 @@ struct FileInfoSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     init(file: P115File, client: Direct115Client?, inLibrary: Bool, onPlay: (() -> Void)?,
-         onRename: @escaping (String) -> Void, onDownload: (() -> Void)?, preloaded: Direct115FileInfo? = nil) {
+         onExtract: (() -> Void)? = nil, onRename: @escaping (String) -> Void,
+         onDownload: (() -> Void)?, preloaded: Direct115FileInfo? = nil) {
         self.file = file
         self.client = client
         self.inLibrary = inLibrary
         self.onPlay = onPlay
+        self.onExtract = onExtract
         self.onRename = onRename
         self.onDownload = onDownload
         self.preloaded = preloaded
@@ -836,9 +842,21 @@ struct FileInfoSheet: View {
     // MARK: 版面
 
     private var placeholderIcon: some View {
-        Image(appIconNamed: file.isDir ? AppIcon.folder.name : (file.isVideo ? AppIcon.video.name : AppIcon.file.name))
+        let iconName: String
+        if file.isDir {
+            iconName = AppIcon.folder.name
+        } else if file.isVideo {
+            iconName = AppIcon.video.name
+        } else if file.isAudio {
+            iconName = AppIcon.audio.name
+        } else if file.isArchive {
+            iconName = AppIcon.archive.name
+        } else {
+            iconName = AppIcon.file.name
+        }
+        return Image(appIconNamed: iconName)
             .font(.scaled(34, weight: Theme.iconWeight))
-            .foregroundStyle(Theme.textSecondary)
+            .foregroundStyle(file.isArchive ? Theme.accent : Theme.textSecondary)
     }
 
     private var hero: some View {
@@ -1017,6 +1035,15 @@ struct FileInfoSheet: View {
                 }
                 .buttonStyle(PrimaryActionStyle())
                 .accessibilityIdentifier("library.info.play")
+            } else if let onExtract {
+                Button {
+                    dismiss()
+                    onExtract()
+                } label: {
+                    Label("在线解压", image: AppIcon.archive.name)
+                }
+                .buttonStyle(PrimaryActionStyle())
+                .accessibilityIdentifier("library.info.extract")
             }
             Button {
                 renamePrompt = NamePromptRequest(

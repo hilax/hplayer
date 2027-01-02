@@ -29,6 +29,7 @@ enum DirectorySheet: Identifiable {
     case delete([P115File])
     case destination([P115File], FileDestinationMode)
     case info(P115File)
+    case extract(P115File)
 
     var id: String {
         switch self {
@@ -42,11 +43,13 @@ enum DirectorySheet: Identifiable {
             return "destination|" + mode.rawValue + "|" + files.map { $0.id }.joined(separator: ",")
         case .info(let file):
             return "info|" + file.id
+        case .extract(let file):
+            return "extract|" + file.id
         }
     }
 }
 
-/// 压入公共导航栈的目录二级页面路由（移动/复制到、文件信息）。
+/// 压入公共导航栈的目录二级页面路由（移动/复制到、文件信息、在线解压）。
 struct DirectoryPushRoute: Identifiable, Hashable {
     enum Kind {
         case destination(
@@ -63,9 +66,18 @@ struct DirectoryPushRoute: Identifiable, Hashable {
             client: Direct115Client?,
             inLibrary: Bool,
             onPlay: (() -> Void)?,
+            onExtract: (() -> Void)?,
             onRename: (String) -> Void,
             onDownload: (() -> Void)?,
             preloaded: Direct115FileInfo?
+        )
+        case extract(
+            file: P115File,
+            client: Direct115Client?,
+            currentFolderID: String,
+            currentFolderName: String,
+            onDidExtract: () -> Void,
+            onOpenFolder: ((Crumb) -> Void)?
         )
     }
 
@@ -88,15 +100,25 @@ struct DirectoryPushRoute: Identifiable, Hashable {
                 preloadedFolders: preloadedFolders,
                 onConfirm: onConfirm
             )
-        case let .info(file, client, inLibrary, onPlay, onRename, onDownload, preloaded):
+        case let .info(file, client, inLibrary, onPlay, onExtract, onRename, onDownload, preloaded):
             FileInfoSheet(
                 file: file,
                 client: client,
                 inLibrary: inLibrary,
                 onPlay: onPlay,
+                onExtract: onExtract,
                 onRename: onRename,
                 onDownload: onDownload,
                 preloaded: preloaded
+            )
+        case let .extract(file, client, currentFolderID, currentFolderName, onDidExtract, onOpenFolder):
+            CloudArchiveExtractView(
+                file: file,
+                client: client,
+                currentFolderID: currentFolderID,
+                currentFolderName: currentFolderName,
+                onDidExtract: onDidExtract,
+                onOpenFolder: onOpenFolder
             )
         }
     }
@@ -243,7 +265,7 @@ struct DirectoryView: View {
     @AppStorage("hplayer.library.sortKey") private var sortKey: FileSortKey = .name
     @AppStorage("hplayer.library.sortAscending") private var ascending = true
     @AppStorage("hplayer.library.foldersFirst") private var foldersFirst = true
-    /// 管理模式下可以显示全部类型的文件，默认只显示文件夹和视频
+    /// 管理模式下可以显示全部类型的文件，默认显示文件夹、视频、音频和压缩包
     @AppStorage("hplayer.library.showAllFiles") private var showAllFiles = false
     /// 删除时是否同时清理资料库，记住用户上次的选择
     @AppStorage("hplayer.files.removeFromLibrary") private var removeFromLibrary = false
@@ -478,7 +500,7 @@ struct DirectoryView: View {
             EmptyStateView(
                 icon: AppIcon.folder.name,
                 title: "这个文件夹是空的",
-                message: showAllFiles ? "可以从右上角的菜单新建文件夹。" : "这里没有视频或子文件夹。可以从右上角的菜单新建文件夹，或显示全部类型的文件。",
+                message: showAllFiles ? "可以从右上角的菜单新建文件夹。" : "这里没有视频、音频、压缩包或子文件夹。可以从右上角的菜单新建文件夹，或显示全部类型的文件。",
                 actionTitle: "新建文件夹",
                 action: { sheet = .newFolder }
             )
@@ -570,6 +592,13 @@ struct DirectoryView: View {
     /// 单个文件或文件夹的操作，行右侧的菜单和长按菜单共用
     @ViewBuilder
     private func rowActions(_ file: P115File) -> some View {
+        if file.isArchive && !file.pickCode.isEmpty {
+            Button {
+                sheet = .extract(file)
+            } label: {
+                Label("在线解压", image: AppIcon.archive.name)
+            }
+        }
         Button {
             sheet = .rename(file)
         } label: {
@@ -691,9 +720,11 @@ struct DirectoryView: View {
         let folders = items.filter { $0.isDir }.count
         let videos = items.filter { $0.isVideo }.count
         let audios = items.filter { $0.isAudio }.count
-        let others = items.count - folders - videos - audios
+        let archives = items.filter { $0.isArchive }.count
+        let others = items.count - folders - videos - audios - archives
         var parts = ["\(folders) 个文件夹", "\(videos) 个视频"]
         if audios > 0 { parts.append("\(audios) 个音频") }
+        if archives > 0 { parts.append("\(archives) 个压缩包") }
         if others > 0 { parts.append("\(others) 个其他文件") }
         return "\(items.count) 项 · " + parts.joined(separator: "，")
     }
@@ -795,6 +826,8 @@ struct DirectoryView: View {
             onPlay(file, items.filter { !$0.isDir && $0.isVideo && !$0.pickCode.isEmpty })
         } else if file.isAudio && !file.pickCode.isEmpty {
             playAudio(file)
+        } else if management && file.isArchive && !file.pickCode.isEmpty {
+            sheet = .extract(file)
         } else {
             sheet = .info(file)
         }
@@ -1141,9 +1174,24 @@ struct DirectoryView: View {
                 client: appState.directClient(),
                 inLibrary: mediaLibrary.pickCodes(for: appState).contains(file.pickCode),
                 onPlay: infoPlayAction(for: file),
+                onExtract: infoExtractAction(for: file),
                 onRename: { newName in rename(file, to: newName) },
                 onDownload: infoDownloadAction(for: file),
                 preloaded: previewInfo
+            ))
+            pushDirectoryRoute(route)
+        case .extract(let file):
+            let route = DirectoryPushRoute(kind: .extract(
+                file: file,
+                client: appState.directClient(),
+                currentFolderID: cid,
+                currentFolderName: currentFolderTitle,
+                onDidExtract: {
+                    Task { await load(silent: true) }
+                },
+                onOpenFolder: { targetCrumb in
+                    onOpenDir(targetCrumb)
+                }
             ))
             pushDirectoryRoute(route)
         }
@@ -1161,6 +1209,15 @@ struct DirectoryView: View {
         guard file.isVideo, !file.pickCode.isEmpty else { return nil }
         return {
             onPlay(file, items.filter { !$0.isDir && $0.isVideo && !$0.pickCode.isEmpty })
+        }
+    }
+
+    private func infoExtractAction(for file: P115File) -> (() -> Void)? {
+        guard management, file.isArchive, !file.pickCode.isEmpty else { return nil }
+        return {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                sheet = .extract(file)
+            }
         }
     }
 
@@ -1285,13 +1342,13 @@ struct DirectoryView: View {
         items = sortedFiles(files)
     }
 
-    /// 管理模式默认显示文件夹、视频与音频；开启「显示全部文件类型」时显示所有文件；导入流程只留文件夹和视频
+    /// 管理模式默认显示文件夹、视频、音频与压缩包；开启「显示全部文件类型」时显示所有文件；导入流程只留文件夹和视频
     private func applyVisibility() {
         let showEverything = management && showAllFiles
         if showEverything {
             files = listed
         } else if management {
-            files = listed.filter { $0.isDir || $0.isVideo || $0.isAudio }
+            files = listed.filter { $0.isDir || $0.isVideo || $0.isAudio || $0.isArchive }
         } else {
             files = listed.filter { $0.isDir || $0.isVideo }
         }
@@ -1480,16 +1537,26 @@ struct FileRow: View {
     private var placeholder: some View {
         ZStack {
             Theme.surfaceRaised
-            Image(appIconNamed: file.isVideo ? AppIcon.video.name : (file.isAudio ? AppIcon.audio.name : AppIcon.file.name))
+            Image(appIconNamed: placeholderIconName)
                 .font(.scaled(18, weight: Theme.iconWeight))
-                .foregroundStyle(file.isLosslessAudio ? Theme.accent : Theme.textSecondary)
+                .foregroundStyle((file.isLosslessAudio || file.isArchive) ? Theme.accent : Theme.textSecondary)
         }
         .overlay(alignment: .bottomTrailing) {
             if file.isAudio && !file.audioFormatBadge.isEmpty {
                 TagBadge(text: file.audioFormatBadge, style: file.isLosslessAudio ? .accent : .onArtwork)
                     .padding(Theme.Space.xs)
+            } else if file.isArchive && !file.archiveFormatBadge.isEmpty {
+                TagBadge(text: file.archiveFormatBadge, style: .accent)
+                    .padding(Theme.Space.xs)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var placeholderIconName: String {
+        if file.isVideo { return AppIcon.video.name }
+        if file.isAudio { return AppIcon.audio.name }
+        if file.isArchive { return AppIcon.archive.name }
+        return AppIcon.file.name
     }
 }

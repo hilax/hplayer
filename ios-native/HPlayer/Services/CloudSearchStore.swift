@@ -53,7 +53,7 @@ class SearchQueryStore<Item>: ObservableObject {
 final class CloudSearchStore: SearchQueryStore<P115File> {
     func search(_ query: String, lookup: (String) async throws -> [P115File]) async {
         await runSearch(query) { text in
-            try await lookup(text).filter { !$0.isDir && $0.isVideo }
+            try await lookup(text).filter { !$0.isDir && ($0.isVideo || $0.isArchive) }
         }
     }
 }

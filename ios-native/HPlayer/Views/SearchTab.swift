@@ -70,6 +70,7 @@ struct SearchView: View {
         case anime(Int)
         case juzhi(JuzhiDetailRoute)
         case series(String)
+        case extract(P115File)
     }
 
     @State private var playing: PlaybackQueue?
@@ -260,6 +261,13 @@ struct SearchView: View {
                     .id(route.dramaId)
             case .series(let seriesID):
                 SeriesDetailView(seriesID: seriesID)
+            case .extract(let file):
+                CloudArchiveExtractView(
+                    file: file,
+                    client: appState.directClient(),
+                    currentFolderID: file.parentId.isEmpty ? "0" : file.parentId,
+                    currentFolderName: (file.parentId.isEmpty || file.parentId == "0") ? "115 网盘" : "所在文件夹"
+                )
             case nil:
                 EmptyView()
             }
@@ -534,9 +542,18 @@ struct SearchView: View {
 
     // MARK: 115 网盘
 
+    private var cloudSectionHeaderTitle: String {
+        guard cloudHasSearched, !results.isEmpty else { return "115 网盘" }
+        let hasArchive = results.contains { $0.isArchive }
+        let hasVideo = results.contains { $0.isVideo }
+        if hasArchive && !hasVideo { return "115 网盘 · \(results.count) 个压缩包" }
+        if hasArchive && hasVideo { return "115 网盘 · \(results.count) 个文件" }
+        return "115 网盘 · \(results.count) 个视频"
+    }
+
     @ViewBuilder
     private var cloudSection: some View {
-        sectionTitle(cloudHasSearched && !results.isEmpty ? "115 网盘 · \(results.count) 个视频" : "115 网盘")
+        sectionTitle(cloudSectionHeaderTitle)
 
         if !appState.isAuthenticated {
             hintRow(
@@ -555,14 +572,18 @@ struct SearchView: View {
                 keyboard.resignField()
             }
         } else if results.isEmpty {
-            hintRow(icon: AppIcon.search.name, text: "115 网盘里没有找到相关视频，换个关键词或者试试英文片名。")
+            hintRow(icon: AppIcon.search.name, text: "115 网盘里没有找到相关视频或压缩包，换个关键词或者试试英文片名。")
         } else {
             ForEach(Array(results.enumerated()), id: \.element.id) { index, file in
                 Button {
                     keyboard.resignField()
-                    let source = PlaybackSource.p115(title: file.name, pickCode: file.pickCode)
-                    let items = results.filter { !$0.isDir && !$0.pickCode.isEmpty }.map { PlaybackSource.p115(title: $0.name, pickCode: $0.pickCode) }
-                    playing = PlaybackQueue(source: source, items: items)
+                    if file.isArchive && !file.pickCode.isEmpty {
+                        detailRoute = .extract(file)
+                    } else {
+                        let source = PlaybackSource.p115(title: file.name, pickCode: file.pickCode)
+                        let items = results.filter { !$0.isDir && $0.isVideo && !$0.pickCode.isEmpty }.map { PlaybackSource.p115(title: $0.name, pickCode: $0.pickCode) }
+                        playing = PlaybackQueue(source: source, items: items)
+                    }
                 } label: {
                     FileRow(file: file)
                 }
