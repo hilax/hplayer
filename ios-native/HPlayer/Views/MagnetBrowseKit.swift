@@ -896,7 +896,7 @@ struct MagnetSearchField: View {
                 .font(.scaled(15, weight: Theme.iconWeight))
                 .foregroundStyle(Theme.textSecondary)
 
-            TextField("番号、女优，或粘贴磁力链接", text: $text)
+            TextField("番号、女优、全网磁力，或粘贴链接", text: $text)
                 .font(Theme.Typo.row)
                 .tint(Theme.accent)
                 .submitLabel(.search)

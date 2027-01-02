@@ -163,12 +163,33 @@ struct MagnetSearchView: View {
 
     // MARK: - 头部
 
-    /// 第一行：分类（最新 / 专题 / 女优，和首页频道条同一个样子），右边「播放记录」。
+    /// 第一行：分类（最新 / 专题 / 女优，和首页频道条同一个样子），右边「搜磁力」入口与「播放记录」。
     /// 粘贴链接不再单独占一个入口：搜索框认出磁力链接 / 哈希就直接给出解析面板（右边自带粘贴按钮）。
     private var topRow: some View {
         HStack(spacing: 4) {
             MagnetCategoryTabs(selection: categorySelection)
             Spacer(minLength: 8)
+            NavigationLink {
+                GeneralMagnetSearchView()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(appIconNamed: AppIcon.search.name)
+                        .font(.scaled(13, weight: .semibold))
+                    Text("搜磁力")
+                        .font(.scaled(13, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .heroForeground()
+                .padding(.horizontal, 11)
+                .frame(height: 32)
+                .heroFieldChrome()
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable(scale: 0.92))
+            .accessibilityLabel("全网磁力搜索")
+            .accessibilityHint("搜索歌曲、电影、剧集等全网磁力资源，并一键保存到 115 网盘")
+            .accessibilityIdentifier("magnet.resourceSearch")
             if isTabRoot {
                 NavigationLink {
                     MagnetHistoryView()
@@ -208,9 +229,12 @@ struct MagnetSearchView: View {
                         .padding(.horizontal, Theme.contentInset)
                         .padding(.top, 16)
                 } else if let error = searchError {
-                    MagnetErrorState(message: error, retry: retrySearch)
-                        .padding(.horizontal, Theme.contentInset)
-                        .padding(.top, 16)
+                    VStack(alignment: .leading, spacing: 14) {
+                        generalResourceSearchCard(query: activeQuery)
+                        MagnetErrorState(message: error, retry: retrySearch)
+                    }
+                    .padding(.horizontal, Theme.contentInset)
+                    .padding(.top, 16)
                 } else {
                     searchResultContent
                         .padding(.horizontal, Theme.contentInset)
@@ -288,6 +312,10 @@ struct MagnetSearchView: View {
 
     private var searchResultContent: some View {
         VStack(alignment: .leading, spacing: 24) {
+            if !activeQuery.isEmpty, AVCatalogCode.extract(activeQuery) == nil {
+                generalResourceSearchCard(query: activeQuery)
+            }
+
             if !matchedStars.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     MagnetSectionHeader(title: "匹配女优")
@@ -333,13 +361,58 @@ struct MagnetSearchView: View {
                     )
                 }
             } else if matchedStars.isEmpty {
-                MagnetEmptyState(
-                    icon: .search,
-                    title: "未找到相关资源",
-                    message: "建议尝试直接输入标准番号（如 SSIS-888）或女优全名。"
-                )
+                VStack(spacing: 14) {
+                    if AVCatalogCode.extract(activeQuery) != nil {
+                        generalResourceSearchCard(query: activeQuery)
+                    }
+                    MagnetEmptyState(
+                        icon: .search,
+                        title: "未找到相关影片或女优",
+                        message: "如果是歌曲、电影、剧集等通用资源，请点击上方「全网磁力搜索」一键检索并保存到 115 网盘。"
+                    )
+                }
             }
         }
+    }
+
+    private func generalResourceSearchCard(query: String) -> some View {
+        NavigationLink {
+            GeneralMagnetSearchView(initialQuery: query)
+        } label: {
+            HStack(spacing: 12) {
+                Image(appIconNamed: AppIcon.cloudDownload.name)
+                    .font(.scaled(18, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 40, height: 40)
+                    .background(Theme.accentWash, in: RoundedRectangle(cornerRadius: Theme.Radius.tile, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("在全网磁力中搜索「\(query)」")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text("搜歌曲、电影、无损合集，一键保存到 115 网盘")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                Image(appIconNamed: AppIcon.forward.name)
+                    .font(.scaled(12, weight: .semibold))
+                    .foregroundStyle(Theme.textTertiary)
+            }
+            .padding(12)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
+                    .strokeBorder(Theme.accent.opacity(0.35), lineWidth: 0.8)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable(scale: 0.985))
+        .accessibilityIdentifier("magnet.resourceSearch.bridge")
     }
 
     // MARK: - 三个分类
