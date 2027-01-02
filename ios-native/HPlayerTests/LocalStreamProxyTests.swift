@@ -1521,6 +1521,210 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(fullHit.body, fullSpan)
         XCTAssertEqual(ScriptedUpstream.receivedRanges().count, 2)
     }
+
+    /// 复现真实 115 非交错大文件（如 SSIS-181-LTX.mp4）双轨相距 140 MB 高频回跳：
+    /// FFmpeg 在关闭旧轨道连接前先打开另一轨道的开放式 Range，只读几十 KB 就切回。
+    /// 代理应自动识别双轨回跳、在严格保持单连接前提下为双轨各突发缓存一整块，
+    /// 让后续高频交替读直接命中内存缓存；用户大幅拖动则立即退出并零延迟跳转。
+    func testNonInterleavedDualTrackPingPongCachesBothTracksWithSingleUpstreamConnection() async throws {
+        let total: Int64 = 600_000_000
+        let streamID = "p115:ssis181"
+        StreamingRangeUpstream.install(totalSize: total, initialDelay: 0.025, chunkSize: 32_768, chunkDelay: 0.004)
+        let proxy = LocalStreamProxy(protocolClasses: [StreamingRangeUpstream.self])
+        proxy.setChunkSizeForTesting(16 * 1_048_576, initial: 256 * 1024)
+        proxy.setInterleavedBurstForTesting(bytes: 256 * 1024, timeout: 1.5, cacheRelaunchDelay: 0.04)
+        proxy.setStallTimeoutForTesting(0)
+
+        let upstream = try XCTUnwrap(URL(string: "https://cdnfhnfile.115cdn.net/test/SSIS-181-LTX.mp4"))
+        let relayed = await proxy.localURL(for: upstream, headers: [:], streamID: streamID, renew: { upstream })
+        let local = try XCTUnwrap(relayed)
+
+        var posB: Int64 = 520_187_087
+        var posA: Int64 = 379_546_980
+        var prevDescriptor: Int32?
+        defer {
+            if let fd = prevDescriptor { close(fd) }
+        }
+
+        // 模拟 FFmpeg http_seek_internal：每次先开新轨连接并读到响应头与 20 KB 数据，再关闭上一轨连接。
+        // 连续交替 26 轮（52 次请求，每轨推进 312 KB > 256 KiB），同时覆盖双轨缓存命中与跨突发块边界无缝续拉。
+        for _ in 0..<26 {
+            let fdB = try openStream(local, range: "bytes=\(posB)-")
+            let rawB = try readUntil(fdB, bodyBytes: 20_000)
+            if let old = prevDescriptor { close(old) }
+            prevDescriptor = fdB
+            let bodyStartB = try XCTUnwrap(rawB.range(of: Data("\r\n\r\n".utf8))).upperBound
+            let payloadB = Data(rawB[bodyStartB..<(bodyStartB + 20_000)])
+            XCTAssertEqual(payloadB, StreamingRangeUpstream.expectedBytes(offset: posB, count: 20_000), "Track B 数据字节必须完全一致")
+            posB += 12_000
+
+            let fdA = try openStream(local, range: "bytes=\(posA)-")
+            let rawA = try readUntil(fdA, bodyBytes: 20_000)
+            if let old = prevDescriptor { close(old) }
+            prevDescriptor = fdA
+            let bodyStartA = try XCTUnwrap(rawA.range(of: Data("\r\n\r\n".utf8))).upperBound
+            let payloadA = Data(rawA[bodyStartA..<(bodyStartA + 20_000)])
+            XCTAssertEqual(payloadA, StreamingRangeUpstream.expectedBytes(offset: posA, count: 20_000), "Track A 数据字节必须完全一致")
+            posA += 12_000
+        }
+        if let old = prevDescriptor {
+            close(old)
+            prevDescriptor = nil
+        }
+
+        let upstreamRanges = StreamingRangeUpstream.receivedRanges()
+        let history = proxy.problemHistoryLines.joined(separator: "\n")
+        let transfers = proxy.transferHistoryLines.joined(separator: "\n")
+        let detail = "upstreamRequests=\(upstreamRanges.count) peakTasks=\(proxy.peakActiveUpstreamTasksForTesting())\n\(history)\n\(transfers)"
+
+        XCTAssertTrue(proxy.isInterleavedStreamActiveForTesting(key: streamID), detail)
+        XCTAssertTrue(history.contains("非交错多轨回跳"), detail)
+        XCTAssertLessThanOrEqual(proxy.peakActiveUpstreamTasksForTesting(), 1, "115 单流全程绝不允许并发多条上游连接；\(detail)")
+        XCTAssertLessThanOrEqual(upstreamRanges.count, 12, "双轨突发缓存生效后，52 次交替读（含跨块边界）的绝大多数应直接命中内存缓存；\(detail)")
+        XCTAssertTrue(transfers.contains("cache=1"), detail)
+
+        // 用户大幅拖动进度条（远离两轨当前偏移 > 8 MiB）：立刻退出双轨突发模式并零延迟返回目标位置数据
+        let seekOffset: Int64 = 580_000_000
+        let seekFetched = try fetch(local, range: "bytes=\(seekOffset)-\(seekOffset + 32_767)")
+        XCTAssertEqual(seekFetched.status, 206)
+        XCTAssertEqual(seekFetched.body, StreamingRangeUpstream.expectedBytes(offset: seekOffset, count: 32_768))
+        XCTAssertFalse(proxy.isInterleavedStreamActiveForTesting(key: streamID), "用户大幅拖动后应重置双轨回跳模式")
+    }
+
+    /// 常规 115 视频的片头探测 → 尾部 moov → 顺序读取，不得误触发非交错双轨回跳模式。
+    func testNormalSequentialAndStartupMoovProbeDoNotTriggerInterleavedMode() async throws {
+        let total: Int64 = 600_000_000
+        let streamID = "p115:normal-seq"
+        StreamingRangeUpstream.install(totalSize: total, initialDelay: 0.005, chunkSize: 65_536, chunkDelay: 0)
+        let proxy = LocalStreamProxy(protocolClasses: [StreamingRangeUpstream.self])
+        proxy.setStallTimeoutForTesting(0)
+        let upstream = try XCTUnwrap(URL(string: "https://cdnfhnfile.115cdn.net/test/normal.mp4"))
+        let relayed = await proxy.localURL(for: upstream, headers: [:], streamID: streamID, renew: { upstream })
+        let local = try XCTUnwrap(relayed)
+
+        _ = try fetch(local, range: "bytes=0-65535")
+        _ = try fetch(local, range: "bytes=\(total - 65_536)-\(total - 1)")
+        _ = try fetch(local, range: "bytes=65536-131071")
+        _ = try fetch(local, range: "bytes=131072-196607")
+        _ = try fetch(local, range: "bytes=196608-262143")
+
+        XCTAssertFalse(proxy.isInterleavedStreamActiveForTesting(key: streamID))
+        XCTAssertFalse(proxy.problemHistoryLines.joined(separator: "\n").contains("非交错多轨回跳"))
+    }
+}
+
+/// 模拟支持任意字节 Range 分块流式下发的 115 虚拟大文件上游，用于复现真实非交错双轨回跳时序。
+private final class StreamingRangeUpstream: URLProtocol {
+    private static let lock = NSLock()
+    private static var totalSize: Int64 = 0
+    private static var initialDelay: TimeInterval = 0
+    private static var chunkSize: Int = 32_768
+    private static var chunkDelay: TimeInterval = 0
+    private static var ranges: [String?] = []
+    private static let deliveryQueue = DispatchQueue(label: "app.hplayer.test.streaming-range", attributes: .concurrent)
+
+    private let stateLock = NSLock()
+    private var cancelled = false
+
+    static func install(totalSize: Int64, initialDelay: TimeInterval, chunkSize: Int, chunkDelay: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.totalSize = totalSize
+        self.initialDelay = initialDelay
+        self.chunkSize = max(1, chunkSize)
+        self.chunkDelay = max(0, chunkDelay)
+        self.ranges = []
+    }
+
+    static func receivedRanges() -> [String?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return ranges
+    }
+
+    static func expectedBytes(offset: Int64, count: Int) -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        for i in 0..<count {
+            let pos = offset + Int64(i)
+            bytes[i] = UInt8(truncatingIfNeeded: (pos &* 131) ^ (pos >> 8))
+        }
+        return Data(bytes)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private var isCancelled: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return cancelled
+    }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let rangeHeader = request.value(forHTTPHeaderField: "Range")
+        Self.ranges.append(rangeHeader)
+        let total = Self.totalSize
+        let firstDelay = Self.initialDelay
+        let step = Self.chunkSize
+        let stepDelay = Self.chunkDelay
+        Self.lock.unlock()
+
+        let parsed = Self.parseRange(rangeHeader, total: total)
+        let start = parsed.start
+        let end = parsed.end
+        let length = end - start + 1
+
+        Self.deliveryQueue.asyncAfter(deadline: .now() + firstDelay) { [weak self] in
+            guard let self, !self.isCancelled, let client = self.client, let url = self.request.url else { return }
+            let headers = [
+                "Content-Type": "video/mp4",
+                "Content-Range": "bytes \(start)-\(end)/\(total)",
+                "Content-Length": "\(length)",
+                "Accept-Ranges": "bytes",
+                "ETag": "\"ssis-181-synthetic\"",
+            ]
+            let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers)!
+            client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+
+            var cursor = start
+            while cursor <= end {
+                if self.isCancelled { return }
+                let take = Int(min(Int64(step), end - cursor + 1))
+                let chunk = Self.expectedBytes(offset: cursor, count: take)
+                client.urlProtocol(self, didLoad: chunk)
+                cursor += Int64(take)
+                if cursor <= end && stepDelay > 0 {
+                    Thread.sleep(forTimeInterval: stepDelay)
+                }
+            }
+            if !self.isCancelled {
+                client.urlProtocolDidFinishLoading(self)
+            }
+        }
+    }
+
+    override func stopLoading() {
+        stateLock.lock()
+        cancelled = true
+        stateLock.unlock()
+    }
+
+    private static func parseRange(_ header: String?, total: Int64) -> (start: Int64, end: Int64) {
+        guard let header, header.lowercased().hasPrefix("bytes=") else {
+            return (0, max(0, total - 1))
+        }
+        let spec = String(header.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        let start = parts.first.flatMap { Int64($0) } ?? 0
+        let end: Int64
+        if parts.count >= 2, !parts[1].isEmpty, let parsedEnd = Int64(parts[1]) {
+            end = min(parsedEnd, total - 1)
+        } else {
+            end = total - 1
+        }
+        return (start, max(start, end))
+    }
 }
 
 private final class RenewCounter: @unchecked Sendable {
