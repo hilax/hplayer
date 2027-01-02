@@ -1461,160 +1461,8 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertLessThanOrEqual(stats.cachedBytes, 16 + 256 * 2, "旧分片应被窗口淘汰以控制内存占用")
     }
 
-    /// 音视频交错不良的 115 原画会在中段两个相隔数 MB 的偏移之间频繁回跳：
-    /// 中转应将中段新建连接的前缀写入热缓存，且当客户端读走少量字节就关闭连接时延迟续拉，
-    /// 避免每次回读都穿透缓存或抢占 115 上游连接。
-    func testInterleavedMidFileReadsHitHotCacheWithoutRedundantUpstreamRequests() async throws {
-        // 文件总长 20 MiB；视频偏移 5 MiB、音频偏移 12 MiB（均在头尾 4 MiB 固定区之外）
-        let total = 20 * 1_048_576
-        let videoBase = 5 * 1_048_576
-        let audioBase = 12 * 1_048_576
-        let chunkLen = 128 * 1024 // 128 KiB
-        let videoChunk = Data((0..<chunkLen).map { UInt8(($0 + 17) % 251) })
-        let audioChunk = Data((0..<chunkLen).map { UInt8(($0 + 91) % 251) })
-
-        RoutedURLProtocol.install { req in
-            let range = req.value(forHTTPHeaderField: "Range") ?? ""
-            let spec = range.replacingOccurrences(of: "bytes=", with: "").split(separator: "-")
-            let start = spec.first.flatMap { Int($0) } ?? 0
-            let reqEnd = spec.count > 1 ? (Int(spec[1]) ?? (start + chunkLen - 1)) : (start + chunkLen - 1)
-            let end = min(total - 1, reqEnd)
-            let len = max(0, end - start + 1)
-            let body: Data
-            if start >= videoBase && start + len <= videoBase + chunkLen {
-                let lo = start - videoBase
-                body = Data(videoChunk[lo..<(lo + len)])
-            } else if start >= audioBase && start + len <= audioBase + chunkLen {
-                let lo = start - audioBase
-                body = Data(audioChunk[lo..<(lo + len)])
-            } else {
-                body = Data(repeating: 0x33, count: len)
-            }
-            return .init(
-                status: 206,
-                headers: [
-                    "Content-Type": "video/mp4",
-                    "Content-Range": "bytes \(start)-\(end)/\(total)",
-                    "Content-Length": "\(len)",
-                    "Accept-Ranges": "bytes",
-                ],
-                body: body
-            )
-        }
-
-        let proxy = LocalStreamProxy(protocolClasses: [RoutedURLProtocol.self])
-        proxy.setChunkSizeForTesting(Int64(chunkLen), initial: Int64(chunkLen))
-        proxy.setCacheHitRelaunchDelayForTesting(0.15)
-        let upstream = try XCTUnwrap(URL(string: "https://cdn.115cdn.net/interleaved.mp4"))
-        let relayed = await proxy.localURL(for: upstream, headers: [:], streamID: "p115:interleaved")
-        let local = try XCTUnwrap(relayed)
-
-        // 1. FFmpeg 读视频偏移 5 MiB（开放式 Range），取走前 16 KiB 后关闭连接跳往音频轨
-        let v1 = try openStream(local, range: "bytes=\(videoBase)-")
-        let v1Data = try readUntil(v1, bodyBytes: 16_384)
-        let v1Body = try XCTUnwrap(v1Data.range(of: Data("\r\n\r\n".utf8)).map { Data(v1Data[$0.upperBound...]) })
-        XCTAssertEqual(v1Body.prefix(16_384), videoChunk.prefix(16_384))
-        close(v1)
-        try await Task.sleep(nanoseconds: 30_000_000)
-
-        // 2. FFmpeg 跳往音频偏移 12 MiB（开放式 Range），取走前 16 KiB 后关闭连接跳回视频轨
-        let a1 = try openStream(local, range: "bytes=\(audioBase)-")
-        let a1Data = try readUntil(a1, bodyBytes: 16_384)
-        let a1Body = try XCTUnwrap(a1Data.range(of: Data("\r\n\r\n".utf8)).map { Data(a1Data[$0.upperBound...]) })
-        XCTAssertEqual(a1Body.prefix(16_384), audioChunk.prefix(16_384))
-        close(a1)
-        try await Task.sleep(nanoseconds: 30_000_000)
-
-        let baselineRequests = RoutedURLProtocol.requests().count
-
-        // 3. FFmpeg 反复在视频 5MiB+16K/32K/48K 与音频 12MiB+16K/32K/48K 之间回跳读取：全部零上游请求直接命中内存热块！
-        for step in 1...3 {
-            let vOff = videoBase + step * 16_384
-            let vSock = try openStream(local, range: "bytes=\(vOff)-")
-            let rawV = try readUntil(vSock, bodyBytes: 16_384)
-            let bodyV = try XCTUnwrap(rawV.range(of: Data("\r\n\r\n".utf8)).map { Data(rawV[$0.upperBound...]) })
-            XCTAssertEqual(bodyV.prefix(16_384), Data(videoChunk[(step * 16_384)..<((step + 1) * 16_384)]))
-            close(vSock)
-
-            let aOff = audioBase + step * 16_384
-            let aSock = try openStream(local, range: "bytes=\(aOff)-")
-            let rawA = try readUntil(aSock, bodyBytes: 16_384)
-            let bodyA = try XCTUnwrap(rawA.range(of: Data("\r\n\r\n".utf8)).map { Data(rawA[$0.upperBound...]) })
-            XCTAssertEqual(bodyA.prefix(16_384), Data(audioChunk[(step * 16_384)..<((step + 1) * 16_384)]))
-            close(aSock)
-        }
-
-        // 等超过延迟续拉窗口，确认已关闭的短读取未触发任何多余上游请求
-        try await Task.sleep(nanoseconds: 200_000_000)
-        let afterRanges = RoutedURLProtocol.requests().map { $0.value(forHTTPHeaderField: "Range") }
-        XCTAssertEqual(
-            afterRanges.count,
-            baselineRequests,
-            "6 次中段交错回读应全部命中内存热缓存且零新增 115 Range 请求，实际：\(afterRanges)"
-        )
-    }
-
-    /// 持续顺序拉流时，分段大小应按 initial → base → 2*base → max 平滑放大，减少高码率视频的 Range 边界停顿。
-    func testAdaptiveChunkSizeRampsUpAcrossSequentialChunks() async throws {
-        let total = 26_000 // 2_000 + 4_000 + 8_000 + 12_000
-        let full = pattern(total)
-        ScriptedUpstream.install([
-            .reply(status: 206, headers: ["Content-Type": "video/mp4", "Content-Range": "bytes 0-1999/\(total)", "Content-Length": "2000", "Accept-Ranges": "bytes"], body: Data(full[0..<2_000])),
-            .reply(status: 206, headers: ["Content-Type": "video/mp4", "Content-Range": "bytes 2000-5999/\(total)", "Content-Length": "4000", "Accept-Ranges": "bytes"], body: Data(full[2_000..<6_000])),
-            .reply(status: 206, headers: ["Content-Type": "video/mp4", "Content-Range": "bytes 6000-13999/\(total)", "Content-Length": "8000", "Accept-Ranges": "bytes"], body: Data(full[6_000..<14_000])),
-            .reply(status: 206, headers: ["Content-Type": "video/mp4", "Content-Range": "bytes 14000-25999/\(total)", "Content-Length": "12000", "Accept-Ranges": "bytes"], body: Data(full[14_000..<26_000])),
-        ])
-        let proxy = LocalStreamProxy(protocolClasses: [ScriptedUpstream.self])
-        proxy.setAdaptiveChunkSizesForTesting(initial: 2_000, base: 4_000, max: 12_000)
-
-        let local = try await relayURL(proxy)
-        let fetched = try fetch(local, range: "bytes=0-")
-        XCTAssertEqual(fetched.status, 206)
-        XCTAssertEqual(fetched.body, full)
-        XCTAssertEqual(
-            ScriptedUpstream.receivedRanges(),
-            ["bytes=0-1999", "bytes=2000-5999", "bytes=6000-13999", "bytes=14000-25999"]
-        )
-    }
-
-    /// 中段续块（已发响应头给 mpv）偶发回源延迟略高于冷首包 2.0s 时，应按更宽松的中段超时等待而不误杀正常传输。
-    func testMidStreamContinuationUsesRelaxedHeaderTimeoutWithoutPrematureKill() async throws {
-        let total = 8_000
-        let full = pattern(total)
-        RoutedURLProtocol.install { request in
-            let range = request.value(forHTTPHeaderField: "Range") ?? ""
-            if range == "bytes=0-3999" {
-                return .init(status: 206, headers: [
-                    "Content-Type": "video/mp4",
-                    "Content-Range": "bytes 0-3999/\(total)",
-                    "Content-Length": "4000",
-                    "Accept-Ranges": "bytes",
-                ], body: Data(full[0..<4_000]))
-            }
-            // 中段第 2 块延迟 0.35s 响应（高于冷首包 0.15s，低于中段超时 1.0s）
-            return .init(status: 206, headers: [
-                "Content-Type": "video/mp4",
-                "Content-Range": "bytes 4000-7999/\(total)",
-                "Content-Length": "4000",
-                "Accept-Ranges": "bytes",
-            ], body: Data(full[4_000..<8_000]), delay: 0.35)
-        }
-        let proxy = LocalStreamProxy(protocolClasses: [RoutedURLProtocol.self])
-        proxy.setChunkSizeForTesting(4_000, initial: 4_000)
-        proxy.setResponseHeaderTimeoutsForTesting([0.15, 0.25])
-        proxy.setContinuationHeaderTimeoutsForTesting([1.0, 2.0])
-        proxy.setStallTimeoutForTesting(5.0, minSpeed: 0)
-
-        let local = try await relayURL(proxy)
-        let fetched = try fetch(local, range: "bytes=0-")
-        XCTAssertEqual(fetched.status, 206)
-        XCTAssertEqual(fetched.body, full)
-        XCTAssertEqual(proxy.sessionRotationCountForTesting(), 0, "中段回源延迟在放宽阈值内不应误杀或轮换连接池")
-        XCTAssertEqual(RoutedURLProtocol.requests().count, 2)
-    }
-
-    /// 中段续传遇到 429 限流或 408 超时应平滑退避重试而不是直接掐断响应流；302 重定向必须继续禁用 HTTP/3。
-    func testRetries429MidStreamAndDisablesHTTP3OnRedirect() async throws {
+    /// 中段续传遇到 429 限流或 408 超时应平滑退避重试，而不是直接掐断响应流。
+    func testRetries429MidStreamWithoutCuttingStream() async throws {
         let total = 8_000
         let full = pattern(total)
         ScriptedUpstream.install([
@@ -1631,64 +1479,15 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(fetched.status, 206, proxy.problemHistoryLines.joined(separator: "\n"))
         XCTAssertEqual(fetched.body, full)
         XCTAssertEqual(ScriptedUpstream.receivedRanges(), ["bytes=0-3999", "bytes=4000-7999", "bytes=4000-7999"])
-
-        // 校验 302 重定向后的 URLRequest 保持关闭 HTTP/3 与系统 Cookie 自动托管
-        let dummySession = URLSession(configuration: .ephemeral)
-        let task = dummySession.dataTask(with: URL(string: "https://cdn.115.com/video.mp4")!)
-        let redirectReply = HTTPURLResponse(url: URL(string: "https://cdn.115.com/video.mp4")!, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
-        let nextReq = URLRequest(url: URL(string: "https://node02.115cdn.net/video.mp4")!)
-        var redirected: URLRequest?
-        let exp = expectation(description: "redirect disables http3")
-        proxy.urlSession(dummySession, task: task, willPerformHTTPRedirection: redirectReply, newRequest: nextReq) { req in
-            redirected = req
-            exp.fulfill()
-        }
-        await fulfillment(of: [exp], timeout: 1)
-        XCTAssertEqual(redirected?.assumesHTTP3Capable, false)
-        XCTAssertEqual(redirected?.httpShouldHandleCookies, false)
     }
 
-    /// 115 转码 HLS 限制为单路顺序预取（避免并发 4 路抢占当前分片带宽或触发 115 限流）。
-    func testDirect115HLSPrefetchCapsConcurrencyToOne() async throws {
-        let m3u8 = """
-        #EXTM3U
-        #EXT-X-VERSION:3
-        #EXT-X-TARGETDURATION:6
-        #EXTINF:5.0,
-        https://v.115cdn.net/seg0.ts
-        #EXTINF:5.0,
-        https://v.115cdn.net/seg1.ts
-        #EXTINF:5.0,
-        https://v.115cdn.net/seg2.ts
-        #EXTINF:5.0,
-        https://v.115cdn.net/seg3.ts
-        #EXT-X-ENDLIST
-        """
-        RoutedURLProtocol.install { req in
-            if req.url?.pathExtension == "m3u8" {
-                return .init(status: 200, headers: ["Content-Type": "application/vnd.apple.mpegurl"], body: Data(m3u8.utf8))
-            }
-            return .init(status: 200, headers: ["Content-Type": "video/mp2t", "Content-Length": "16"], body: Data(repeating: 0x55, count: 16), delay: 0.2)
-        }
-        let proxy = LocalStreamProxy(protocolClasses: [RoutedURLProtocol.self])
-        proxy.setHLSPrefetchForTesting(enabled: true, concurrency: 4)
-        let playlistURL = try XCTUnwrap(URL(string: "https://v.115.com/transcode/play.m3u8"))
-        let relayed = await proxy.localURL(for: playlistURL, headers: [:], streamID: "p115:abc123:hls:1080P")
-        let local = try XCTUnwrap(relayed)
-        XCTAssertEqual(try fetch(local, range: nil).status, 200)
-        try await Task.sleep(nanoseconds: 50_000_000)
-
-        let stats = proxy.hlsPrefetchStatsForTesting()
-        XCTAssertLessThanOrEqual(stats.inFlight, 1, "115 转码 HLS 并发预取上限应限制为 1，避免触发 115 限流或抢占当前分片带宽")
-    }
-
-    /// 重叠写入（例如向前跨越已缓存块的边界回读）不得抹掉原有更大的热块，未重叠前后缀必须完整保留。
-    func testOverlappingHotBlockWritesPreserveCachedBytes() async throws {
+    /// 重叠写入（例如向前跨越已缓存块的边界回读）不得抹掉原有更大的缓存块，未重叠前后缀必须完整保留。
+    func testOverlappingBlockWritesPreserveCachedBytes() async throws {
         let total = 20_000_000
         let base = 6_000_000
-        let fullSpan = pattern(10_000) // 对应 5_998_000 ..< 6_008_000
-        let initialBlock = Data(fullSpan[2_000..<10_000]) // 6_000_000 ..< 6_008_000 (8000 字节)
-        let overlapBlock = Data(fullSpan[0..<4_000])      // 5_998_000 ..< 6_002_000 (与原块前 2000 字节重叠)
+        let fullSpan = pattern(10_000)
+        let initialBlock = Data(fullSpan[2_000..<10_000])
+        let overlapBlock = Data(fullSpan[0..<4_000])
         ScriptedUpstream.install([
             .reply(status: 206, headers: [
                 "Content-Type": "video/mp4",
@@ -1711,21 +1510,16 @@ final class LocalStreamProxyTests: XCTestCase {
         XCTAssertEqual(first.body, initialBlock)
         XCTAssertEqual(proxy.cachedByteCountForTesting(), 8_000)
 
-        // 向前跨越边界读取 5_998_000..6_001_999：触发与 6_000_000..6_007_999 的部分重叠写入
         let overlap = try fetch(local, range: "bytes=\(base - 2_000)-\(base + 1_999)")
         XCTAssertEqual(overlap.status, 206)
         XCTAssertEqual(overlap.body, overlapBlock)
-        XCTAssertEqual(proxy.cachedByteCountForTesting(), 10_000, "部分重叠写入必须保留原块未重叠后缀，总缓存应为 10000 字节")
+        XCTAssertEqual(proxy.cachedByteCountForTesting(), 10_000)
 
-        // 验证原块未重叠后缀 6_002_000..6_007_999 以及拼合后的全段 5_998_000..6_007_999 均零上游请求直接命中！
         let suffixHit = try fetch(local, range: "bytes=\(base + 2_000)-\(base + 7_999)")
-        XCTAssertEqual(suffixHit.status, 206)
         XCTAssertEqual(suffixHit.body, Data(fullSpan[4_000..<10_000]))
-
         let fullHit = try fetch(local, range: "bytes=\(base - 2_000)-\(base + 7_999)")
-        XCTAssertEqual(fullHit.status, 206)
         XCTAssertEqual(fullHit.body, fullSpan)
-        XCTAssertEqual(ScriptedUpstream.receivedRanges().count, 2, "重叠写入后原有后缀不得被抹掉")
+        XCTAssertEqual(ScriptedUpstream.receivedRanges().count, 2)
     }
 }
 

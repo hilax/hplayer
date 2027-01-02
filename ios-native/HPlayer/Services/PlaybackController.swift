@@ -283,7 +283,6 @@ final class PlaybackController: ObservableObject {
     private var currentStreamID: String?
     private var currentPlaylistRenew: (() async throws -> URL)?
     private var currentEngineURL: URL?
-    private var streamProxy: LocalStreamProxy = .shared
     private var currentTitle = ""
     private var currentSubtitleIdentifier: String?
     private var currentIMDBID: String?
@@ -307,17 +306,7 @@ final class PlaybackController: ObservableObject {
     private var torrentRecoveryCount = 0
     private var pausedAtUptime: TimeInterval?
     private var preferLargerPauseWait = false
-    /// 近期播放中（非跳转）触发缓存欠载的时间戳（90 秒滑窗）：用于动态抬高 `cache-pause-wait` 并识别 115 限速慢节点。
-    private var recentBufferUnderruns: [TimeInterval] = []
-    /// 自适应缓冲恢复水位（默认 0.5s；播放中出现欠载自动升至 2.5s，反复欠载升至 5.0s）。
-    private var adaptivePauseWaitSeconds: Double = 0.5
-    /// 当前非跳转缓冲欠载持续秒数（即使存在低速流量也持续累计，防止 115 限速慢节点被 32 KB/s 门槛掩盖）。
-    private var stallUnderrunSeconds: Int = 0
-    /// 本次会话触发静默 Tier-1 换线路的次数（供诊断与单元测试核验）。
-    private var tier1RefreshCount: Int = 0
     private static let minHealthyCacheSpeedBytes = 32 * 1024
-    private static let bufferUnderrunWindowSeconds: TimeInterval = 90
-    private static let direct115Tier1CooldownSeconds: TimeInterval = 45
     private var urlRefresher: (() async throws -> URL)?
     private var streamRefresher: (() async throws -> LocalStreamProxy.RenewedUpstream)?
     private var watchdogEnabled = true
@@ -562,7 +551,7 @@ final class PlaybackController: ObservableObject {
             ("demuxer-seekable-cache", "yes"),
             ("cache-pause", "yes"),
             ("cache-pause-initial", "no"),
-            ("cache-pause-wait", Self.formatPauseWait(effectivePauseWaitSeconds)),
+            ("cache-pause-wait", preferLargerPauseWait ? "2.5" : "0.5"),
             // 打开时少探测一点格式信息，网络视频更快出画面
             ("demuxer-lavf-analyzeduration", "0.5"),
             ("demuxer-lavf-probesize", "1572864"),
@@ -634,10 +623,6 @@ final class PlaybackController: ObservableObject {
             softwareFallbackNoticed = false
             pictureInPictureStillReady = false
             preferLargerPauseWait = false
-            recentBufferUnderruns = []
-            adaptivePauseWaitSeconds = 0.5
-            stallUnderrunSeconds = 0
-            tier1RefreshCount = 0
             lastTier1RefreshUptime = -Double.infinity
             torrentRecoveryCount = 0
             currentTitle = title
@@ -737,7 +722,7 @@ final class PlaybackController: ObservableObject {
             engine.set("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=4")
             engine.set("demuxer-lavf-analyzeduration", "0.5")
             engine.set("demuxer-lavf-probesize", direct115 ? "1572864" : "2097152")
-            engine.set("cache-pause-wait", Self.formatPauseWait(effectivePauseWaitSeconds))
+            engine.set("cache-pause-wait", preferLargerPauseWait ? "2.5" : "0.5")
         }
         applyCacheOptions(engine)
         engine.set("hls-bitrate", "max")
@@ -851,7 +836,6 @@ final class PlaybackController: ObservableObject {
         rawCacheSpeed = 0
         healthyPlaybackSeconds = 0
         openingSeconds = 0
-        stallUnderrunSeconds = 0
         tier1RefreshAttemptedInStall = false
         lastPublishedTime = -1
         notifiedEngineTime = -1
@@ -1086,8 +1070,8 @@ final class PlaybackController: ObservableObject {
             } else {
                 engine?.set("pause", false)
                 if pauseElapsed >= 1200, cachedSeconds < 5, urlRefresher != nil, let engineURL = currentEngineURL,
-                   !streamProxy.isRecovering(for: engineURL) {
-                    streamProxy.refreshActiveUpstream(for: engineURL)
+                   !LocalStreamProxy.shared.isRecovering(for: engineURL) {
+                    LocalStreamProxy.shared.refreshActiveUpstream(for: engineURL)
                 }
             }
         }
@@ -1230,15 +1214,9 @@ final class PlaybackController: ObservableObject {
 
     func setEngineURLForTesting(_ url: URL?) { currentEngineURL = url }
 
-    func setStreamProxyForTesting(_ proxy: LocalStreamProxy) { streamProxy = proxy }
-
     func setInFlightSeekCommandsForTesting(_ count: Int) { inFlightSeekCommands = max(0, count) }
 
     var preferLargerPauseWaitForTesting: Bool { preferLargerPauseWait }
-
-    var adaptivePauseWaitForTesting: Double { effectivePauseWaitSeconds }
-
-    var tier1RefreshCountForTesting: Int { tier1RefreshCount }
 
     var recoveryCountForTesting: Int { recoveryAttempts.count }
 
@@ -2336,18 +2314,12 @@ final class PlaybackController: ObservableObject {
             // keep-open EOF can also pause. Only explicit controls own userPaused.
             break
         case ("paused-for-cache", .flag(let value)):
-            let enteredUnderrun = value && !pausedForCache
-            if enteredUnderrun && !seeking {
+            if value && !pausedForCache && !seeking {
                 noDataSeconds = 0
-                stallUnderrunSeconds = 0
                 cacheDurationAtLastTick = rawCachedSeconds
             }
             pausedForCache = value
-            if enteredUnderrun, hasPlayed, !opening, !seeking, pendingSeek == nil, !userPaused, !currentTorrentStream {
-                recordMidPlaybackUnderrun()
-            }
             if !value {
-                stallUnderrunSeconds = 0
                 if let observed = seekObservedTime { settlePendingSeek(at: observed) }
                 if !seeking, !opening, recoveryTask == nil, !statusNote.isEmpty { statusNote = "" }
             }
@@ -2671,13 +2643,11 @@ final class PlaybackController: ObservableObject {
         let healthyFloor = stalledPhase ? Self.minHealthyCacheSpeedBytes : 1
         let speedHealthy = rawCacheSpeed >= healthyFloor && (engine != nil || dataSinceTick)
         let cacheGrowing = stalledPhase ? (cacheDelta >= 0.25) : (cacheDelta > 0.01)
-        let proxyHealthy = currentEngineURL.map { streamProxy.isStreamHealthyOrRecovering(for: $0) } ?? false
+        let proxyHealthy = currentEngineURL.map { LocalStreamProxy.shared.isStreamHealthyOrRecovering(for: $0) } ?? false
 
         if dataSinceTick || cacheGrowing || speedHealthy || proxyHealthy {
             noDataSeconds = 0
-            if !pausedForCache && !seeking {
-                tier1RefreshAttemptedInStall = false
-            } else if !currentDirect115, rawCacheSpeed >= Self.minHealthyCacheSpeedBytes || proxyHealthy {
+            if !pausedForCache || rawCacheSpeed >= Self.minHealthyCacheSpeedBytes || proxyHealthy {
                 tier1RefreshAttemptedInStall = false
             }
         } else {
@@ -2688,21 +2658,12 @@ final class PlaybackController: ObservableObject {
         dataSinceTick = false
 
         if loaded, playing, pendingSeek == nil, !pausedForCache, !seeking, !ended, error.isEmpty {
-            stallUnderrunSeconds = 0
             healthyPlaybackSeconds += 1
             if healthyPlaybackSeconds >= 25 {
                 if !recoveryAttempts.isEmpty { recoveryAttempts = [] }
                 if torrentRecoveryCount > 0 { torrentRecoveryCount = 0 }
-                if adaptivePauseWaitSeconds > 2.5 {
-                    adaptivePauseWaitSeconds = 2.5
-                    healthyPlaybackSeconds = 0
-                    if !currentTorrentStream {
-                        engine?.setAsync("cache-pause-wait", Self.formatPauseWait(effectivePauseWaitSeconds))
-                    }
-                } else if preferLargerPauseWait || adaptivePauseWaitSeconds > 0.5 {
+                if preferLargerPauseWait {
                     preferLargerPauseWait = false
-                    adaptivePauseWaitSeconds = 0.5
-                    recentBufferUnderruns = []
                     if !currentTorrentStream {
                         engine?.setAsync("cache-pause-wait", "0.5")
                     }
@@ -2710,11 +2671,6 @@ final class PlaybackController: ObservableObject {
             }
         } else {
             healthyPlaybackSeconds = 0
-            if hasPlayed, pausedForCache, !seeking, pendingSeek == nil, !userPaused, !ended, error.isEmpty {
-                stallUnderrunSeconds += 1
-            } else {
-                stallUnderrunSeconds = 0
-            }
         }
 
         guard watchdogEnabled, recoveryTask == nil, currentURL != nil, error.isEmpty, !userPaused, !ended else { return }
@@ -2725,10 +2681,9 @@ final class PlaybackController: ObservableObject {
             if !currentDirect115, openingSeconds >= 9, noDataSeconds >= 9, !tier1RefreshAttemptedInStall,
                now - lastTier1RefreshUptime >= 30,
                let engineURL = currentEngineURL,
-               !streamProxy.isStreamHealthyOrRecovering(for: engineURL),
-               streamProxy.refreshActiveUpstream(for: engineURL) {
+               !LocalStreamProxy.shared.isStreamHealthyOrRecovering(for: engineURL),
+               LocalStreamProxy.shared.refreshActiveUpstream(for: engineURL) {
                 tier1RefreshAttemptedInStall = true
-                tier1RefreshCount += 1
                 lastTier1RefreshUptime = now
                 return
             }
@@ -2759,39 +2714,16 @@ final class PlaybackController: ObservableObject {
             if !waitForDirect115Recovery() { recover(reason: "跳转后网络没有响应") }
             return
         }
-        // 115 限速慢节点静默切换：当某视频在播期间持续欠载缓冲（即使仍有几十~几百 KB/s 蜗牛流量导致 noDataSeconds == 0）
-        // 或 90 秒内反复触发 >= 3 次缓冲欠载时，在 45 秒冷却外主动让本机中转静默切新直链/新连接并断点续传，不中断播放流。
-        if currentDirect115, hasPlayed, pausedForCache, !seeking, pendingSeek == nil,
-           !tier1RefreshAttemptedInStall, now - lastTier1RefreshUptime >= Self.direct115Tier1CooldownSeconds,
-           let engineURL = currentEngineURL,
-           !streamProxy.isRecovering(for: engineURL) {
-            let recentCount = prunedUnderrunCount(at: now)
-            let sustainedSlowStall = stallUnderrunSeconds >= 6 && cacheDelta < 0.35
-            let repeatedRebuffering = recentCount >= 3 && stallUnderrunSeconds >= 2
-            if sustainedSlowStall || repeatedRebuffering {
-                if streamProxy.refreshActiveUpstream(for: engineURL) {
-                    tier1RefreshAttemptedInStall = true
-                    tier1RefreshCount += 1
-                    lastTier1RefreshUptime = now
-                    stallUnderrunSeconds = 0
-                    logEvent("115 播放持续缓冲（速率 \(Int(rawCacheSpeed / 1024)) KB/s，近期欠载 \(recentCount) 次），静默切换下载线路")
-                    if statusNote.isEmpty { statusNote = "正在切换更快的线路…" }
-                    return
-                }
-            }
-        }
-        // Tier-1 静默续传：非 115 流在真正停住缓冲/跳转且冷却满 30 秒才静默刷新一次。
+        // Tier-1 静默续传：115 交由本机中转自动续传不抢切；其他流仅在真正停住缓冲/跳转且冷却满 30 秒才静默刷新一次。
         if !currentDirect115, hasPlayed, pausedForCache || seeking, noDataSeconds >= 5,
            !tier1RefreshAttemptedInStall, now - lastTier1RefreshUptime >= 30,
            let engineURL = currentEngineURL,
-           !streamProxy.isStreamHealthyOrRecovering(for: engineURL),
-           streamProxy.refreshActiveUpstream(for: engineURL) {
+           !LocalStreamProxy.shared.isStreamHealthyOrRecovering(for: engineURL),
+           LocalStreamProxy.shared.refreshActiveUpstream(for: engineURL) {
             tier1RefreshAttemptedInStall = true
-            tier1RefreshCount += 1
             lastTier1RefreshUptime = now
             preferLargerPauseWait = true
-            adaptivePauseWaitSeconds = max(adaptivePauseWaitSeconds, 2.5)
-            engine?.setAsync("cache-pause-wait", Self.formatPauseWait(effectivePauseWaitSeconds))
+            engine?.setAsync("cache-pause-wait", "2.5")
             return
         }
         // Tier-2 兜底重开：中转静默刷新仍未恢复，且 115 不处于恢复窗口内，才停掉重连
@@ -2801,41 +2733,9 @@ final class PlaybackController: ObservableObject {
         }
     }
 
-    private var effectivePauseWaitSeconds: Double {
-        if currentTorrentStream { return 2.0 }
-        return max(preferLargerPauseWait ? 2.5 : 0.5, adaptivePauseWaitSeconds)
-    }
-
-    private static func formatPauseWait(_ seconds: Double) -> String {
-        String(format: "%.1f", seconds)
-    }
-
-    private func prunedUnderrunCount(at now: TimeInterval) -> Int {
-        recentBufferUnderruns = recentBufferUnderruns.filter { now - $0 <= Self.bufferUnderrunWindowSeconds }
-        return recentBufferUnderruns.count
-    }
-
-    private func recordMidPlaybackUnderrun() {
-        let now = ProcessInfo.processInfo.systemUptime
-        recentBufferUnderruns = recentBufferUnderruns.filter { now - $0 <= Self.bufferUnderrunWindowSeconds }
-        recentBufferUnderruns.append(now)
-        let previous = effectivePauseWaitSeconds
-        preferLargerPauseWait = true
-        if recentBufferUnderruns.count >= 2 {
-            adaptivePauseWaitSeconds = max(adaptivePauseWaitSeconds, 5.0)
-        } else {
-            adaptivePauseWaitSeconds = max(adaptivePauseWaitSeconds, 2.5)
-        }
-        let updated = effectivePauseWaitSeconds
-        if updated != previous {
-            engine?.setAsync("cache-pause-wait", Self.formatPauseWait(updated))
-            logEvent("播放中缓冲欠载（近期 \(recentBufferUnderruns.count) 次），提升缓冲水位至 \(Self.formatPauseWait(updated)) 秒")
-        }
-    }
-
     private func waitForDirect115Recovery() -> Bool {
         guard currentDirect115, let engineURL = currentEngineURL,
-              streamProxy.isRecovering(for: engineURL) else { return false }
+              LocalStreamProxy.shared.isRecovering(for: engineURL) else { return false }
         if statusNote.isEmpty { statusNote = "正在恢复连接…" }
         return true
     }
@@ -2857,7 +2757,6 @@ final class PlaybackController: ObservableObject {
         }
         recoveryAttempts.append(now)
         preferLargerPauseWait = true
-        adaptivePauseWaitSeconds = max(adaptivePauseWaitSeconds, 2.5)
         let position = pendingSeek ?? resumePoint
         logEvent("重连（\(reason.isEmpty ? "手动" : reason)）第 \(recoveryAttempts.count) 次，从 \(Self.clock(position))")
         let refresher = urlRefresher
@@ -2945,7 +2844,8 @@ final class PlaybackController: ObservableObject {
             "HDR：自动=\(hdr.automatic) 屏幕支持=\(hdr.displaySupportsHDR) 片源=\(hdr.sourceGamma ?? "未知") 目标=\(hdr.targetTRC) 输出=\(hdr.outputGamma ?? "未知") EDR=\(layer?.wantsExtendedDynamicRangeContent == true) 小窗=\(pictureInPictureActive)",
             "地址：\(currentURL.map { "\($0.scheme ?? "")://\($0.host ?? "")\($0.path.suffix(40))" } ?? "无")",
             "115：\(currentDirect115) 解码：\(decoding.rawValue)（实际：\(activeHwdec.isEmpty ? "未知" : activeHwdec)） 缓存：\(readahead.rawValue)s（\(cacheStorageMode.rawValue)）",
-            "状态：loaded=\(loaded) opening=\(opening) playedOnce=\(hasPlayed) cache=\(pausedForCache) seeking=\(seeking) speed=\(Int(downloadSpeed)) cached=\(Int(cachedSeconds))s pauseWait=\(Self.formatPauseWait(effectivePauseWaitSeconds))s",
+            "媒体：\(videoWidth)x\(videoHeight) \(videoCodecName.isEmpty ? "?" : videoCodecName)/\(audioCodecName.isEmpty ? "?" : audioCodecName) 大小=\(fileSize)B 均码率=\(duration > 0 && fileSize > 0 ? "\(Int(Double(fileSize) / duration / 1024.0))KB/s" : "未知")",
+            "状态：loaded=\(loaded) opening=\(opening) playedOnce=\(hasPlayed) cache=\(pausedForCache) seeking=\(seeking) speed=\(Int(downloadSpeed)) cached=\(Int(cachedSeconds))s",
             "位置：\(Self.clock(engineTime)) / \(Self.clock(duration)) 可跳转=\(seekable) 播完=\(ended) eof=\(eofReached) 暂停=\(userPaused)",
             "倍速：\(effectiveRate)× 音画偏差：\(avSync.map { String(format: "%.3fs", $0) } ?? "未知") 长按最大偏差：\(boostAVSyncPeak.map { String(format: "%.3fs", $0) } ?? "未知")",
             "错误：\(error)",
@@ -2957,6 +2857,11 @@ final class PlaybackController: ObservableObject {
         if !relayLog.isEmpty {
             lines.append("—— 中转记录（上游出错与重试）——")
             lines += relayLog
+        }
+        let transferLog = LocalStreamProxy.shared.transferHistoryLines
+        if !transferLog.isEmpty {
+            lines.append("—— 中转传输摘要（最近 Range 请求）——")
+            lines += transferLog
         }
         lines.append("—— 内核日志 ——")
         lines += logLines
